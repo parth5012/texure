@@ -606,18 +606,41 @@ fn find_node_by_id<'a>(nodes: &'a [Value], target_id: &str) -> Option<&'a Value>
     None
 }
 
-fn is_invalid_sql(sql: &str) -> bool {
+fn is_invalid_sql(sql: &str, scenario_name: &str) -> bool {
     let trimmed = sql.trim();
     if trimmed.is_empty() {
         return true;
     }
     let upper = trimmed.to_ascii_uppercase();
-    // Reject explicit invalid-SQL test tokens without matching identifiers like invalid_table.
-    if upper.split_whitespace().any(|tok| tok == "INVALID") {
+    // Scope synthetic invalid-syntax matching to state_errors so valid queries
+    // using identifiers or aliases like `SELECT 1 AS invalid` succeed normally.
+    if scenario_name == "state_errors" && upper.contains("INVALID SYNTAX") {
+        return true;
+    }
+    if let Some(rest) = upper.strip_prefix("CREATE") {
+        if rest.starts_with(char::is_whitespace) {
+            let after_create = rest.trim_start();
+            const VALID_CREATE_TARGETS: &[&str] = &[
+                "TABLE",
+                "TEMP",
+                "TEMPORARY",
+                "UNIQUE",
+                "INDEX",
+                "VIEW",
+                "TRIGGER",
+                "VIRTUAL",
+            ];
+            return !VALID_CREATE_TARGETS.iter().any(|target| {
+                after_create == *target
+                    || after_create
+                        .strip_prefix(target)
+                        .is_some_and(|r| r.starts_with(char::is_whitespace))
+            });
+        }
         return true;
     }
     const VALID_PREFIXES: &[&str] = &[
-        "SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "DROP", "ALTER", "PRAGMA", "WITH",
+        "SELECT", "INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "PRAGMA", "WITH",
     ];
     !VALID_PREFIXES.iter().any(|kw| {
         upper == *kw
@@ -2029,7 +2052,7 @@ async fn route_request(
                     .unwrap(),
                 );
             }
-            if is_invalid_sql(sql) {
+            if is_invalid_sql(sql, &state.scenario_name) {
                 return (
                     "400 Bad Request",
                     vec![("Content-Type", "application/json".to_string())],
@@ -2064,26 +2087,22 @@ async fn route_request(
             let params = req_json.get("params").and_then(|v| v.as_array());
 
             let mut app_st = state.app_state.lock().await;
-            if !app_st.tables.contains_key(db_name) {
-                let is_create = sql.trim().to_ascii_uppercase().starts_with("CREATE");
-                if is_create && db_name != "missing_db" {
-                    app_st.tables.entry(db_name.to_string()).or_default();
-                } else {
-                    return (
-                        "404 Not Found",
-                        vec![("Content-Type", "application/json".to_string())],
-                        serde_json::to_vec(&json!({
-                            "error": {
-                                "code": "DB_NOT_FOUND",
-                                "message": format!("Database '{db_name}' not found"),
-                                "hint": "verify database name via GET /state/db/tables"
-                            }
-                        }))
-                        .unwrap(),
-                    );
-                }
+            let is_create = sql.trim().to_ascii_uppercase().starts_with("CREATE");
+            if !app_st.tables.contains_key(db_name) && (!is_create || db_name == "missing_db") {
+                return (
+                    "404 Not Found",
+                    vec![("Content-Type", "application/json".to_string())],
+                    serde_json::to_vec(&json!({
+                        "error": {
+                            "code": "DB_NOT_FOUND",
+                            "message": format!("Database '{db_name}' not found"),
+                            "hint": "verify database name via GET /state/db/tables"
+                        }
+                    }))
+                    .unwrap(),
+                );
             }
-            if is_invalid_sql(sql) {
+            if is_invalid_sql(sql, &state.scenario_name) {
                 return (
                     "400 Bad Request",
                     vec![("Content-Type", "application/json".to_string())],
@@ -2096,6 +2115,9 @@ async fn route_request(
                     }))
                     .unwrap(),
                 );
+            }
+            if !app_st.tables.contains_key(db_name) && is_create {
+                app_st.tables.entry(db_name.to_string()).or_default();
             }
             if let Some(params) = params {
                 let mut map = serde_json::Map::new();
@@ -2215,7 +2237,7 @@ async fn route_request(
             let req_json: Value = serde_json::from_slice(body).unwrap_or_default();
             let name = req_json.get("name").and_then(|v| v.as_str()).unwrap_or("");
 
-            if name == "corrupt_snapshot" {
+            if state.scenario_name == "state_errors" && name == "corrupt_snapshot" {
                 let err = json!({
                     "error": {
                         "code": "RESTORE_ERROR",

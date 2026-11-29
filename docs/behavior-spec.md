@@ -251,7 +251,7 @@ All 26 error codes (+ 1 non-error `WAIT_TIMEOUT` row) are defined in `docs/bridg
 | `HUMAN_STEERING` | bridge (`device`) | 409 | `BB-B7` (`human_win.json`, `device`) | `error_human_steering.json` |
 | `RECORDING_IDLE` | bridge | 400 | `BB-B12` (`recording_lifecycle.json`, `http`) | `error_recording_idle.json` |
 | `BRIDGE_STOPPED` | bridge / server conn-reset | conn-reset | `BB-B9` (`lock_release.json`, L1 server unit mapping) | `error_bridge_stopped.json` |
-| `PORT_IN_USE` | bridge (device-only, no HTTP) | — | `BB-B1`, `BB-B2` (device lifecycle; no HTTP/L2 twin) | — (no HTTP envelope) |
+| `PORT_IN_USE` | bridge (device-only, no HTTP) | — | none (device-side bind conflict; no HTTP/blackbox coverage) | — (no HTTP envelope) |
 | `DB_NOT_FOUND` | bridge | 404 | `BB-E3` (`state_errors.json`, L2 `mcp-fake`) | `error_db_not_found.json` |
 | `SQL_ERROR` | bridge | 400 | `BB-E3` (`state_errors.json`, L2 `mcp-fake`) | `error_sql_error.json` |
 | `SNAPSHOT_NOT_FOUND` | bridge | 404 | `BB-E3` (`state_errors.json`, L2 `mcp-fake`) | `error_snapshot_not_found.json` |
