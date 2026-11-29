@@ -47,18 +47,20 @@ impl HttpBridgeClient {
         Ok(headers)
     }
 
-    pub async fn get_ui_tree(&self, max_depth: Option<u32>) -> Result<Value, HttpBridgeError> {
-        let mut url = format!("{}/ui-tree", self.base_url);
+    pub async fn get_ui_tree(
+        &self,
+        max_depth: Option<u32>,
+        subtree: Option<&str>,
+    ) -> Result<Value, HttpBridgeError> {
+        let mut req = self.client.get(format!("{}/ui-tree", self.base_url));
         if let Some(depth) = max_depth {
-            url.push_str(&format!("?max_depth={depth}"));
+            req = req.query(&[("max_depth", depth.to_string())]);
+        }
+        if let Some(sub) = subtree {
+            req = req.query(&[("subtree", sub)]);
         }
 
-        let resp = self
-            .client
-            .get(&url)
-            .headers(self.headers()?)
-            .send()
-            .await?;
+        let resp = req.headers(self.headers()?).send().await?;
 
         let status = resp.status().as_u16();
         let body = resp.text().await?;

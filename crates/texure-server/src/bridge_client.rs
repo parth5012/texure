@@ -283,6 +283,8 @@ impl BridgeClient {
         // Fallback mapping based on HTTP status code
         let code = match status {
             401 => ErrorCode::AuthFailed,
+            // Only 403 code in docs/bridge-contract.md §Error shape.
+            403 => ErrorCode::NotificationsDisabled,
             409 => ErrorCode::Busy,
             s if (500..600).contains(&s) => ErrorCode::BridgeStopped,
             _ => ErrorCode::InjectFailed,
@@ -300,6 +302,105 @@ impl BridgeClient {
             message,
             raw_json: None,
             http_status: Some(status),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_one_shot_response(status_line: &str, body: &str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let status_line = status_line.to_string();
+        let body = body.to_string();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.flush().await;
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    #[tokio::test]
+    async fn test_map_http_error_preserves_all_26_codes() {
+        for code in &ErrorCode::ALL {
+            let envelope = BridgeErrorEnvelope::from_code(*code);
+            let body = serde_json::to_string(&envelope).expect("serialize");
+            let url = spawn_one_shot_response("400 Bad Request", &body).await;
+            let cfg = ResolvedDeviceConfig {
+                url,
+                token: "test-token".to_string(),
+                timeout_secs: 5,
+            };
+            let client = BridgeClient::new(cfg).expect("client");
+            let err = client
+                .get_ui_tree(None, None)
+                .await
+                .expect_err("expected bridge error");
+            assert_eq!(err.code, *code);
+            assert_eq!(err.message, code.default_message());
+            assert_eq!(err.http_status, Some(400));
+
+            let one_line = err.to_mcp_result(false, &client.config.url, true);
+            assert_eq!(one_line.is_error, Some(true));
+            let text = match &one_line.content[0] {
+                texure_contract::tools::McpContent::Text { text } => text.as_str(),
+                _ => panic!("expected text"),
+            };
+            assert!(!text.contains('\n'));
+            assert!(text.starts_with(&format!("{}: ", code.as_str())));
+            assert!(text.ends_with(code.agent_hint()));
+
+            let verbose = err.to_mcp_result(true, &client.config.url, true);
+            assert_eq!(verbose.is_error, Some(true));
+            let vtext = match &verbose.content[0] {
+                texure_contract::tools::McpContent::Text { text } => text.as_str(),
+                _ => panic!("expected text"),
+            };
+            let parsed: serde_json::Value = serde_json::from_str(vtext).expect("verbose json");
+            assert_eq!(parsed["error"]["code"], code.as_str());
+            assert_eq!(parsed["bridge_url"], client.config.url);
+            assert_eq!(parsed["ws_connected"], true);
+            assert_eq!(parsed["http_status"], 400);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_map_http_error_status_fallbacks() {
+        let cases = [
+            ("401 Unauthorized", ErrorCode::AuthFailed),
+            ("403 Forbidden", ErrorCode::NotificationsDisabled),
+            ("409 Conflict", ErrorCode::Busy),
+            ("500 Internal Server Error", ErrorCode::BridgeStopped),
+            ("503 Service Unavailable", ErrorCode::BridgeStopped),
+        ];
+
+        for (status_line, expected) in cases {
+            let url = spawn_one_shot_response(status_line, "plain text failure").await;
+            let cfg = ResolvedDeviceConfig {
+                url,
+                token: "test-token".to_string(),
+                timeout_secs: 5,
+            };
+            let client = BridgeClient::new(cfg).expect("client");
+            let err = client
+                .get_ui_tree(None, None)
+                .await
+                .expect_err("expected fallback error");
+            assert_eq!(err.code, expected, "status {status_line}");
+            assert_eq!(err.message, "plain text failure");
         }
     }
 }

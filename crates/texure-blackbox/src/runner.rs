@@ -1655,7 +1655,8 @@ async fn run_http_fake_test(_test: &TestDef, scenario: &Scenario, root_dir: &Pat
                     .get("max_depth")
                     .and_then(|d| d.as_u64())
                     .map(|d| d as u32);
-                match client.get_ui_tree(max_depth).await {
+                let subtree = step.args.get("subtree").and_then(|s| s.as_str());
+                match client.get_ui_tree(max_depth, subtree).await {
                     Ok(tree) => {
                         context.insert("tree".to_string(), tree.clone());
                         let rev_after = tree.get("rev").and_then(|r| r.as_i64());
@@ -2039,6 +2040,21 @@ async fn run_http_fake_test(_test: &TestDef, scenario: &Scenario, root_dir: &Pat
                             ));
                         }
                         last_response = json!({ "format": "image/png", "bytes_len": bytes.len() });
+                        push_step(
+                            &mut steps,
+                            idx,
+                            &step.action,
+                            Some(&step.args),
+                            &last_response,
+                            None,
+                            None,
+                            offset_ms,
+                        );
+                    }
+                    Err(HttpBridgeError::StatusError { body, .. }) => {
+                        let err_val: Value =
+                            serde_json::from_str(&body).unwrap_or(json!({"raw": body}));
+                        last_response = err_val;
                         push_step(
                             &mut steps,
                             idx,

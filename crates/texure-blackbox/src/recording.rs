@@ -260,8 +260,9 @@ async fn execute_step(step: &Step, client: &HttpBridgeClient) -> Result<(), Stri
                 .get("max_depth")
                 .and_then(|d| d.as_u64())
                 .map(|d| d as u32);
+            let subtree = step.args.get("subtree").and_then(|s| s.as_str());
             client
-                .get_ui_tree(max_depth)
+                .get_ui_tree(max_depth, subtree)
                 .await
                 .map(|_| ())
                 .map_err(|e| format!("device_tree failed: {e}"))
@@ -269,7 +270,7 @@ async fn execute_step(step: &Step, client: &HttpBridgeClient) -> Result<(), Stri
         "tap" => {
             let node = step.args.get("node").and_then(|n| n.as_u64()).unwrap_or(0);
             let tree = client
-                .get_ui_tree(None)
+                .get_ui_tree(None, None)
                 .await
                 .map_err(|e| format!("verify-at-execute: tree refresh failed: {e}"))?;
             let rev = tree.get("rev").and_then(|r| r.as_u64()).unwrap_or(0);
@@ -293,7 +294,7 @@ async fn execute_step(step: &Step, client: &HttpBridgeClient) -> Result<(), Stri
             let node = step.args.get("node").and_then(|n| n.as_u64()).unwrap_or(0);
             let text = step.args.get("text").and_then(|t| t.as_str()).unwrap_or("");
             let tree = client
-                .get_ui_tree(None)
+                .get_ui_tree(None, None)
                 .await
                 .map_err(|e| format!("verify-at-execute: tree refresh failed: {e}"))?;
             let rev = tree.get("rev").and_then(|r| r.as_u64()).unwrap_or(0);
