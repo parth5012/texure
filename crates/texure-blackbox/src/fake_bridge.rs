@@ -1120,8 +1120,10 @@ async fn route_request(
                 .and_then(|v| v.as_str())
                 .unwrap_or("ENTER");
 
-            if matches!(state.scenario_name.as_str(), "slow_main_back" | "node_checks")
-                && key == "BACK"
+            if matches!(
+                state.scenario_name.as_str(),
+                "slow_main_back" | "node_checks"
+            ) && key == "BACK"
             {
                 let err_resp = json!({
                     "error": {
