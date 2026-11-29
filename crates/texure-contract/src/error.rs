@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;
 
-/// The 16 frozen error codes from docs/bridge-contract.md §Error shape.
+/// The 26 frozen error codes from docs/bridge-contract.md §Error shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ErrorCode {
@@ -20,13 +20,23 @@ pub enum ErrorCode {
     ScreenOff,
     DeviceLocked,
     HumanSteering,
+    RecordingIdle,
     BridgeStopped,
     PortInUse,
+    DbNotFound,
+    SqlError,
+    SnapshotNotFound,
+    SnapshotError,
+    RestoreError,
+    CommitFailed,
+    CrossPackageForbidden,
+    ActivityNotFound,
+    NotificationsDisabled,
 }
 
 impl ErrorCode {
-    /// All 16 frozen error codes in specification order.
-    pub const ALL: [ErrorCode; 16] = [
+    /// All 26 frozen error codes in specification order.
+    pub const ALL: [ErrorCode; 26] = [
         ErrorCode::NoConfig,
         ErrorCode::Offline,
         ErrorCode::AuthFailed,
@@ -41,8 +51,18 @@ impl ErrorCode {
         ErrorCode::ScreenOff,
         ErrorCode::DeviceLocked,
         ErrorCode::HumanSteering,
+        ErrorCode::RecordingIdle,
         ErrorCode::BridgeStopped,
         ErrorCode::PortInUse,
+        ErrorCode::DbNotFound,
+        ErrorCode::SqlError,
+        ErrorCode::SnapshotNotFound,
+        ErrorCode::SnapshotError,
+        ErrorCode::RestoreError,
+        ErrorCode::CommitFailed,
+        ErrorCode::CrossPackageForbidden,
+        ErrorCode::ActivityNotFound,
+        ErrorCode::NotificationsDisabled,
     ];
 
     /// String identifier for the error code (uppercase snake case).
@@ -62,8 +82,18 @@ impl ErrorCode {
             Self::ScreenOff => "SCREEN_OFF",
             Self::DeviceLocked => "DEVICE_LOCKED",
             Self::HumanSteering => "HUMAN_STEERING",
+            Self::RecordingIdle => "RECORDING_IDLE",
             Self::BridgeStopped => "BRIDGE_STOPPED",
             Self::PortInUse => "PORT_IN_USE",
+            Self::DbNotFound => "DB_NOT_FOUND",
+            Self::SqlError => "SQL_ERROR",
+            Self::SnapshotNotFound => "SNAPSHOT_NOT_FOUND",
+            Self::SnapshotError => "SNAPSHOT_ERROR",
+            Self::RestoreError => "RESTORE_ERROR",
+            Self::CommitFailed => "COMMIT_FAILED",
+            Self::CrossPackageForbidden => "CROSS_PACKAGE_FORBIDDEN",
+            Self::ActivityNotFound => "ACTIVITY_NOT_FOUND",
+            Self::NotificationsDisabled => "NOTIFICATIONS_DISABLED",
         }
     }
 
@@ -84,8 +114,18 @@ impl ErrorCode {
             Self::ScreenOff => "wake + reopen app (human step)",
             Self::DeviceLocked => "unlock device first",
             Self::HumanSteering => "re-plan signal: device_tree then continue",
+            Self::RecordingIdle => "start with POST /recording/start first",
             Self::BridgeStopped => "restart service via overlay, reconnect",
             Self::PortInUse => "free the occupier; service stays stopped",
+            Self::DbNotFound => "verify database name via GET /state/db/tables",
+            Self::SqlError => "verify SQL statement syntax and parameters",
+            Self::SnapshotNotFound => "verify snapshot name via GET /state/snapshots",
+            Self::SnapshotError => "verify storage space and permissions",
+            Self::RestoreError => "verify snapshot integrity",
+            Self::CommitFailed => "retry mutation",
+            Self::CrossPackageForbidden => "intents must target own package (Guardrail G6)",
+            Self::ActivityNotFound => "verify activity filter or URI scheme",
+            Self::NotificationsDisabled => "grant POST_NOTIFICATIONS runtime permission",
         }
     }
 
@@ -106,8 +146,18 @@ impl ErrorCode {
             Self::ScreenOff => "display off",
             Self::DeviceLocked => "keyguard locked",
             Self::HumanSteering => "human touch detected mid-action",
+            Self::RecordingIdle => "/recording/stop with no active session",
             Self::BridgeStopped => "bridge service was stopped mid-action",
             Self::PortInUse => "fixed port occupied on device",
+            Self::DbNotFound => "target database does not exist",
+            Self::SqlError => "SQL syntax or execution error",
+            Self::SnapshotNotFound => "snapshot archive does not exist",
+            Self::SnapshotError => "snapshot creation failure",
+            Self::RestoreError => "snapshot restoration failure",
+            Self::CommitFailed => "preference commit failure",
+            Self::CrossPackageForbidden => "target package is foreign / cross-package",
+            Self::ActivityNotFound => "intent could not resolve to any activity in target package",
+            Self::NotificationsDisabled => "app notification permission denied or disabled",
         }
     }
 
@@ -136,25 +186,12 @@ impl FromStr for ErrorCode {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim() {
-            "NO_CONFIG" => Ok(Self::NoConfig),
-            "OFFLINE" => Ok(Self::Offline),
-            "AUTH_FAILED" => Ok(Self::AuthFailed),
-            "BUSY" => Ok(Self::Busy),
-            "NODE_OUTDATED" => Ok(Self::NodeOutdated),
-            "NODE_NOT_CLICKABLE" => Ok(Self::NodeNotClickable),
-            "NODE_NOT_EDITABLE" => Ok(Self::NodeNotEditable),
-            "NODE_NOT_FOUND" => Ok(Self::NodeNotFound),
-            "INJECT_FAILED" => Ok(Self::InjectFailed),
-            "CAPTURE_FAILED" => Ok(Self::CaptureFailed),
-            "APP_NOT_FOREGROUND" => Ok(Self::AppNotForeground),
-            "SCREEN_OFF" => Ok(Self::ScreenOff),
-            "DEVICE_LOCKED" => Ok(Self::DeviceLocked),
-            "HUMAN_STEERING" => Ok(Self::HumanSteering),
-            "BRIDGE_STOPPED" => Ok(Self::BridgeStopped),
-            "PORT_IN_USE" => Ok(Self::PortInUse),
-            other => Err(format!("Unknown error code: {other}")),
-        }
+        let trimmed = s.trim();
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|code| code.as_str() == trimmed)
+            .ok_or_else(|| format!("Unknown error code: {trimmed}"))
     }
 }
 
@@ -229,11 +266,15 @@ impl BridgeErrorEnvelope {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
+    use std::path::Path;
 
     #[test]
-    fn test_all_16_error_codes_roundtrip() {
-        assert_eq!(ErrorCode::ALL.len(), 16);
+    fn test_all_26_error_codes_roundtrip() {
+        assert_eq!(ErrorCode::ALL.len(), 26);
+        let mut seen = HashSet::new();
         for code in &ErrorCode::ALL {
+            assert!(seen.insert(code.as_str()), "duplicate code: {code}");
             let json = serde_json::to_string(code).expect("serialize error code");
             let expected_json = format!("\"{}\"", code.as_str());
             assert_eq!(json, expected_json);
@@ -247,6 +288,7 @@ mod tests {
             assert!(!code.agent_hint().is_empty());
             assert!(!code.default_message().is_empty());
         }
+        assert!(ErrorCode::from_str("UNKNOWN_ERROR_CODE").is_err());
     }
 
     #[test]
@@ -258,5 +300,63 @@ mod tests {
             val["error"]["message"],
             "tree refreshed since reference; re-run /ui-tree"
         );
+    }
+
+    #[test]
+    fn test_all_25_error_fixtures_deserialize() {
+        let fixtures_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contract/fixtures");
+        let mut fixture_paths: Vec<_> = std::fs::read_dir(&fixtures_dir)
+            .expect("read contract/fixtures")
+            .filter_map(|entry| {
+                let path = entry.ok()?.path();
+                let name = path.file_name()?.to_str()?;
+                if name.starts_with("error_") && name.ends_with(".json") {
+                    Some(path)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        fixture_paths.sort();
+
+        assert_eq!(
+            fixture_paths.len(),
+            25,
+            "expected 25 error_*.json fixtures, found {}",
+            fixture_paths.len()
+        );
+
+        let mut seen_codes = HashSet::new();
+        for path in &fixture_paths {
+            let content = std::fs::read_to_string(path)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+            let envelope: BridgeErrorEnvelope = serde_json::from_str(&content)
+                .unwrap_or_else(|e| panic!("failed to parse {}: {e}", path.display()));
+
+            let expected_filename =
+                format!("error_{}.json", envelope.error.code.as_str().to_lowercase());
+            let actual_filename = path.file_name().unwrap().to_str().unwrap();
+            assert_eq!(
+                actual_filename, expected_filename,
+                "fixture filename mismatch for {}",
+                envelope.error.code
+            );
+
+            assert!(
+                !envelope.error.message.trim().is_empty(),
+                "empty message in {}",
+                path.display()
+            );
+            assert!(
+                !envelope.error.code.agent_hint().is_empty(),
+                "empty agent_hint for {}",
+                envelope.error.code
+            );
+            seen_codes.insert(envelope.error.code);
+        }
+
+        // All 26 error codes except device-only PORT_IN_USE have a fixture.
+        assert_eq!(seen_codes.len(), 25);
+        assert!(!seen_codes.contains(&ErrorCode::PortInUse));
     }
 }

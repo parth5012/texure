@@ -712,14 +712,14 @@ pub fn get_all_tests() -> Vec<TestDef> {
             is_device: false,
             write_first: false,
         },
-        // Group E: uncovered error taxonomy & state-error surfaces (map 23 #145, write-first)
+        // Group E: uncovered error taxonomy & state-error surfaces (map 23 #145)
         TestDef {
             id: "BB-E1".to_string(),
             name: "Node checks & injection errors: NODE_NOT_CLICKABLE, NODE_NOT_EDITABLE, NODE_NOT_FOUND, INJECT_FAILED".to_string(),
             scenario_file: "node_checks.json".to_string(),
             target: "mcp-fake".to_string(),
             is_device: false,
-            write_first: true,
+            write_first: false,
         },
         TestDef {
             id: "BB-E2".to_string(),
@@ -727,7 +727,7 @@ pub fn get_all_tests() -> Vec<TestDef> {
             scenario_file: "capture_failed.json".to_string(),
             target: "mcp-fake".to_string(),
             is_device: false,
-            write_first: true,
+            write_first: false,
         },
         TestDef {
             id: "BB-E3".to_string(),
@@ -735,7 +735,7 @@ pub fn get_all_tests() -> Vec<TestDef> {
             scenario_file: "state_errors.json".to_string(),
             target: "mcp-fake".to_string(),
             is_device: false,
-            write_first: true,
+            write_first: false,
         },
         TestDef {
             id: "BB-E4".to_string(),
@@ -743,7 +743,7 @@ pub fn get_all_tests() -> Vec<TestDef> {
             scenario_file: "notification_permissions.json".to_string(),
             target: "mcp-fake".to_string(),
             is_device: false,
-            write_first: true,
+            write_first: false,
         },
     ]
 }

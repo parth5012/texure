@@ -1,5 +1,19 @@
 # Log
 
+## 2026-11-29 (session) — Wayfinder map 23 (#147) Error taxonomy scenario & fixture coverage
+- Scope: HITL ticket (#144), 2 AFK tickets (#145, #146) executed end-to-end in single-PR mode (< 5 tickets) on branch `wf/147-error-taxonomy`.
+- HITL #144: Grilling session partitioned all 26 error codes (+ 1 non-error `WAIT_TIMEOUT`) in `docs/bridge-contract.md` by surface, L2 twin vs `device`-only (`APP_NOT_FOREGROUND`, `SCREEN_OFF`, `DEVICE_LOCKED` get L2 twins in `capture_failed.json` alongside `BB-B5`/`BB-B6`; `HUMAN_STEERING` stays `device`-tagged `BB-B7`; `BRIDGE_STOPPED` stays L1/`BB-B9`; `PORT_IN_USE` stays device-only with no HTTP/L2 twin), scenario IDs `BB-E1`..`BB-E4`, and 20 individual `error_<code_lower>.json` contract fixtures (omitting `PORT_IN_USE` and `WAIT_TIMEOUT`). Recorded Code-to-Test-ID matrix in `docs/behavior-spec.md` §5.1. Closed #144.
+- AFK #145: Added write-first RED scenarios (`tests/blackbox/scenarios/{node_checks,capture_failed,state_errors,notification_permissions}.json`) and 20 missing contract error fixtures in `contract/fixtures/`. Registered `BB-E1`..`BB-E4` (`write_first: true`) in `crates/texure-blackbox/src/main.rs`, `crates/texure-lint/src/docs_gate.rs`, `docs/behavior-spec.md`, and `docs/blackbox-plan.md`. Verified RED under `--target mcp-fake --scenario BB-E` with evidence in `tmp/evidence/BB-E*/red-run.txt`; `code-review` and `ocr review` clean. Closed #145.
+- AFK #146: Expanded `ErrorCode` in `crates/texure-contract/src/error.rs` from 16 to all 26 contract codes (preserving `schema_version: 1`) and added `test_all_25_error_fixtures_deserialize`. Updated `crates/texure-server/src/bridge_client.rs` (`403 => NotificationsDisabled`, error preservation and status-fallback tests) and `crates/texure-server/src/server.rs` (one-line vs `verbose:true` and liveliness test). Updated `client_http.rs`, `recording.rs`, `runner.rs` (`?subtree=` forwarding + `screenshot` `StatusError` handling), `fake_bridge.rs` (`BB-E1`..`BB-E4` handlers), and flipped `BB-E1`..`BB-E4` `write_first: false` in `main.rs`. Self-review: `code-review` clean; `ocr review` flagged 7 items (3 low discarded, 1 false positive on `runner.rs`, 1 `wiremock` test-infra opinion parked, and 2 concrete fixes applied: whitespace-token `is_invalid_sql` check in `fake_bridge.rs` and 403 contract comment in `bridge_client.rs`).
+- Verification:
+  - L0 Static: `cargo clippy --workspace --all-targets` pass; `cargo run -p texure-lint` pass (0 findings).
+  - L1 Unit: `cargo test --workspace` pass (9 companion, 47 texure-blackbox, 31 texure-contract, 4 texure-lint, 79 texure-server).
+  - L2 Blackbox: `cargo build -p texure-server && cargo run -p texure-blackbox -- --target all` pass (`111 total | 81 passed | 0 failed | 0 xfail | 24 skipped | 6 device-skipped`; `BB-E1`..`BB-E4` green on `mcp-fake`, `BB-E1`..`BB-E2` green on `mcp-real`).
+  - L3 Device: n/a (L2 scope).
+VERIFY: L0 pass · L1 pass · L2 pass(81/111, 0 failed) · L3 n/a
+EVIDENCE: tmp/evidence/BB-E1/red-run.txt, tmp/evidence/BB-E2/red-run.txt, tmp/evidence/BB-E3/red-run.txt, tmp/evidence/BB-E4/red-run.txt
+FLIPS: BB-E1, BB-E2, BB-E3, BB-E4 (RED -> GREEN)
+
 ## 2026-11-27 (session) — Wayfinder map 22 (#143) Recording start/stop race hardening
 - Scope: HITL ticket (#140), 2 AFK tickets (#141, #142) executed end-to-end in single-PR mode (< 5 tickets) on branch `wf/143-recording-race`.
 - HITL #140: Grilling session decided `HookState` (`IDLE`, `INSTALLING`, `ACTIVE`, `UNINSTALLING`) + monotonic `generation: Long` token barrier under a single lock, keeping HTTP wire JSON (`recording: boolean`) unchanged (`schema_version: 1`) while exposing `hookState()` for unit tests, and keeping both adjacent fixes (`onKeyObserved` `SYNTHETIC_DEVICE_ID` exclusion and `isInsideBridgeOverlay` `getLocationInWindow` coordinate space) in `#141`/`#142`. Closed #140.

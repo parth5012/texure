@@ -584,6 +584,49 @@ fn inject_clipped(value: &mut Value, clipped: bool) {
     }
 }
 
+fn tree_fixture_file(scenario_name: &str) -> &'static str {
+    if matches!(scenario_name, "token_budget" | "node_checks") {
+        "contract/fixtures/deep_gauntlet_tree.json"
+    } else {
+        "contract/fixtures/ui_tree.json"
+    }
+}
+
+fn find_node_by_id<'a>(nodes: &'a [Value], target_id: &str) -> Option<&'a Value> {
+    for node in nodes {
+        if node.get("id").and_then(|v| v.as_str()) == Some(target_id) {
+            return Some(node);
+        }
+        if let Some(children) = node.get("children").and_then(|c| c.as_array()) {
+            if let Some(found) = find_node_by_id(children, target_id) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn is_invalid_sql(sql: &str) -> bool {
+    let trimmed = sql.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    // Reject explicit invalid-SQL test tokens without matching identifiers like invalid_table.
+    if upper.split_whitespace().any(|tok| tok == "INVALID") {
+        return true;
+    }
+    const VALID_PREFIXES: &[&str] = &[
+        "SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "DROP", "ALTER", "PRAGMA", "WITH",
+    ];
+    !VALID_PREFIXES.iter().any(|kw| {
+        upper == *kw
+            || upper
+                .strip_prefix(kw)
+                .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+    })
+}
+
 fn load_fixture_nodes(path: &Path) -> Vec<Value> {
     if path.exists() {
         if let Ok(content) = fs::read_to_string(path) {
@@ -726,11 +769,13 @@ async fn route_request(
 
     match (method, path) {
         ("GET", "/ui-tree") => {
-            let fixture_file = if state.scenario_name == "token_budget" {
-                "contract/fixtures/deep_gauntlet_tree.json"
-            } else {
-                "contract/fixtures/ui_tree.json"
-            };
+            let subtree_id = query_str
+                .split('&')
+                .find_map(|p| p.strip_prefix("subtree="))
+                .filter(|s| !s.is_empty())
+                .map(decode_query_value);
+
+            let fixture_file = tree_fixture_file(&state.scenario_name);
 
             let fixture_path = Path::new(&state.root_dir).join(fixture_file);
             let mut tree_json: Value = if fixture_path.exists() {
@@ -776,6 +821,33 @@ async fn route_request(
                 if let Some(nodes) = obj.get_mut("nodes") {
                     inject_clipped(nodes, is_clipped);
                 }
+
+                if let Some(ref sub_id) = subtree_id {
+                    let matched = obj
+                        .get("nodes")
+                        .and_then(|n| n.as_array())
+                        .and_then(|nodes| find_node_by_id(nodes, sub_id))
+                        .cloned();
+                    match matched {
+                        Some(node) => {
+                            obj.insert("nodes".to_string(), json!([node]));
+                        }
+                        None => {
+                            let err = json!({
+                                "error": {
+                                    "code": "NODE_NOT_FOUND",
+                                    "message": "node id not found",
+                                    "hint": "ids only come from the latest device_tree"
+                                }
+                            });
+                            return (
+                                "400 Bad Request",
+                                vec![("Content-Type", "application/json".to_string())],
+                                serde_json::to_vec(&err).unwrap(),
+                            );
+                        }
+                    }
+                }
             }
 
             // In stale_screen scenario, after returning the tree once, simulate a background mutation
@@ -792,6 +864,21 @@ async fn route_request(
             )
         }
         ("POST", "/tap") => {
+            if state.scenario_name == "capture_failed" {
+                let err = json!({
+                    "error": {
+                        "code": "APP_NOT_FOREGROUND",
+                        "message": "mutation while backgrounded",
+                        "hint": "bring app forward explicitly (no auto-launch)"
+                    }
+                });
+                return (
+                    "400 Bad Request",
+                    vec![("Content-Type", "application/json".to_string())],
+                    serde_json::to_vec(&err).unwrap(),
+                );
+            }
+
             let body_json: Value = serde_json::from_slice(body).unwrap_or(json!({}));
             let req_node = body_json.get("node").and_then(|v| v.as_u64()).unwrap_or(0);
             let req_hash = body_json
@@ -799,15 +886,13 @@ async fn route_request(
                 .and_then(|v| v.as_str())
                 .map(String::from);
 
+            let fixture_file = tree_fixture_file(&state.scenario_name);
+            let fixture_path = Path::new(&state.root_dir).join(fixture_file);
+            let nodes = load_fixture_nodes(&fixture_path);
+
             // Hash targeting (map #36, #29): validate/resolve by hash when present.
+            let mut target_idx = req_node as usize;
             if let Some(hash) = &req_hash {
-                let fixture_file = if state.scenario_name == "token_budget" {
-                    "contract/fixtures/deep_gauntlet_tree.json"
-                } else {
-                    "contract/fixtures/ui_tree.json"
-                };
-                let fixture_path = Path::new(&state.root_dir).join(fixture_file);
-                let nodes = load_fixture_nodes(&fixture_path);
                 let mut resolved: Option<usize> = None;
                 if (req_node as usize) < nodes.len()
                     && node_hash(&nodes[req_node as usize]) == *hash
@@ -821,19 +906,22 @@ async fn route_request(
                         }
                     }
                 }
-                if resolved.is_none() {
-                    let err = json!({
-                        "error": {
-                            "code": "NODE_OUTDATED",
-                            "message": "tree refreshed since reference; re-run /ui-tree",
-                            "hint": "re-run device_tree, re-target"
-                        }
-                    });
-                    return (
-                        "400 Bad Request",
-                        vec![("Content-Type", "application/json".to_string())],
-                        serde_json::to_vec(&err).unwrap(),
-                    );
+                match resolved {
+                    Some(idx) => target_idx = idx,
+                    None => {
+                        let err = json!({
+                            "error": {
+                                "code": "NODE_OUTDATED",
+                                "message": "tree refreshed since reference; re-run /ui-tree",
+                                "hint": "re-run device_tree, re-target"
+                            }
+                        });
+                        return (
+                            "400 Bad Request",
+                            vec![("Content-Type", "application/json".to_string())],
+                            serde_json::to_vec(&err).unwrap(),
+                        );
+                    }
                 }
             } else if req_node == 99999 || state.scenario_name == "stale_screen" {
                 let err = json!({
@@ -841,6 +929,27 @@ async fn route_request(
                         "code": "NODE_OUTDATED",
                         "message": "tree refreshed since reference; re-run /ui-tree",
                         "hint": "re-run device_tree, re-target"
+                    }
+                });
+                return (
+                    "400 Bad Request",
+                    vec![("Content-Type", "application/json".to_string())],
+                    serde_json::to_vec(&err).unwrap(),
+                );
+            }
+
+            if state.scenario_name == "node_checks"
+                && nodes
+                    .get(target_idx)
+                    .and_then(|n| n.get("clickable"))
+                    .and_then(|v| v.as_bool())
+                    == Some(false)
+            {
+                let err = json!({
+                    "error": {
+                        "code": "NODE_NOT_CLICKABLE",
+                        "message": "tap onto non-clickable node",
+                        "hint": "pick a clickable node from the latest tree"
                     }
                 });
                 return (
@@ -867,6 +976,21 @@ async fn route_request(
             )
         }
         ("POST", "/type") => {
+            if state.scenario_name == "capture_failed" {
+                let err = json!({
+                    "error": {
+                        "code": "SCREEN_OFF",
+                        "message": "display off",
+                        "hint": "wake + reopen app (human step)"
+                    }
+                });
+                return (
+                    "400 Bad Request",
+                    vec![("Content-Type", "application/json".to_string())],
+                    serde_json::to_vec(&err).unwrap(),
+                );
+            }
+
             let body_json: Value = serde_json::from_slice(body).unwrap_or(json!({}));
             let req_node = body_json.get("node").and_then(|v| v.as_u64()).unwrap_or(0);
             let req_text = body_json
@@ -878,14 +1002,12 @@ async fn route_request(
                 .and_then(|v| v.as_str())
                 .map(String::from);
 
+            let fixture_file = tree_fixture_file(&state.scenario_name);
+            let fixture_path = Path::new(&state.root_dir).join(fixture_file);
+            let nodes = load_fixture_nodes(&fixture_path);
+
+            let mut target_idx = req_node as usize;
             if let Some(hash) = &req_hash {
-                let fixture_file = if state.scenario_name == "token_budget" {
-                    "contract/fixtures/deep_gauntlet_tree.json"
-                } else {
-                    "contract/fixtures/ui_tree.json"
-                };
-                let fixture_path = Path::new(&state.root_dir).join(fixture_file);
-                let nodes = load_fixture_nodes(&fixture_path);
                 let mut resolved: Option<usize> = None;
                 if (req_node as usize) < nodes.len()
                     && node_hash(&nodes[req_node as usize]) == *hash
@@ -899,19 +1021,22 @@ async fn route_request(
                         }
                     }
                 }
-                if resolved.is_none() {
-                    let err = json!({
-                        "error": {
-                            "code": "NODE_OUTDATED",
-                            "message": "tree refreshed since reference; re-run /ui-tree",
-                            "hint": "re-run device_tree, re-target"
-                        }
-                    });
-                    return (
-                        "400 Bad Request",
-                        vec![("Content-Type", "application/json".to_string())],
-                        serde_json::to_vec(&err).unwrap(),
-                    );
+                match resolved {
+                    Some(idx) => target_idx = idx,
+                    None => {
+                        let err = json!({
+                            "error": {
+                                "code": "NODE_OUTDATED",
+                                "message": "tree refreshed since reference; re-run /ui-tree",
+                                "hint": "re-run device_tree, re-target"
+                            }
+                        });
+                        return (
+                            "400 Bad Request",
+                            vec![("Content-Type", "application/json".to_string())],
+                            serde_json::to_vec(&err).unwrap(),
+                        );
+                    }
                 }
             } else if state.scenario_name == "stale_screen" {
                 let err = json!({
@@ -919,6 +1044,27 @@ async fn route_request(
                         "code": "NODE_OUTDATED",
                         "message": "tree refreshed since reference; re-run /ui-tree",
                         "hint": "re-run device_tree, re-target"
+                    }
+                });
+                return (
+                    "400 Bad Request",
+                    vec![("Content-Type", "application/json".to_string())],
+                    serde_json::to_vec(&err).unwrap(),
+                );
+            }
+
+            if state.scenario_name == "node_checks"
+                && nodes
+                    .get(target_idx)
+                    .and_then(|n| n.get("editable"))
+                    .and_then(|v| v.as_bool())
+                    == Some(false)
+            {
+                let err = json!({
+                    "error": {
+                        "code": "NODE_NOT_EDITABLE",
+                        "message": "type into non-editable node",
+                        "hint": "tap the editable field first, then type"
                     }
                 });
                 return (
@@ -953,13 +1099,30 @@ async fn route_request(
             )
         }
         ("POST", "/keypress") => {
+            if state.scenario_name == "capture_failed" {
+                let err_resp = json!({
+                    "error": {
+                        "code": "DEVICE_LOCKED",
+                        "message": "keyguard locked",
+                        "hint": "unlock device first"
+                    }
+                });
+                return (
+                    "400 Bad Request",
+                    vec![("Content-Type", "application/json".to_string())],
+                    serde_json::to_vec(&err_resp).unwrap(),
+                );
+            }
+
             let body_json: Value = serde_json::from_slice(body).unwrap_or(json!({}));
             let key = body_json
                 .get("key")
                 .and_then(|v| v.as_str())
                 .unwrap_or("ENTER");
 
-            if state.scenario_name == "slow_main_back" && key == "BACK" {
+            if matches!(state.scenario_name.as_str(), "slow_main_back" | "node_checks")
+                && key == "BACK"
+            {
                 let err_resp = json!({
                     "error": {
                         "code": "INJECT_FAILED",
@@ -1121,11 +1284,7 @@ async fn route_request(
             }
 
             // Validate index bounds against fixture
-            let fixture_file = if state.scenario_name == "token_budget" {
-                "contract/fixtures/deep_gauntlet_tree.json"
-            } else {
-                "contract/fixtures/ui_tree.json"
-            };
+            let fixture_file = tree_fixture_file(&state.scenario_name);
             let fixture_path = Path::new(&state.root_dir).join(fixture_file);
             let nodes = load_fixture_nodes(&fixture_path);
             if target_index as usize >= nodes.len() {
@@ -1168,6 +1327,21 @@ async fn route_request(
             )
         }
         ("GET", "/screenshot") => {
+            if state.scenario_name == "capture_failed" {
+                let err = json!({
+                    "error": {
+                        "code": "CAPTURE_FAILED",
+                        "message": "/screenshot capture failed",
+                        "hint": "foreground the app; device_tree still works"
+                    }
+                });
+                return (
+                    "400 Bad Request",
+                    vec![("Content-Type", "application/json".to_string())],
+                    serde_json::to_vec(&err).unwrap(),
+                );
+            }
+
             // PNG magic bytes + valid minimal PNG chunks
             let scale = if query_str.contains("scale=1.0") {
                 1.0
@@ -1753,6 +1927,21 @@ async fn route_request(
                 .unwrap_or("default")
                 .to_string();
 
+            if file_name == "unwritable_prefs" {
+                let err = json!({
+                    "error": {
+                        "code": "COMMIT_FAILED",
+                        "message": "preference commit failure",
+                        "hint": "retry mutation"
+                    }
+                });
+                return (
+                    "500 Internal Server Error",
+                    vec![("Content-Type", "application/json".to_string())],
+                    serde_json::to_vec(&err).unwrap(),
+                );
+            }
+
             let mut app_st = state.app_state.lock().await;
             let file_entries = app_st
                 .prefs
@@ -1824,6 +2013,34 @@ async fn route_request(
             }
 
             let app_st = state.app_state.lock().await;
+            if !app_st.tables.contains_key(db_name) {
+                return (
+                    "404 Not Found",
+                    vec![("Content-Type", "application/json".to_string())],
+                    serde_json::to_vec(&json!({
+                        "error": {
+                            "code": "DB_NOT_FOUND",
+                            "message": format!("Database '{db_name}' not found"),
+                            "hint": "verify database name via GET /state/db/tables"
+                        }
+                    }))
+                    .unwrap(),
+                );
+            }
+            if is_invalid_sql(sql) {
+                return (
+                    "400 Bad Request",
+                    vec![("Content-Type", "application/json".to_string())],
+                    serde_json::to_vec(&json!({
+                        "error": {
+                            "code": "SQL_ERROR",
+                            "message": "SQL syntax or execution error",
+                            "hint": "verify SQL statement syntax and parameters"
+                        }
+                    }))
+                    .unwrap(),
+                );
+            }
             let rows = app_st.query_rows.get(db_name).cloned().unwrap_or_default();
             let resp = json!({
                 "rows": rows,
@@ -1845,6 +2062,39 @@ async fn route_request(
             let params = req_json.get("params").and_then(|v| v.as_array());
 
             let mut app_st = state.app_state.lock().await;
+            if !app_st.tables.contains_key(db_name) {
+                let is_create = sql.trim().to_ascii_uppercase().starts_with("CREATE");
+                if is_create && db_name != "missing_db" {
+                    app_st.tables.entry(db_name.to_string()).or_default();
+                } else {
+                    return (
+                        "404 Not Found",
+                        vec![("Content-Type", "application/json".to_string())],
+                        serde_json::to_vec(&json!({
+                            "error": {
+                                "code": "DB_NOT_FOUND",
+                                "message": format!("Database '{db_name}' not found"),
+                                "hint": "verify database name via GET /state/db/tables"
+                            }
+                        }))
+                        .unwrap(),
+                    );
+                }
+            }
+            if is_invalid_sql(sql) {
+                return (
+                    "400 Bad Request",
+                    vec![("Content-Type", "application/json".to_string())],
+                    serde_json::to_vec(&json!({
+                        "error": {
+                            "code": "SQL_ERROR",
+                            "message": "SQL syntax or execution error",
+                            "hint": "verify SQL statement syntax and parameters"
+                        }
+                    }))
+                    .unwrap(),
+                );
+            }
             if let Some(params) = params {
                 let mut map = serde_json::Map::new();
                 let col_names = if sql.contains("username") && sql.contains("role") {
@@ -1930,6 +2180,21 @@ async fn route_request(
                 }
             };
 
+            if name == "error_snapshot" || name.contains("..") || name.contains('/') {
+                return (
+                    "400 Bad Request",
+                    vec![("Content-Type", "application/json".to_string())],
+                    serde_json::to_vec(&json!({
+                        "error": {
+                            "code": "SNAPSHOT_ERROR",
+                            "message": "snapshot creation failure",
+                            "hint": "verify storage space and permissions"
+                        }
+                    }))
+                    .unwrap(),
+                );
+            }
+
             let mut app_st = state.app_state.lock().await;
             let snap = FakeSnapshotArchive {
                 prefs: app_st.prefs.clone(),
@@ -1947,6 +2212,21 @@ async fn route_request(
         ("POST", "/state/snapshots/restore") => {
             let req_json: Value = serde_json::from_slice(body).unwrap_or_default();
             let name = req_json.get("name").and_then(|v| v.as_str()).unwrap_or("");
+
+            if name == "corrupt_snapshot" {
+                let err = json!({
+                    "error": {
+                        "code": "RESTORE_ERROR",
+                        "message": "snapshot restoration failure",
+                        "hint": "verify snapshot integrity"
+                    }
+                });
+                return (
+                    "400 Bad Request",
+                    vec![("Content-Type", "application/json".to_string())],
+                    serde_json::to_vec(&err).unwrap(),
+                );
+            }
 
             let mut app_st = state.app_state.lock().await;
             if let Some(snap) = app_st.snapshots.get(name).cloned() {
@@ -1968,7 +2248,8 @@ async fn route_request(
                 let err = json!({
                     "error": {
                         "code": "SNAPSHOT_NOT_FOUND",
-                        "message": format!("Snapshot '{name}' not found")
+                        "message": format!("Snapshot '{name}' not found"),
+                        "hint": "verify snapshot name via GET /state/snapshots"
                     }
                 });
                 (
@@ -2123,6 +2404,21 @@ async fn route_request(
                 });
                 return (
                     "400 Bad Request",
+                    vec![("Content-Type", "application/json".to_string())],
+                    serde_json::to_vec(&err).unwrap(),
+                );
+            }
+
+            if state.scenario_name == "notification_permissions" {
+                let err = json!({
+                    "error": {
+                        "code": "NOTIFICATIONS_DISABLED",
+                        "message": "app notification permission denied or disabled",
+                        "hint": "grant POST_NOTIFICATIONS runtime permission"
+                    }
+                });
+                return (
+                    "403 Forbidden",
                     vec![("Content-Type", "application/json".to_string())],
                     serde_json::to_vec(&err).unwrap(),
                 );

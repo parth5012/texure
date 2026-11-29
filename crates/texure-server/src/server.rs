@@ -683,4 +683,68 @@ mod tests {
             .expect("response");
         assert!(call_res.result.is_some());
     }
+
+    #[test]
+    fn test_server_verbose_vs_one_line_error_and_stays_alive() {
+        let _env = crate::test_env_lock::lock();
+        std::env::remove_var("TEXURE_URL");
+        std::env::remove_var("TEXURE_TOKEN");
+
+        let server = McpServer::new(Some(PathBuf::from("/nonexistent/texure_config.toml")), None);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+
+        rt.block_on(async {
+            // 1. verbose: false -> one-line CODE: message; hint
+            let one_line_resp = server
+                .handle_request(
+                    Some(Value::from(1)),
+                    "tools/call",
+                    Some(serde_json::json!({
+                        "name": "device_tree",
+                        "arguments": { "verbose": false }
+                    })),
+                )
+                .await
+                .expect("one-line response");
+            let one_line_res = one_line_resp.result.expect("result");
+            assert_eq!(one_line_res["isError"], true);
+            let text = one_line_res["content"][0]["text"].as_str().unwrap();
+            assert!(!text.contains('\n'));
+            assert!(text.starts_with("NO_CONFIG: "));
+            assert!(text.contains(texure_contract::error::ErrorCode::NoConfig.agent_hint()));
+
+            // 2. verbose: true -> full JSON
+            let verbose_resp = server
+                .handle_request(
+                    Some(Value::from(2)),
+                    "tools/call",
+                    Some(serde_json::json!({
+                        "name": "screenshot",
+                        "arguments": { "verbose": true }
+                    })),
+                )
+                .await
+                .expect("verbose response");
+            let verbose_res = verbose_resp.result.expect("result");
+            assert_eq!(verbose_res["isError"], true);
+            let vtext = verbose_res["content"][0]["text"].as_str().unwrap();
+            let parsed: Value = serde_json::from_str(vtext).expect("valid JSON in verbose mode");
+            assert_eq!(parsed["error"]["code"], "NO_CONFIG");
+            assert_eq!(
+                parsed["error"]["hint"],
+                texure_contract::error::ErrorCode::NoConfig.agent_hint()
+            );
+
+            // 3. Server remains alive and serves subsequent requests
+            let ping_resp = server
+                .handle_request(Some(Value::from(3)), "ping", None)
+                .await
+                .expect("ping after errors");
+            assert!(ping_resp.error.is_none());
+            assert_eq!(ping_resp.result, Some(serde_json::json!({})));
+        });
+    }
 }
