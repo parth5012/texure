@@ -226,5 +226,39 @@ Rows below define the contract for MCP spec 2025-06-18 alignment: protocolVersio
 
 ## 5. Verification hooks (link to testing-architecture)
 
-- Every behavior row above maps to a fixture or scenario to be authored in testing-architecture doc: FakeBridge scenarios `static_screen`, `stale_screen`, `slow_screen`, `auth_reject`, `human_win` (NEW: synthetic device id marker), `lock_screen`, `backgrounded`, Group R remote/gateway scenarios `reverse_ws_handshake`, `reverse_ws_auth_reject`, `reverse_ws_reconnect`, `gateway_proxy_tree`, `gateway_proxy_tap`, `gateway_error_propagation`, `shizuku_wake_keyguard`, `shizuku_cold_start`, `shizuku_pm_grant`, `shizuku_input_tap`, `pairing_qr`, `transport_fallback`, `tunnel_single_flight` (BB-R1..BB-R13), plus Group N network scenarios `network_mock_response`, `network_history`, `network_mode_passthrough` (BB-N1..BB-N3), plus Group S state scenarios `state_reset`, `state_prefs`, `state_snapshots` (BB-S1..BB-S3), plus Group L log scenarios `logs_level_filter`, `logs_since_filter`, `logs_clear` (BB-L1..BB-L3), plus Group D deep-link and notification scenarios `deep_link_intent`, `notification_simulate`, `cross_package_intent` (BB-D1..BB-D3), plus Group X layout stress scenarios `font_scale_clipping`, `dark_mode_locale`, `config_stress_reset` (BB-X1..BB-X3), plus Group P MCP protocol scenarios `mcp_protocol_version`, `mcp_tools_metadata`, `mcp_structured_content`, `mcp_is_error` (BB-P1..BB-P4).
+- Every behavior row above maps to a fixture or scenario to be authored in testing-architecture doc: FakeBridge scenarios `static_screen`, `stale_screen`, `slow_screen`, `auth_reject`, `human_win` (NEW: synthetic device id marker), `lock_screen`, `backgrounded`, Group R remote/gateway scenarios `reverse_ws_handshake`, `reverse_ws_auth_reject`, `reverse_ws_reconnect`, `gateway_proxy_tree`, `gateway_proxy_tap`, `gateway_error_propagation`, `shizuku_wake_keyguard`, `shizuku_cold_start`, `shizuku_pm_grant`, `shizuku_input_tap`, `pairing_qr`, `transport_fallback`, `tunnel_single_flight` (BB-R1..BB-R13), plus Group N network scenarios `network_mock_response`, `network_history`, `network_mode_passthrough` (BB-N1..BB-N3), plus Group S state scenarios `state_reset`, `state_prefs`, `state_snapshots` (BB-S1..BB-S3), plus Group L log scenarios `logs_level_filter`, `logs_since_filter`, `logs_clear` (BB-L1..BB-L3), plus Group D deep-link and notification scenarios `deep_link_intent`, `notification_simulate`, `cross_package_intent` (BB-D1..BB-D3), plus Group X layout stress scenarios `font_scale_clipping`, `dark_mode_locale`, `config_stress_reset` (BB-X1..BB-X3), plus Group P MCP protocol scenarios `mcp_protocol_version`, `mcp_tools_metadata`, `mcp_structured_content`, `mcp_is_error` (BB-P1..BB-P4), plus Group E error taxonomy scenarios `node_checks`, `capture_failed`, `state_errors`, `notification_permissions` (BB-E1..BB-E4).
 - The spec as a whole is the input to the behavior-driven test matrix; breaking a row is a bug, not a choice.
+
+### 5.1 Error code to test-ID & fixture matrix (Map 23, #144)
+
+All 26 error codes (+ 1 non-error `WAIT_TIMEOUT` row) are defined in `docs/bridge-contract.md` and existing behavior rows above; no new behavior-spec feature rows are required.
+
+| Code | Surface | HTTP | Scenario / Test ID | Fixture (`contract/fixtures/`) |
+|---|---|---|---|---|
+| `NO_CONFIG` | mcp | — | `BB-B1`, `BB-B10` (`no_config.json`, `verbose_errors.json`) | `error_no_config.json` |
+| `OFFLINE` | mcp | — | `BB-B2`, `BB-R12` (`device_offline.json`, `transport_fallback.json`) | `error_offline.json` |
+| `AUTH_FAILED` | bridge | 401 | `BB-B3`, `BB-R2` (`auth_reject.json`, `reverse_ws_auth_reject.json`) | `error_auth_failed.json` |
+| `BUSY` | bridge | 409 | `BB-B8`, `BB-R13` (`busy_second_client.json`, `tunnel_single_flight.json`) | `error_busy.json` |
+| `NODE_OUTDATED` | bridge | 400 | `BB-A3`, `BB-A8`, `BB-B4`, `BB-R5`, `BB-R6` | `error_node_outdated.json` |
+| `NODE_NOT_CLICKABLE` | bridge | 400 | `BB-E1` (`node_checks.json`, L2 `mcp-fake`) | `error_node_not_clickable.json` |
+| `NODE_NOT_EDITABLE` | bridge | 400 | `BB-E1` (`node_checks.json`, L2 `mcp-fake`) | `error_node_not_editable.json` |
+| `NODE_NOT_FOUND` | bridge | 400 | `BB-E1` (`node_checks.json`, L2 `mcp-fake`) | `error_node_not_found.json` |
+| `INJECT_FAILED` | bridge | 400 | `BB-C4`, `BB-E1` (`slow_main_back.json`, `node_checks.json`, L2 `mcp-fake`) | `error_inject_failed.json` |
+| `CAPTURE_FAILED` | bridge | 400 | `BB-E2` (`capture_failed.json`, L2 `mcp-fake`) | `error_capture_failed.json` |
+| `APP_NOT_FOREGROUND` | bridge (`device` + L2 twin) | 400 | `BB-B5` (`backgrounded.json`, `device`), `BB-E2` (`capture_failed.json`, L2 twin) | `error_app_not_foreground.json` |
+| `SCREEN_OFF` | bridge (`device` + L2 twin) | 400 | `BB-B6` (`lock_screen.json`, `device`), `BB-E2` (`capture_failed.json`, L2 twin) | `error_screen_off.json` |
+| `DEVICE_LOCKED` | bridge (`device` + L2 twin) | 400 | `BB-B6` (`lock_screen.json`, `device`), `BB-E2` (`capture_failed.json`, L2 twin) | `error_device_locked.json` |
+| `HUMAN_STEERING` | bridge (`device`) | 409 | `BB-B7` (`human_win.json`, `device`) | `error_human_steering.json` |
+| `RECORDING_IDLE` | bridge | 400 | `BB-B12` (`recording_lifecycle.json`, `http`) | `error_recording_idle.json` |
+| `BRIDGE_STOPPED` | bridge / server conn-reset | conn-reset | `BB-B9` (`lock_release.json`, L1 server unit mapping) | `error_bridge_stopped.json` |
+| `PORT_IN_USE` | bridge (device-only, no HTTP) | — | `BB-B1`, `BB-B2` (device lifecycle; no HTTP/L2 twin) | — (no HTTP envelope) |
+| `DB_NOT_FOUND` | bridge | 404 | `BB-E3` (`state_errors.json`, L2 `mcp-fake`) | `error_db_not_found.json` |
+| `SQL_ERROR` | bridge | 400 | `BB-E3` (`state_errors.json`, L2 `mcp-fake`) | `error_sql_error.json` |
+| `SNAPSHOT_NOT_FOUND` | bridge | 404 | `BB-E3` (`state_errors.json`, L2 `mcp-fake`) | `error_snapshot_not_found.json` |
+| `SNAPSHOT_ERROR` | bridge | 400 | `BB-E3` (`state_errors.json`, L2 `mcp-fake`) | `error_snapshot_error.json` |
+| `RESTORE_ERROR` | bridge | 400 | `BB-E3` (`state_errors.json`, L2 `mcp-fake`) | `error_restore_error.json` |
+| `COMMIT_FAILED` | bridge | 500 | `BB-E3` (`state_errors.json`, L2 `mcp-fake`) | `error_commit_failed.json` |
+| `CROSS_PACKAGE_FORBIDDEN` | bridge | 400 | `BB-D3` (`cross_package_intent.json`, L2 `mcp-fake`) | `error_cross_package_forbidden.json` |
+| `ACTIVITY_NOT_FOUND` | bridge | 400 | `BB-D1` (`deep_link_intent.json`, L2 `mcp-fake`) | `error_activity_not_found.json` |
+| `NOTIFICATIONS_DISABLED` | bridge | 403 | `BB-E4` (`notification_permissions.json`, L2 `mcp-fake`) | `error_notifications_disabled.json` |
+| `WAIT_TIMEOUT` *(non-error)* | mcp | — | `BB-C2` (`slow_screen.json`, `mcp`) | — (`{ "ok": false, "last_rev": N }`) |
