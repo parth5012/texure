@@ -95,6 +95,17 @@ New actions: `tunnel_connect`, `tunnel_drop`, `tunnel_heartbeat`, `gateway_proxy
 `contract/fixtures/` (`reverse_ws_envelope.json`, `gateway_rpc_envelope.json`,
 `shizuku_command_schema.json`, `pairing_qr_payload.json`, `transport_order.json`).
 
+### Group E — uncovered error taxonomy & state-error surfaces (write-first, map 23)
+
+Authored RED before FakeBridge/runner support (map 23, issue #145). Every row maps to `docs/behavior-spec.md` §1.4/§1.5/§3S/§3D and §5.1; flipped green by #146.
+
+| ID | Asserts | Scenario | Target |
+|---|---|---|---|
+| E1 | Node checks & injection failures: `NODE_NOT_CLICKABLE`, `NODE_NOT_EDITABLE`, `NODE_NOT_FOUND`, `INJECT_FAILED` (+ hints) | `node_checks` | mcp-fake |
+| E2 | Capture & device/app state failures: `CAPTURE_FAILED`, `APP_NOT_FOREGROUND`, `SCREEN_OFF`, `DEVICE_LOCKED` (+ hints) | `capture_failed` | mcp-fake |
+| E3 | State DB, snapshot, and prefs failures: `DB_NOT_FOUND`, `SQL_ERROR`, `SNAPSHOT_NOT_FOUND`, `SNAPSHOT_ERROR`, `RESTORE_ERROR`, `COMMIT_FAILED` | `state_errors` | mcp-fake |
+| E4 | Notification permissions: `NOTIFICATIONS_DISABLED` and cancel non-existent (`{ok:true, cancelled:false}`) | `notification_permissions` | mcp-fake |
+
 ## Phases and gates
 
 | Phase | When | Contents | Gate to pass |

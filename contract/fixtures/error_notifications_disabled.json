@@ -1,0 +1,6 @@
+{
+  "error": {
+    "code": "NOTIFICATIONS_DISABLED",
+    "message": "app notification permission denied or disabled; grant POST_NOTIFICATIONS runtime permission"
+  }
+}

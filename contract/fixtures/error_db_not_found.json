@@ -1,0 +1,6 @@
+{
+  "error": {
+    "code": "DB_NOT_FOUND",
+    "message": "target database does not exist; verify database name via GET /state/db/tables"
+  }
+}

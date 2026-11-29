@@ -46,7 +46,7 @@ Legend: [S] decided in LLD grilling round 3, 2026-10-30.
 | Keyboard | BB-A2, BB-C1, BB-C4 | `type` dispatches commit-able text into editable; `keypress` handles the enum `ENTER, BACK, DEL, TAB`. BACK is in-process (via `OnBackPressedDispatcher`/`Activity.dispatchKeyEvent`), not system-level. Main-thread execution only: if the main looper does not service BACK within 1 s, the action is aborted via a cancellation token without off-main fallback and refused with `INJECT_FAILED` (re-fetch tree, retry once). `rev` is not bumped on timeout or refusal. |
 | Screen on/lock [S] | BB-B6 | `SCREEN_OFF`/`DEVICE_LOCKED` refusals as in 1.2. |
 | Human wins [S] | BB-B7, BB-C3 | Synthetic injection events carry a marker deviceId injected at craft time. Any real digitizer touch observed during an active agent session: cancels in-flight injection, bumps rev, flips state to `HUMAN_STEERING`. A mutation arriving while steering: 409 `HUMAN_STEERING` + re-plan hint [E round 8]. The agent never auto-fights the human. |
-| Node checks [E round 8] | BB-A2, BB-B4 | `tap` on a non-clickable node ⇒ `NODE_NOT_CLICKABLE`; `type` into a non-editable node ⇒ `NODE_NOT_EDITABLE`; unknown `?subtree=<id>` on `/ui-tree` ⇒ `NODE_NOT_FOUND`. Injection failure after both methods ⇒ `INJECT_FAILED`. |
+| Node checks [E round 8] | BB-A2, BB-B4, BB-E1 | `tap` on a non-clickable node ⇒ `NODE_NOT_CLICKABLE`; `type` into a non-editable node ⇒ `NODE_NOT_EDITABLE`; unknown `?subtree=<id>` on `/ui-tree` ⇒ `NODE_NOT_FOUND`. Injection failure after both methods ⇒ `INJECT_FAILED`. |
 
 ### 1.5 Screenshot (`/screenshot`)
 
@@ -55,7 +55,7 @@ Legend: [S] decided in LLD grilling round 3, 2026-10-30.
 | Source | BB-A4 | Own window capture. No media projection UX. |
 | Scale | BB-A4 | Query `scale`: `0.25|0.5|1.0`, default `0.5`. |
 | Region (map #36, #30) | BB-A4 | Optional query `region=x,y,w,h`: crops the captured bitmap (full-resolution pixels) before compression, then applies `scale`. Rectangle is clamped to decorView bounds; malformed value or `w`/`h` ≤ 0 ⇒ HTTP 400 informative `BAD_REQUEST`. Additive query only; the `screenshot` MCP tool shape is unchanged (G7). |
-| Failure | BB-A4, BB-B6 | `SCREEN_OFF`/`DEVICE_LOCKED`/`APP_NOT_FOREGROUND` refusals like mutations; own-window capture failure ⇒ `CAPTURE_FAILED` (reads keep working) [E round 8]. |
+| Failure | BB-A4, BB-B6, BB-E2 | `SCREEN_OFF`/`DEVICE_LOCKED`/`APP_NOT_FOREGROUND` refusals like mutations; own-window capture failure ⇒ `CAPTURE_FAILED` (reads keep working) [E round 8]. |
 
 ### 1.6 Transport
 
@@ -180,8 +180,8 @@ Rows below define the contract for debug-only state inspection, direct seeding o
 | Behavior | Test ID | Spec |
 |---|---|---|
 | Clean-slate reset | BB-S1 | Trigger `POST /state/reset` with scope, verify target data directories/caches are purged to clean-slate and pairing token is preserved. |
-| SharedPreferences seeding | BB-S2 | Mutate preferences via `POST /state/prefs`, verify updated key values via `GET /state/prefs` and tree revision bump. |
-| State snapshot save & restore | BB-S3 | Save snapshot via `POST /state/snapshots/save`, mutate state, restore snapshot via `POST /state/snapshots/restore`, verify restored key-value and database state. |
+| SharedPreferences seeding | BB-S2, BB-E3 | Mutate preferences via `POST /state/prefs`, verify updated key values via `GET /state/prefs` and tree revision bump. |
+| State snapshot save & restore | BB-S3, BB-E3 | Save snapshot via `POST /state/snapshots/save`, mutate state, restore snapshot via `POST /state/snapshots/restore`, verify restored key-value and database state. |
 | Logcat level filtering | BB-L1 | Query `GET /logs?level=ERROR`, verify response only contains logs matching minimum severity ERROR. |
 | Logcat timestamp filtering | BB-L2 | Query `GET /logs?since=<timestamp>`, verify response only returns entries newer than timestamp. |
 | Logcat buffer clear | BB-L3 | Trigger `DELETE /logs`, verify subsequent query is empty and buffer is cleared. |
@@ -193,7 +193,7 @@ Rows below define the contract for package-scoped deep-link intent routing and n
 | Behavior | Test ID | Spec |
 |---|---|---|
 | Deep-link intent dispatch | BB-D1 | Dispatch deep-link intent via `POST /intent`, verify package scoping enforcement (`intent.setPackage(context.packageName)`), activity resolution, and tree revision bump. |
-| Push notification simulation | BB-D2 | Simulate notification via `POST /notification/simulate`, verify automatic debug channel creation (`texure_debug_channel`), pending intent attachment, and notification dismissal via `DELETE /notification`. |
+| Push notification simulation | BB-D2, BB-E4 | Simulate notification via `POST /notification/simulate`, verify automatic debug channel creation (`texure_debug_channel`), pending intent attachment, and notification dismissal via `DELETE /notification`. |
 | Cross-package intent rejection | BB-D3 | Attempt cross-package intent dispatch, verify hard rejection with HTTP 400 error enforcing Guardrail G6 boundary. |
 
 ## 3X. Accessibility, locale & layout stress simulation [X] (map 19, #91)

@@ -1,0 +1,58 @@
+{
+  "schema_version": 1,
+  "name": "state_errors",
+  "kind": "scenario",
+  "description": "BB-E3: State DB, snapshot, and prefs error codes (DB_NOT_FOUND, SQL_ERROR, SNAPSHOT_NOT_FOUND, SNAPSHOT_ERROR, RESTORE_ERROR, COMMIT_FAILED)",
+  "steps": [
+    {
+      "action": "state_db_query",
+      "args": { "db": "missing_db", "sql": "SELECT 1" },
+      "expect": {
+        "error.code": "DB_NOT_FOUND"
+      }
+    },
+    {
+      "action": "state_db_query",
+      "args": { "db": "app_db", "sql": "SELECT * FROM invalid syntax" },
+      "expect": {
+        "error.code": "SQL_ERROR"
+      }
+    },
+    {
+      "action": "state_db_exec",
+      "args": { "db": "app_db", "sql": "INVALID SQL STATEMENT" },
+      "expect": {
+        "error.code": "SQL_ERROR"
+      }
+    },
+    {
+      "action": "state_snapshot_restore",
+      "args": { "name": "nonexistent_snapshot" },
+      "expect": {
+        "error.code": "SNAPSHOT_NOT_FOUND"
+      }
+    },
+    {
+      "action": "state_snapshot_save",
+      "args": { "name": "error_snapshot" },
+      "expect": {
+        "error.code": "SNAPSHOT_ERROR"
+      }
+    },
+    {
+      "action": "state_snapshot_restore",
+      "args": { "name": "corrupt_snapshot" },
+      "expect": {
+        "error.code": "RESTORE_ERROR"
+      }
+    },
+    {
+      "action": "state_prefs",
+      "args": { "file": "unwritable_prefs", "set": { "k": "v" } },
+      "expect": {
+        "error.code": "COMMIT_FAILED"
+      }
+    }
+  ],
+  "assertions": []
+}

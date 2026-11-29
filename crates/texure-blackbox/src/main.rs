@@ -712,6 +712,39 @@ pub fn get_all_tests() -> Vec<TestDef> {
             is_device: false,
             write_first: false,
         },
+        // Group E: uncovered error taxonomy & state-error surfaces (map 23 #145, write-first)
+        TestDef {
+            id: "BB-E1".to_string(),
+            name: "Node checks & injection errors: NODE_NOT_CLICKABLE, NODE_NOT_EDITABLE, NODE_NOT_FOUND, INJECT_FAILED".to_string(),
+            scenario_file: "node_checks.json".to_string(),
+            target: "mcp-fake".to_string(),
+            is_device: false,
+            write_first: true,
+        },
+        TestDef {
+            id: "BB-E2".to_string(),
+            name: "Capture & device/app state errors: CAPTURE_FAILED, APP_NOT_FOREGROUND, SCREEN_OFF, DEVICE_LOCKED".to_string(),
+            scenario_file: "capture_failed.json".to_string(),
+            target: "mcp-fake".to_string(),
+            is_device: false,
+            write_first: true,
+        },
+        TestDef {
+            id: "BB-E3".to_string(),
+            name: "State DB, snapshot, and prefs errors: DB_NOT_FOUND, SQL_ERROR, SNAPSHOT_NOT_FOUND, SNAPSHOT_ERROR, RESTORE_ERROR, COMMIT_FAILED".to_string(),
+            scenario_file: "state_errors.json".to_string(),
+            target: "mcp-fake".to_string(),
+            is_device: false,
+            write_first: true,
+        },
+        TestDef {
+            id: "BB-E4".to_string(),
+            name: "Notification permissions: NOTIFICATIONS_DISABLED & cancel non-existent".to_string(),
+            scenario_file: "notification_permissions.json".to_string(),
+            target: "mcp-fake".to_string(),
+            is_device: false,
+            write_first: true,
+        },
     ]
 }
 

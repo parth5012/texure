@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "name": "notification_permissions",
+  "kind": "scenario",
+  "description": "BB-E4: Notification permission error code (NOTIFICATIONS_DISABLED) and cancel behavior",
+  "steps": [
+    {
+      "action": "notification_simulate",
+      "args": { "title": "Blocked", "body": "Notifications disabled" },
+      "expect": {
+        "error.code": "NOTIFICATIONS_DISABLED"
+      }
+    },
+    {
+      "action": "notification_cancel",
+      "args": { "id": 1 },
+      "expect": {
+        "ok": true,
+        "cancelled": false
+      }
+    }
+  ],
+  "assertions": []
+}

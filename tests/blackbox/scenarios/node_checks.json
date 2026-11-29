@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "name": "node_checks",
+  "kind": "scenario",
+  "description": "BB-E1: Node check and injection error codes (NODE_NOT_CLICKABLE, NODE_NOT_EDITABLE, NODE_NOT_FOUND, INJECT_FAILED)",
+  "steps": [
+    {
+      "action": "device_tree",
+      "args": {},
+      "expect": { "rev": "> 0" }
+    },
+    {
+      "action": "tap",
+      "args": { "node": 0, "rev": "$tree.rev" },
+      "expect": {
+        "error.code": "NODE_NOT_CLICKABLE",
+        "error.hint": "pick a clickable node from the latest tree"
+      }
+    },
+    {
+      "action": "type",
+      "args": { "node": 2, "text": "hello", "rev": "$tree.rev" },
+      "expect": {
+        "error.code": "NODE_NOT_EDITABLE",
+        "error.hint": "tap the editable field first, then type"
+      }
+    },
+    {
+      "action": "device_tree",
+      "args": { "subtree": "missing_node_id" },
+      "expect": {
+        "error.code": "NODE_NOT_FOUND",
+        "error.hint": "ids only come from the latest device_tree"
+      }
+    },
+    {
+      "action": "keypress",
+      "args": { "key": "BACK" },
+      "expect": {
+        "error.code": "INJECT_FAILED",
+        "error.hint": "re-fetch tree, retry once; bundle evidence"
+      }
+    }
+  ],
+  "assertions": []
+}
