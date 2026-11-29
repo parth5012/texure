@@ -1,0 +1,6 @@
+{
+  "error": {
+    "code": "ACTIVITY_NOT_FOUND",
+    "message": "intent could not resolve to any activity in target package; verify activity filter or URI scheme"
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "error": {
+    "code": "COMMIT_FAILED",
+    "message": "preference commit failure; retry mutation"
+  }
+}

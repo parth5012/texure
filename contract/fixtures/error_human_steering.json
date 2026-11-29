@@ -1,0 +1,6 @@
+{
+  "error": {
+    "code": "HUMAN_STEERING",
+    "message": "human touch mid-action; re-plan signal: device_tree then continue"
+  }
+}

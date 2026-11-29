@@ -1,0 +1,6 @@
+{
+  "error": {
+    "code": "RECORDING_IDLE",
+    "message": "/recording/stop with no active session; start with POST /recording/start first"
+  }
+}

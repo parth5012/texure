@@ -1,0 +1,6 @@
+{
+  "error": {
+    "code": "NODE_NOT_EDITABLE",
+    "message": "type into non-editable node; tap the editable field first, then type"
+  }
+}

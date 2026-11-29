@@ -1,0 +1,6 @@
+{
+  "error": {
+    "code": "SQL_ERROR",
+    "message": "SQL syntax or execution error; verify SQL statement syntax and parameters"
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "error": {
+    "code": "NODE_NOT_CLICKABLE",
+    "message": "tap onto non-clickable node; pick a clickable node from the latest tree"
+  }
+}

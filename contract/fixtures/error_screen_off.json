@@ -1,0 +1,6 @@
+{
+  "error": {
+    "code": "SCREEN_OFF",
+    "message": "display off; wake + reopen app"
+  }
+}

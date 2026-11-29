@@ -1,0 +1,6 @@
+{
+  "error": {
+    "code": "APP_NOT_FOREGROUND",
+    "message": "mutation while backgrounded; bring app forward explicitly"
+  }
+}

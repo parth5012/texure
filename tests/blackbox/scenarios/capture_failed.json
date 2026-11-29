@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "name": "capture_failed",
+  "kind": "scenario",
+  "description": "BB-E2: Capture and device/app state error codes (CAPTURE_FAILED, APP_NOT_FOREGROUND, SCREEN_OFF, DEVICE_LOCKED)",
+  "steps": [
+    {
+      "action": "screenshot",
+      "args": {},
+      "expect": {
+        "error.code": "CAPTURE_FAILED",
+        "error.hint": "foreground the app; device_tree still works"
+      }
+    },
+    {
+      "action": "device_tree",
+      "args": {},
+      "expect": { "rev": "> 0" }
+    },
+    {
+      "action": "tap",
+      "args": { "node": 0, "rev": "$tree.rev" },
+      "expect": {
+        "error.code": "APP_NOT_FOREGROUND",
+        "error.hint": "bring app forward explicitly (no auto-launch)"
+      }
+    },
+    {
+      "action": "type",
+      "args": { "node": 1, "text": "hi", "rev": "$tree.rev" },
+      "expect": {
+        "error.code": "SCREEN_OFF",
+        "error.hint": "wake + reopen app (human step)"
+      }
+    },
+    {
+      "action": "keypress",
+      "args": { "key": "ENTER" },
+      "expect": {
+        "error.code": "DEVICE_LOCKED",
+        "error.hint": "unlock device first"
+      }
+    }
+  ],
+  "assertions": []
+}

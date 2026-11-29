@@ -1,0 +1,6 @@
+{
+  "error": {
+    "code": "SNAPSHOT_ERROR",
+    "message": "snapshot creation failure; verify storage space and permissions"
+  }
+}
