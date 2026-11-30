@@ -8,49 +8,63 @@
       "action": "state_db_query",
       "args": { "db": "missing_db", "sql": "SELECT 1" },
       "expect": {
-        "error.code": "DB_NOT_FOUND"
+        "error.code": "DB_NOT_FOUND",
+        "error.hint": "verify database name via GET /state/db/tables",
+        "http_status": 404
       }
     },
     {
       "action": "state_db_query",
       "args": { "db": "app_db", "sql": "SELECT * FROM invalid syntax" },
       "expect": {
-        "error.code": "SQL_ERROR"
+        "error.code": "SQL_ERROR",
+        "error.hint": "verify SQL statement syntax and parameters",
+        "http_status": 400
       }
     },
     {
       "action": "state_db_exec",
       "args": { "db": "app_db", "sql": "INVALID SQL STATEMENT" },
       "expect": {
-        "error.code": "SQL_ERROR"
+        "error.code": "SQL_ERROR",
+        "error.hint": "verify SQL statement syntax and parameters",
+        "http_status": 400
       }
     },
     {
       "action": "state_snapshot_restore",
       "args": { "name": "nonexistent_snapshot" },
       "expect": {
-        "error.code": "SNAPSHOT_NOT_FOUND"
+        "error.code": "SNAPSHOT_NOT_FOUND",
+        "error.hint": "verify snapshot name via GET /state/snapshots",
+        "http_status": 404
       }
     },
     {
       "action": "state_snapshot_save",
       "args": { "name": "error_snapshot" },
       "expect": {
-        "error.code": "SNAPSHOT_ERROR"
+        "error.code": "SNAPSHOT_ERROR",
+        "error.hint": "verify storage space and permissions",
+        "http_status": 400
       }
     },
     {
       "action": "state_snapshot_restore",
       "args": { "name": "corrupt_snapshot" },
       "expect": {
-        "error.code": "RESTORE_ERROR"
+        "error.code": "RESTORE_ERROR",
+        "error.hint": "verify snapshot integrity",
+        "http_status": 400
       }
     },
     {
       "action": "state_prefs",
       "args": { "file": "unwritable_prefs", "set": { "k": "v" } },
       "expect": {
-        "error.code": "COMMIT_FAILED"
+        "error.code": "COMMIT_FAILED",
+        "error.hint": "retry mutation",
+        "http_status": 500
       }
     }
   ],

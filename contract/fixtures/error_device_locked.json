@@ -1,6 +1,7 @@
 {
   "error": {
     "code": "DEVICE_LOCKED",
-    "message": "keyguard locked; unlock device first"
+    "message": "keyguard locked",
+    "hint": "unlock device first"
   }
 }

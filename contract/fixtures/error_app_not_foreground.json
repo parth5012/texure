@@ -1,6 +1,7 @@
 {
   "error": {
     "code": "APP_NOT_FOREGROUND",
-    "message": "mutation while backgrounded; bring app forward explicitly"
+    "message": "mutation while backgrounded",
+    "hint": "bring app forward explicitly (no auto-launch)"
   }
 }

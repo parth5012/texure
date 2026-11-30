@@ -1,6 +1,6 @@
 {
   "error": {
     "code": "CROSS_PACKAGE_FORBIDDEN",
-    "message": "target package is foreign; intents must target own package (Guardrail G6)"
+    "message": "target package is foreign / cross-package"
   }
 }

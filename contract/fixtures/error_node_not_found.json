@@ -1,6 +1,7 @@
 {
   "error": {
     "code": "NODE_NOT_FOUND",
-    "message": "unknown subtree id; ids only come from the latest device_tree"
+    "message": "node id not found",
+    "hint": "ids only come from the latest device_tree"
   }
 }

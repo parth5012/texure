@@ -8,7 +8,9 @@
       "action": "notification_simulate",
       "args": { "title": "Blocked", "body": "Notifications disabled" },
       "expect": {
-        "error.code": "NOTIFICATIONS_DISABLED"
+        "error.code": "NOTIFICATIONS_DISABLED",
+        "error.hint": "grant POST_NOTIFICATIONS runtime permission",
+        "http_status": 403
       }
     },
     {

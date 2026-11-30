@@ -5,6 +5,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use texure_contract::error::{BridgeError, BridgeErrorEnvelope, ErrorCode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast;
@@ -31,6 +32,7 @@ impl Default for FakeBridgeConfig {
 pub struct FakeBridgeState {
     pub rev: AtomicU64,
     pub has_mutated_stale: AtomicBool,
+    pub device_locked: AtomicBool,
     pub active_owner: tokio::sync::Mutex<Option<String>>,
     pub ws_sender: broadcast::Sender<String>,
     pub scenario_name: String,
@@ -181,6 +183,7 @@ impl FakeBridgeServer {
         let state = Arc::new(FakeBridgeState {
             rev: AtomicU64::new(initial_rev),
             has_mutated_stale: AtomicBool::new(false),
+            device_locked: AtomicBool::new(false),
             active_owner: tokio::sync::Mutex::new(None),
             ws_sender,
             scenario_name: config.scenario_name,
@@ -585,11 +588,25 @@ fn inject_clipped(value: &mut Value, clipped: bool) {
 }
 
 fn tree_fixture_file(scenario_name: &str) -> &'static str {
-    if matches!(scenario_name, "token_budget" | "node_checks") {
-        "contract/fixtures/deep_gauntlet_tree.json"
-    } else {
-        "contract/fixtures/ui_tree.json"
+    match scenario_name {
+        "token_budget" => "contract/fixtures/deep_gauntlet_tree.json",
+        "node_checks" => "contract/fixtures/node_checks_tree.json",
+        _ => "contract/fixtures/ui_tree.json",
     }
+}
+
+fn contract_error_response(
+    http_status: &'static str,
+    code: ErrorCode,
+    custom_msg: Option<&str>,
+) -> (&'static str, Vec<(&'static str, String)>, Vec<u8>) {
+    let msg = custom_msg.unwrap_or_else(|| code.default_message());
+    let envelope = BridgeErrorEnvelope::from_error(BridgeError::new(code, msg));
+    (
+        http_status,
+        vec![("Content-Type", "application/json".to_string())],
+        serde_json::to_vec(&envelope).unwrap(),
+    )
 }
 
 fn find_node_by_id<'a>(nodes: &'a [Value], target_id: &str) -> Option<&'a Value> {
@@ -612,42 +629,9 @@ fn is_invalid_sql(sql: &str, scenario_name: &str) -> bool {
         return true;
     }
     let upper = trimmed.to_ascii_uppercase();
-    // Scope synthetic invalid-syntax matching to state_errors so valid queries
-    // using identifiers or aliases like `SELECT 1 AS invalid` succeed normally.
-    if scenario_name == "state_errors" && upper.contains("INVALID SYNTAX") {
-        return true;
-    }
-    if let Some(rest) = upper.strip_prefix("CREATE") {
-        if rest.starts_with(char::is_whitespace) {
-            let after_create = rest.trim_start();
-            const VALID_CREATE_TARGETS: &[&str] = &[
-                "TABLE",
-                "TEMP",
-                "TEMPORARY",
-                "UNIQUE",
-                "INDEX",
-                "VIEW",
-                "TRIGGER",
-                "VIRTUAL",
-            ];
-            return !VALID_CREATE_TARGETS.iter().any(|target| {
-                after_create == *target
-                    || after_create
-                        .strip_prefix(target)
-                        .is_some_and(|r| r.starts_with(char::is_whitespace))
-            });
-        }
-        return true;
-    }
-    const VALID_PREFIXES: &[&str] = &[
-        "SELECT", "INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "PRAGMA", "WITH",
-    ];
-    !VALID_PREFIXES.iter().any(|kw| {
-        upper == *kw
-            || upper
-                .strip_prefix(kw)
-                .is_some_and(|rest| rest.starts_with(char::is_whitespace))
-    })
+    upper == "CREATE INVALID"
+        || (scenario_name == "state_errors"
+            && (upper.contains("INVALID SYNTAX") || upper.starts_with("INVALID ")))
 }
 
 fn load_fixture_nodes(path: &Path) -> Vec<Value> {
@@ -700,18 +684,7 @@ async fn route_request(
 ) -> (&'static str, Vec<(&'static str, String)>, Vec<u8>) {
     // 0. Device offline check
     if state.scenario_name == "device_offline" {
-        let err = json!({
-            "error": {
-                "code": "OFFLINE",
-                "message": "device unreachable",
-                "hint": "same LAN? app open? fg service alive?"
-            }
-        });
-        return (
-            "503 Service Unavailable",
-            vec![("Content-Type", "application/json".to_string())],
-            serde_json::to_vec(&err).unwrap(),
-        );
+        return contract_error_response("503 Service Unavailable", ErrorCode::Offline, None);
     }
 
     // 1. Auth check
@@ -721,32 +694,18 @@ async fn route_request(
         || auth_header != expected_auth;
 
     if is_auth_reject && state.scenario_name == "auth_reject" {
-        let err = json!({
-            "error": {
-                "code": "AUTH_FAILED",
-                "message": "token mismatch (stale token after rotation)",
-                "hint": "re-paste fresh token from overlay"
-            }
-        });
-        return (
+        return contract_error_response(
             "401 Unauthorized",
-            vec![("Content-Type", "application/json".to_string())],
-            serde_json::to_vec(&err).unwrap(),
+            ErrorCode::AuthFailed,
+            Some("token mismatch (stale token after rotation)"),
         );
     }
 
     if auth_header != expected_auth && state.scenario_name != "auth_reject" {
-        let err = json!({
-            "error": {
-                "code": "AUTH_FAILED",
-                "message": "Authorization header missing or invalid",
-                "hint": "re-paste fresh token from overlay"
-            }
-        });
-        return (
+        return contract_error_response(
             "401 Unauthorized",
-            vec![("Content-Type", "application/json".to_string())],
-            serde_json::to_vec(&err).unwrap(),
+            ErrorCode::AuthFailed,
+            Some("Authorization header missing or invalid"),
         );
     }
 
@@ -792,6 +751,9 @@ async fn route_request(
 
     match (method, path) {
         ("GET", "/ui-tree") => {
+            if state.device_locked.load(Ordering::SeqCst) {
+                return contract_error_response("400 Bad Request", ErrorCode::DeviceLocked, None);
+            }
             let subtree_id = query_str
                 .split('&')
                 .find_map(|p| p.strip_prefix("subtree="))
@@ -856,17 +818,10 @@ async fn route_request(
                             obj.insert("nodes".to_string(), json!([node]));
                         }
                         None => {
-                            let err = json!({
-                                "error": {
-                                    "code": "NODE_NOT_FOUND",
-                                    "message": "node id not found",
-                                    "hint": "ids only come from the latest device_tree"
-                                }
-                            });
-                            return (
+                            return contract_error_response(
                                 "400 Bad Request",
-                                vec![("Content-Type", "application/json".to_string())],
-                                serde_json::to_vec(&err).unwrap(),
+                                ErrorCode::NodeNotFound,
+                                None,
                             );
                         }
                     }
@@ -888,17 +843,10 @@ async fn route_request(
         }
         ("POST", "/tap") => {
             if state.scenario_name == "capture_failed" {
-                let err = json!({
-                    "error": {
-                        "code": "APP_NOT_FOREGROUND",
-                        "message": "mutation while backgrounded",
-                        "hint": "bring app forward explicitly (no auto-launch)"
-                    }
-                });
-                return (
+                return contract_error_response(
                     "400 Bad Request",
-                    vec![("Content-Type", "application/json".to_string())],
-                    serde_json::to_vec(&err).unwrap(),
+                    ErrorCode::AppNotForeground,
+                    None,
                 );
             }
 
@@ -968,17 +916,10 @@ async fn route_request(
                     .and_then(|v| v.as_bool())
                     == Some(false)
             {
-                let err = json!({
-                    "error": {
-                        "code": "NODE_NOT_CLICKABLE",
-                        "message": "tap onto non-clickable node",
-                        "hint": "pick a clickable node from the latest tree"
-                    }
-                });
-                return (
+                return contract_error_response(
                     "400 Bad Request",
-                    vec![("Content-Type", "application/json".to_string())],
-                    serde_json::to_vec(&err).unwrap(),
+                    ErrorCode::NodeNotClickable,
+                    None,
                 );
             }
 
@@ -1000,18 +941,7 @@ async fn route_request(
         }
         ("POST", "/type") => {
             if state.scenario_name == "capture_failed" {
-                let err = json!({
-                    "error": {
-                        "code": "SCREEN_OFF",
-                        "message": "display off",
-                        "hint": "wake + reopen app (human step)"
-                    }
-                });
-                return (
-                    "400 Bad Request",
-                    vec![("Content-Type", "application/json".to_string())],
-                    serde_json::to_vec(&err).unwrap(),
-                );
+                return contract_error_response("400 Bad Request", ErrorCode::ScreenOff, None);
             }
 
             let body_json: Value = serde_json::from_slice(body).unwrap_or(json!({}));
@@ -1083,17 +1013,10 @@ async fn route_request(
                     .and_then(|v| v.as_bool())
                     == Some(false)
             {
-                let err = json!({
-                    "error": {
-                        "code": "NODE_NOT_EDITABLE",
-                        "message": "type into non-editable node",
-                        "hint": "tap the editable field first, then type"
-                    }
-                });
-                return (
+                return contract_error_response(
                     "400 Bad Request",
-                    vec![("Content-Type", "application/json".to_string())],
-                    serde_json::to_vec(&err).unwrap(),
+                    ErrorCode::NodeNotEditable,
+                    None,
                 );
             }
 
@@ -1123,18 +1046,8 @@ async fn route_request(
         }
         ("POST", "/keypress") => {
             if state.scenario_name == "capture_failed" {
-                let err_resp = json!({
-                    "error": {
-                        "code": "DEVICE_LOCKED",
-                        "message": "keyguard locked",
-                        "hint": "unlock device first"
-                    }
-                });
-                return (
-                    "400 Bad Request",
-                    vec![("Content-Type", "application/json".to_string())],
-                    serde_json::to_vec(&err_resp).unwrap(),
-                );
+                state.device_locked.store(true, Ordering::SeqCst);
+                return contract_error_response("400 Bad Request", ErrorCode::DeviceLocked, None);
             }
 
             let body_json: Value = serde_json::from_slice(body).unwrap_or(json!({}));
@@ -1148,17 +1061,10 @@ async fn route_request(
                 "slow_main_back" | "node_checks"
             ) && key == "BACK"
             {
-                let err_resp = json!({
-                    "error": {
-                        "code": "INJECT_FAILED",
-                        "message": "both injection methods failed",
-                        "hint": "re-fetch tree, retry once; bundle evidence"
-                    }
-                });
-                return (
+                return contract_error_response(
                     "400 Bad Request",
-                    vec![("Content-Type", "application/json".to_string())],
-                    serde_json::to_vec(&err_resp).unwrap(),
+                    ErrorCode::InjectFailed,
+                    Some("both injection methods failed"),
                 );
             }
 
@@ -1180,17 +1086,10 @@ async fn route_request(
         }
         ("POST", "/back") => {
             if state.scenario_name == "slow_main_back" {
-                let err_resp = json!({
-                    "error": {
-                        "code": "INJECT_FAILED",
-                        "message": "both injection methods failed",
-                        "hint": "re-fetch tree, retry once; bundle evidence"
-                    }
-                });
-                return (
+                return contract_error_response(
                     "400 Bad Request",
-                    vec![("Content-Type", "application/json".to_string())],
-                    serde_json::to_vec(&err_resp).unwrap(),
+                    ErrorCode::InjectFailed,
+                    Some("both injection methods failed"),
                 );
             }
 
@@ -1220,17 +1119,10 @@ async fn route_request(
         ("POST", "/recording/stop") => {
             let mut rec = state.recording.lock().await;
             if !rec.active {
-                let err = json!({
-                    "error": {
-                        "code": "RECORDING_IDLE",
-                        "message": "no active recording session",
-                        "hint": "start with POST /recording/start first"
-                    }
-                });
-                return (
+                return contract_error_response(
                     "400 Bad Request",
-                    vec![("Content-Type", "application/json".to_string())],
-                    serde_json::to_vec(&err).unwrap(),
+                    ErrorCode::RecordingIdle,
+                    Some("no active recording session"),
                 );
             }
             rec.active = false;
@@ -1353,17 +1245,10 @@ async fn route_request(
         }
         ("GET", "/screenshot") => {
             if state.scenario_name == "capture_failed" {
-                let err = json!({
-                    "error": {
-                        "code": "CAPTURE_FAILED",
-                        "message": "/screenshot capture failed",
-                        "hint": "foreground the app; device_tree still works"
-                    }
-                });
-                return (
+                return contract_error_response(
                     "400 Bad Request",
-                    vec![("Content-Type", "application/json".to_string())],
-                    serde_json::to_vec(&err).unwrap(),
+                    ErrorCode::CaptureFailed,
+                    Some("/screenshot capture failed"),
                 );
             }
 
@@ -1953,17 +1838,10 @@ async fn route_request(
                 .to_string();
 
             if file_name == "unwritable_prefs" {
-                let err = json!({
-                    "error": {
-                        "code": "COMMIT_FAILED",
-                        "message": "preference commit failure",
-                        "hint": "retry mutation"
-                    }
-                });
-                return (
+                return contract_error_response(
                     "500 Internal Server Error",
-                    vec![("Content-Type", "application/json".to_string())],
-                    serde_json::to_vec(&err).unwrap(),
+                    ErrorCode::CommitFailed,
+                    None,
                 );
             }
 
@@ -2039,32 +1917,14 @@ async fn route_request(
 
             let app_st = state.app_state.lock().await;
             if !app_st.tables.contains_key(db_name) {
-                return (
+                return contract_error_response(
                     "404 Not Found",
-                    vec![("Content-Type", "application/json".to_string())],
-                    serde_json::to_vec(&json!({
-                        "error": {
-                            "code": "DB_NOT_FOUND",
-                            "message": format!("Database '{db_name}' not found"),
-                            "hint": "verify database name via GET /state/db/tables"
-                        }
-                    }))
-                    .unwrap(),
+                    ErrorCode::DbNotFound,
+                    Some(&format!("Database '{db_name}' not found")),
                 );
             }
             if is_invalid_sql(sql, &state.scenario_name) {
-                return (
-                    "400 Bad Request",
-                    vec![("Content-Type", "application/json".to_string())],
-                    serde_json::to_vec(&json!({
-                        "error": {
-                            "code": "SQL_ERROR",
-                            "message": "SQL syntax or execution error",
-                            "hint": "verify SQL statement syntax and parameters"
-                        }
-                    }))
-                    .unwrap(),
-                );
+                return contract_error_response("400 Bad Request", ErrorCode::SqlError, None);
             }
             let rows = app_st.query_rows.get(db_name).cloned().unwrap_or_default();
             let resp = json!({
@@ -2086,39 +1946,11 @@ async fn route_request(
             let sql = req_json.get("sql").and_then(|v| v.as_str()).unwrap_or("");
             let params = req_json.get("params").and_then(|v| v.as_array());
 
-            let mut app_st = state.app_state.lock().await;
-            let is_create = sql.trim().to_ascii_uppercase().starts_with("CREATE");
-            if !app_st.tables.contains_key(db_name) && (!is_create || db_name == "missing_db") {
-                return (
-                    "404 Not Found",
-                    vec![("Content-Type", "application/json".to_string())],
-                    serde_json::to_vec(&json!({
-                        "error": {
-                            "code": "DB_NOT_FOUND",
-                            "message": format!("Database '{db_name}' not found"),
-                            "hint": "verify database name via GET /state/db/tables"
-                        }
-                    }))
-                    .unwrap(),
-                );
-            }
             if is_invalid_sql(sql, &state.scenario_name) {
-                return (
-                    "400 Bad Request",
-                    vec![("Content-Type", "application/json".to_string())],
-                    serde_json::to_vec(&json!({
-                        "error": {
-                            "code": "SQL_ERROR",
-                            "message": "SQL syntax or execution error",
-                            "hint": "verify SQL statement syntax and parameters"
-                        }
-                    }))
-                    .unwrap(),
-                );
+                return contract_error_response("400 Bad Request", ErrorCode::SqlError, None);
             }
-            if !app_st.tables.contains_key(db_name) && is_create {
-                app_st.tables.entry(db_name.to_string()).or_default();
-            }
+            let mut app_st = state.app_state.lock().await;
+            app_st.tables.entry(db_name.to_string()).or_default();
             if let Some(params) = params {
                 let mut map = serde_json::Map::new();
                 let col_names = if sql.contains("username") && sql.contains("role") {
@@ -2204,19 +2036,22 @@ async fn route_request(
                 }
             };
 
-            if name == "error_snapshot" || name.contains("..") || name.contains('/') {
+            if name.contains("..") || name.contains('/') {
                 return (
                     "400 Bad Request",
                     vec![("Content-Type", "application/json".to_string())],
                     serde_json::to_vec(&json!({
                         "error": {
-                            "code": "SNAPSHOT_ERROR",
-                            "message": "snapshot creation failure",
-                            "hint": "verify storage space and permissions"
+                            "code": "BAD_REQUEST",
+                            "message": "Invalid snapshot name: path traversal not allowed"
                         }
                     }))
                     .unwrap(),
                 );
+            }
+
+            if state.scenario_name == "state_errors" && name == "error_snapshot" {
+                return contract_error_response("400 Bad Request", ErrorCode::SnapshotError, None);
             }
 
             let mut app_st = state.app_state.lock().await;
@@ -2238,18 +2073,7 @@ async fn route_request(
             let name = req_json.get("name").and_then(|v| v.as_str()).unwrap_or("");
 
             if state.scenario_name == "state_errors" && name == "corrupt_snapshot" {
-                let err = json!({
-                    "error": {
-                        "code": "RESTORE_ERROR",
-                        "message": "snapshot restoration failure",
-                        "hint": "verify snapshot integrity"
-                    }
-                });
-                return (
-                    "400 Bad Request",
-                    vec![("Content-Type", "application/json".to_string())],
-                    serde_json::to_vec(&err).unwrap(),
-                );
+                return contract_error_response("400 Bad Request", ErrorCode::RestoreError, None);
             }
 
             let mut app_st = state.app_state.lock().await;
@@ -2269,17 +2093,10 @@ async fn route_request(
                     serde_json::to_vec(&json!({ "ok": true, "name": name })).unwrap(),
                 )
             } else {
-                let err = json!({
-                    "error": {
-                        "code": "SNAPSHOT_NOT_FOUND",
-                        "message": format!("Snapshot '{name}' not found"),
-                        "hint": "verify snapshot name via GET /state/snapshots"
-                    }
-                });
-                (
+                contract_error_response(
                     "404 Not Found",
-                    vec![("Content-Type", "application/json".to_string())],
-                    serde_json::to_vec(&err).unwrap(),
+                    ErrorCode::SnapshotNotFound,
+                    Some(&format!("Snapshot '{name}' not found")),
                 )
             }
         }
@@ -2318,16 +2135,12 @@ async fn route_request(
             let own_pkg = "com.texure.sample";
             if let Some(target_pkg) = req_json.get("package").and_then(|p| p.as_str()) {
                 if !target_pkg.is_empty() && target_pkg != own_pkg {
-                    let err = json!({
-                        "error": {
-                            "code": "CROSS_PACKAGE_FORBIDDEN",
-                            "message": format!("Cross-package intents forbidden by Guardrail G6. Target package '{target_pkg}' != '{own_pkg}'")
-                        }
-                    });
-                    return (
+                    return contract_error_response(
                         "400 Bad Request",
-                        vec![("Content-Type", "application/json".to_string())],
-                        serde_json::to_vec(&err).unwrap(),
+                        ErrorCode::CrossPackageForbidden,
+                        Some(&format!(
+                            "Cross-package intents forbidden by Guardrail G6. Target package '{target_pkg}' != '{own_pkg}'"
+                        )),
                     );
                 }
             }
@@ -2353,16 +2166,12 @@ async fn route_request(
                     false
                 };
                 if !is_registered {
-                    let err = json!({
-                        "error": {
-                            "code": "ACTIVITY_NOT_FOUND",
-                            "message": format!("No activity found to handle intent in package '{own_pkg}'")
-                        }
-                    });
-                    return (
+                    return contract_error_response(
                         "400 Bad Request",
-                        vec![("Content-Type", "application/json".to_string())],
-                        serde_json::to_vec(&err).unwrap(),
+                        ErrorCode::ActivityNotFound,
+                        Some(&format!(
+                            "No activity found to handle intent in package '{own_pkg}'"
+                        )),
                     );
                 }
             }
@@ -2434,17 +2243,10 @@ async fn route_request(
             }
 
             if state.scenario_name == "notification_permissions" {
-                let err = json!({
-                    "error": {
-                        "code": "NOTIFICATIONS_DISABLED",
-                        "message": "app notification permission denied or disabled",
-                        "hint": "grant POST_NOTIFICATIONS runtime permission"
-                    }
-                });
-                return (
+                return contract_error_response(
                     "403 Forbidden",
-                    vec![("Content-Type", "application/json".to_string())],
-                    serde_json::to_vec(&err).unwrap(),
+                    ErrorCode::NotificationsDisabled,
+                    None,
                 );
             }
 
@@ -3263,5 +3065,155 @@ mod tests {
         assert_eq!(restore_missing.status(), 404);
 
         server.stop();
+    }
+
+    #[tokio::test]
+    async fn test_fake_bridge_error_taxonomy_parity() {
+        // 1. Non-state_errors scenario: valid SQL with `invalid` identifier succeeds,
+        //    `CREATE INVALID` fails with 400 SQL_ERROR without registering `scratch_db`,
+        //    path traversal returns 400 BAD_REQUEST, `corrupt_snapshot` saves & restores
+        //    normally, and `unwritable_prefs` returns 500 COMMIT_FAILED.
+        let mut server = FakeBridgeServer::start(FakeBridgeConfig {
+            scenario_name: "test_state".to_string(),
+            root_dir: ".".to_string(),
+            port: 0,
+            token: "test-token".to_string(),
+        })
+        .await
+        .expect("start fake bridge");
+        let url = format!("http://127.0.0.1:{}", server.addr.port());
+        let client = reqwest::Client::new();
+
+        let alias_invalid = client
+            .post(format!("{url}/state/db/query"))
+            .header("Authorization", "Bearer test-token")
+            .json(&json!({ "db": "app_db", "sql": "SELECT 1 AS invalid" }))
+            .send()
+            .await
+            .expect("SELECT 1 AS invalid");
+        assert_eq!(alias_invalid.status(), 200);
+
+        let create_invalid = client
+            .post(format!("{url}/state/db/exec"))
+            .header("Authorization", "Bearer test-token")
+            .json(&json!({ "db": "scratch_db", "sql": "CREATE INVALID" }))
+            .send()
+            .await
+            .expect("CREATE INVALID");
+        assert_eq!(create_invalid.status(), 400);
+        let create_invalid_json: Value = create_invalid.json().await.expect("json");
+        assert_eq!(create_invalid_json["error"]["code"], "SQL_ERROR");
+
+        let query_scratch = client
+            .post(format!("{url}/state/db/query"))
+            .header("Authorization", "Bearer test-token")
+            .json(&json!({ "db": "scratch_db", "sql": "SELECT 1" }))
+            .send()
+            .await
+            .expect("query scratch_db");
+        assert_eq!(query_scratch.status(), 404);
+        let query_scratch_json: Value = query_scratch.json().await.expect("json");
+        assert_eq!(query_scratch_json["error"]["code"], "DB_NOT_FOUND");
+
+        let traversal = client
+            .post(format!("{url}/state/snapshots/save"))
+            .header("Authorization", "Bearer test-token")
+            .json(&json!({ "name": "../bad" }))
+            .send()
+            .await
+            .expect("path traversal");
+        assert_eq!(traversal.status(), 400);
+        let traversal_json: Value = traversal.json().await.expect("json");
+        assert_eq!(traversal_json["error"]["code"], "BAD_REQUEST");
+
+        let save_corrupt = client
+            .post(format!("{url}/state/snapshots/save"))
+            .header("Authorization", "Bearer test-token")
+            .json(&json!({ "name": "corrupt_snapshot" }))
+            .send()
+            .await
+            .expect("save corrupt_snapshot outside state_errors");
+        assert_eq!(save_corrupt.status(), 200);
+
+        let restore_corrupt = client
+            .post(format!("{url}/state/snapshots/restore"))
+            .header("Authorization", "Bearer test-token")
+            .json(&json!({ "name": "corrupt_snapshot" }))
+            .send()
+            .await
+            .expect("restore corrupt_snapshot outside state_errors");
+        assert_eq!(restore_corrupt.status(), 200);
+
+        let commit_fail = client
+            .post(format!("{url}/state/prefs"))
+            .header("Authorization", "Bearer test-token")
+            .json(&json!({ "file": "unwritable_prefs", "set": { "k": "v" } }))
+            .send()
+            .await
+            .expect("commit failed");
+        assert_eq!(commit_fail.status(), 500);
+        let commit_fail_json: Value = commit_fail.json().await.expect("json");
+        assert_eq!(commit_fail_json["error"]["code"], "COMMIT_FAILED");
+
+        server.stop();
+
+        // 2. state_errors scenario: SNAPSHOT_ERROR -> 400, RESTORE_ERROR -> 400.
+        let mut err_server = FakeBridgeServer::start(FakeBridgeConfig {
+            scenario_name: "state_errors".to_string(),
+            root_dir: ".".to_string(),
+            port: 0,
+            token: "test-token".to_string(),
+        })
+        .await
+        .expect("start state_errors bridge");
+        let err_url = format!("http://127.0.0.1:{}", err_server.addr.port());
+
+        let snap_err = client
+            .post(format!("{err_url}/state/snapshots/save"))
+            .header("Authorization", "Bearer test-token")
+            .json(&json!({ "name": "error_snapshot" }))
+            .send()
+            .await
+            .expect("snapshot error");
+        assert_eq!(snap_err.status(), 400);
+        let snap_err_json: Value = snap_err.json().await.expect("json");
+        assert_eq!(snap_err_json["error"]["code"], "SNAPSHOT_ERROR");
+
+        let restore_err = client
+            .post(format!("{err_url}/state/snapshots/restore"))
+            .header("Authorization", "Bearer test-token")
+            .json(&json!({ "name": "corrupt_snapshot" }))
+            .send()
+            .await
+            .expect("restore error");
+        assert_eq!(restore_err.status(), 400);
+        let restore_err_json: Value = restore_err.json().await.expect("json");
+        assert_eq!(restore_err_json["error"]["code"], "RESTORE_ERROR");
+
+        err_server.stop();
+
+        // 3. notification_permissions scenario: NOTIFICATIONS_DISABLED -> 403.
+        let mut notif_server = FakeBridgeServer::start(FakeBridgeConfig {
+            scenario_name: "notification_permissions".to_string(),
+            root_dir: ".".to_string(),
+            port: 0,
+            token: "test-token".to_string(),
+        })
+        .await
+        .expect("start notification_permissions bridge");
+        let notif_url = format!("http://127.0.0.1:{}", notif_server.addr.port());
+
+        let notif_err = client
+            .post(format!("{notif_url}/notification/simulate"))
+            .header("Authorization", "Bearer test-token")
+            .json(&json!({ "title": "Blocked", "body": "Notifications disabled" }))
+            .send()
+            .await
+            .expect("notifications disabled");
+        assert_eq!(notif_err.status(), 403);
+        let notif_err_json: Value = notif_err.json().await.expect("json");
+        assert_eq!(notif_err_json["error"]["code"], "NOTIFICATIONS_DISABLED");
+
+        notif_server.stop();
     }
 }

@@ -455,3 +455,19 @@ Full LLD for Gradle plugin: [docs/lld-plugin.md](docs/lld-plugin.md).
   - Blocking HTTP threads synchronously on `mainHandler` for every `start()`/`stop()`: Rejected to avoid blocking control-plane routes on slow UI threads.
   - Bare `AtomicBoolean` CAS without generation tokens: Rejected because queued main-looper tasks still race across `start -> stop -> start`.
   - Adding a second lock around `Session` and `lifecycleLock` together: Rejected to preserve strict non-nested lock ordering (`lifecycleLock` is never held across `synchronized(session)` or `Window` calls).
+
+---
+
+## 2026-11-29 (Wayfinder Map 23, Issue #147)
+
+**Reconcile `ErrorCode` taxonomy to 26 frozen contract codes, fix bridge client HTTP status fallbacks, and enforce 100% fixture/scenario parity.**
+- **Context:** Earlier additive features (Maps 15 and 18) introduced 9 bridge error codes (`DB_NOT_FOUND`, `SQL_ERROR`, `SNAPSHOT_NOT_FOUND`, `SNAPSHOT_ERROR`, `RESTORE_ERROR`, `COMMIT_FAILED`, `CROSS_PACKAGE_FORBIDDEN`, `ACTIVITY_NOT_FOUND`, `NOTIFICATIONS_DISABLED`) into `docs/bridge-contract.md` and Kotlin bridge handlers, plus `PORT_IN_USE`, while `crates/texure-contract/src/error.rs` still held 16 variants. `BridgeClient::map_http_error` lacked a `403 -> NOTIFICATIONS_DISABLED` fallback, and 20 contract error fixtures were absent or glued hints into `message`.
+- **Decision:**
+  1. Expand `ErrorCode` in `crates/texure-contract/src/error.rs` from 16 to the 26 frozen contract codes (`schema_version` remains `1`: additive enum alignment with existing `docs/bridge-contract.md` error table).
+  2. Keep `PORT_IN_USE` device-only (no HTTP envelope / no `contract/fixtures/error_port_in_use.json`; 25 fixtures cover all HTTP/MCP-surfaceable codes).
+  3. Keep `WAIT_TIMEOUT` as a non-error response (`{ "ok": false, "last_rev": N }`), never an `ErrorCode` variant.
+  4. Document route-level `BAD_REQUEST` validation errors per-route outside the 26-code `ErrorCode` freeze (`docs/behavior-spec.md` §5.1, `docs/blackbox-plan.md` A3).
+  5. Map non-envelope HTTP 403 in `BridgeClient::map_http_error` to `NOTIFICATIONS_DISABLED`, verify all 26 codes at their contract HTTP statuses plus `conn-reset -> BRIDGE_STOPPED`, and cover the previously unexercised error paths in Group E (`BB-E1..BB-E4`) against `FakeBridge`.
+- **Alternatives rejected:**
+  - Bumping `schema_version` to 2: Rejected because all 26 codes were already defined in `docs/bridge-contract.md` under `schema_version: 1` and additive error codes do not break wire compatibility.
+  - Adding `BAD_REQUEST` or `WAIT_TIMEOUT` to `ErrorCode`: Rejected because `BAD_REQUEST` is route-level input validation and `WAIT_TIMEOUT` is a non-error `wait_for` payload (`ok: false`).

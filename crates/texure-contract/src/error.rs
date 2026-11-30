@@ -347,11 +347,51 @@ mod tests {
                 "empty message in {}",
                 path.display()
             );
-            assert!(
-                !envelope.error.code.agent_hint().is_empty(),
-                "empty agent_hint for {}",
-                envelope.error.code
-            );
+            if let Some(h) = envelope.error.hint.as_deref() {
+                assert_eq!(
+                    h,
+                    envelope.error.code.agent_hint(),
+                    "hint mismatch in {}",
+                    path.display()
+                );
+            }
+            if matches!(
+                envelope.error.code,
+                ErrorCode::NodeNotClickable
+                    | ErrorCode::NodeNotEditable
+                    | ErrorCode::NodeNotFound
+                    | ErrorCode::InjectFailed
+                    | ErrorCode::CaptureFailed
+                    | ErrorCode::AppNotForeground
+                    | ErrorCode::ScreenOff
+                    | ErrorCode::DeviceLocked
+                    | ErrorCode::HumanSteering
+                    | ErrorCode::RecordingIdle
+                    | ErrorCode::BridgeStopped
+            ) {
+                assert!(
+                    envelope.error.hint.is_some(),
+                    "expected BridgeModels enum-backed fixture {} to carry hint",
+                    path.display()
+                );
+            }
+            if !matches!(
+                envelope.error.code,
+                ErrorCode::NoConfig
+                    | ErrorCode::Offline
+                    | ErrorCode::AuthFailed
+                    | ErrorCode::Busy
+                    | ErrorCode::NodeOutdated
+            ) {
+                assert!(
+                    !envelope
+                        .error
+                        .message
+                        .contains(envelope.error.code.agent_hint()),
+                    "fixture {} glued hint into message",
+                    path.display()
+                );
+            }
             seen_codes.insert(envelope.error.code);
         }
 

@@ -1,6 +1,6 @@
 {
   "error": {
     "code": "SNAPSHOT_NOT_FOUND",
-    "message": "snapshot archive does not exist; verify snapshot name via GET /state/snapshots"
+    "message": "snapshot archive does not exist"
   }
 }
