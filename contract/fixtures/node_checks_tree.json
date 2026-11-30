@@ -1,0 +1,30 @@
+{
+  "rev": 100,
+  "window": "com.texure.sample/.MainActivity",
+  "nodes": [
+    {
+      "id": "root_container",
+      "text": null,
+      "cls": "android.widget.FrameLayout",
+      "bounds": [0, 0, 1080, 2400],
+      "clickable": false,
+      "editable": false
+    },
+    {
+      "id": "scroll_view",
+      "text": null,
+      "cls": "android.widget.ScrollView",
+      "bounds": [0, 100, 1080, 2300],
+      "clickable": false,
+      "editable": false
+    },
+    {
+      "id": "item_1",
+      "text": "Item 1",
+      "cls": "android.widget.TextView",
+      "bounds": [20, 120, 1040, 60],
+      "clickable": true,
+      "editable": false
+    }
+  ]
+}

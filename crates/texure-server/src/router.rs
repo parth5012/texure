@@ -478,7 +478,7 @@ fn decode_reply(text: &str) -> Result<Reply, BridgeCallError> {
 }
 
 /// Resolve a relayed error code (string contract code or JSON-RPC numeric
-/// code) to one of the 16 frozen error codes. No new codes are introduced.
+/// code) to one of the 26 frozen error codes. No new codes are introduced.
 fn relayed_code(error: &Value) -> ErrorCode {
     if let Some(code) = error["code"].as_str() {
         if let Ok(code) = code.parse::<ErrorCode>() {

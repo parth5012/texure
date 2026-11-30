@@ -40,6 +40,14 @@
         "error.code": "DEVICE_LOCKED",
         "error.hint": "unlock device first"
       }
+    },
+    {
+      "action": "device_tree",
+      "args": {},
+      "expect": {
+        "error.code": "DEVICE_LOCKED",
+        "error.hint": "unlock device first"
+      }
     }
   ],
   "assertions": []

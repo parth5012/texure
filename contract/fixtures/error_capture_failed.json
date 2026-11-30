@@ -1,6 +1,7 @@
 {
   "error": {
     "code": "CAPTURE_FAILED",
-    "message": "/screenshot capture failed; foreground the app; device_tree still works"
+    "message": "screenshot capture failed",
+    "hint": "foreground the app; device_tree still works"
   }
 }

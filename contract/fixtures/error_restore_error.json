@@ -1,6 +1,6 @@
 {
   "error": {
     "code": "RESTORE_ERROR",
-    "message": "snapshot restoration failure; verify snapshot integrity"
+    "message": "snapshot restoration failure"
   }
 }

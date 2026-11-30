@@ -1,6 +1,7 @@
 {
   "error": {
     "code": "BRIDGE_STOPPED",
-    "message": "user stopped bridge mid-action; restart service via overlay, reconnect"
+    "message": "bridge service was stopped mid-action",
+    "hint": "restart service via overlay, reconnect"
   }
 }

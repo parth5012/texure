@@ -73,7 +73,10 @@ pub async fn run_test(
         "mcp" => run_mcp_test(test, &scenario).await,
         "mcp-real" => run_mcp_real_test(test, &scenario, root_dir).await,
         "mcp-tunnel" => run_mcp_tunnel_test(&scenario, root_dir).await,
-        _ => run_http_fake_test(test, &scenario, root_dir).await,
+        "http" | "http-fake" | "mcp-fake" | "fake" => {
+            run_http_fake_test(test, &scenario, root_dir).await
+        }
+        other => Err((Vec::new(), format!("Unsupported blackbox target: {other}"))),
     };
 
     let duration_ms = start_time.elapsed().as_millis() as u64;
@@ -741,7 +744,7 @@ async fn run_mcp_real_test(_test: &TestDef, scenario: &Scenario, root_dir: &Path
     }) {
         return Err((
             steps,
-            "SKIP: tag, recording_*, network_*, state_*, logs_*, and config_stress* actions are bridge-HTTP routes, not MCP tools; covered by http/mcp-fake targets"
+            "SKIP: tag, recording_*, network_*, state_*, logs_*, intent*, notification_*, and config_stress* actions are bridge-HTTP routes, not MCP tools; covered by http/mcp-fake targets"
                 .to_string(),
         ));
     }
@@ -1571,7 +1574,9 @@ fn record_step_context(
     }
 
     if action == "device_tree" {
-        context.insert("tree".to_string(), response.clone());
+        if response.get("error").is_none() {
+            context.insert("tree".to_string(), response.clone());
+        }
     } else if action == "gateway_proxy" {
         if let Some(rpc) = args.and_then(|a| a.get("rpc")).and_then(|v| v.as_str()) {
             if rpc == "device_tree" {
@@ -1672,10 +1677,9 @@ async fn run_http_fake_test(_test: &TestDef, scenario: &Scenario, root_dir: &Pat
                             offset_ms,
                         );
                     }
-                    Err(HttpBridgeError::StatusError { body, .. }) => {
-                        let err_val: Value =
-                            serde_json::from_str(&body).unwrap_or(json!({"raw": body}));
-                        last_response = err_val;
+                    Err(HttpBridgeError::StatusError { status, body }) => {
+                        context.remove("tree");
+                        last_response = status_error_json(status, &body);
                         push_step(
                             &mut steps,
                             idx,
@@ -1747,10 +1751,8 @@ async fn run_http_fake_test(_test: &TestDef, scenario: &Scenario, root_dir: &Pat
                             offset_ms,
                         );
                     }
-                    Err(HttpBridgeError::StatusError { body, .. }) => {
-                        let err_val: Value =
-                            serde_json::from_str(&body).unwrap_or(json!({"raw": body}));
-                        last_response = err_val;
+                    Err(HttpBridgeError::StatusError { status, body }) => {
+                        last_response = status_error_json(status, &body);
                         push_step(
                             &mut steps,
                             idx,
@@ -1823,10 +1825,8 @@ async fn run_http_fake_test(_test: &TestDef, scenario: &Scenario, root_dir: &Pat
                             offset_ms,
                         );
                     }
-                    Err(HttpBridgeError::StatusError { body, .. }) => {
-                        let err_val: Value =
-                            serde_json::from_str(&body).unwrap_or(json!({"raw": body}));
-                        last_response = err_val;
+                    Err(HttpBridgeError::StatusError { status, body }) => {
+                        last_response = status_error_json(status, &body);
                         push_step(
                             &mut steps,
                             idx,
@@ -1872,10 +1872,8 @@ async fn run_http_fake_test(_test: &TestDef, scenario: &Scenario, root_dir: &Pat
                             offset_ms,
                         );
                     }
-                    Err(HttpBridgeError::StatusError { body, .. }) => {
-                        let err_val: Value =
-                            serde_json::from_str(&body).unwrap_or(json!({"raw": body}));
-                        last_response = err_val;
+                    Err(HttpBridgeError::StatusError { status, body }) => {
+                        last_response = status_error_json(status, &body);
                         push_step(
                             &mut steps,
                             idx,
@@ -1915,10 +1913,8 @@ async fn run_http_fake_test(_test: &TestDef, scenario: &Scenario, root_dir: &Pat
                         offset_ms,
                     );
                 }
-                Err(HttpBridgeError::StatusError { body, .. }) => {
-                    let err_val: Value =
-                        serde_json::from_str(&body).unwrap_or(json!({"raw": body}));
-                    last_response = err_val;
+                Err(HttpBridgeError::StatusError { status, body }) => {
+                    last_response = status_error_json(status, &body);
                     push_step(
                         &mut steps,
                         idx,
@@ -1976,10 +1972,8 @@ async fn run_http_fake_test(_test: &TestDef, scenario: &Scenario, root_dir: &Pat
                             offset_ms,
                         );
                     }
-                    Err(HttpBridgeError::StatusError { body, .. }) => {
-                        let err_val: Value =
-                            serde_json::from_str(&body).unwrap_or(json!({"raw": body}));
-                        last_response = err_val;
+                    Err(HttpBridgeError::StatusError { status, body }) => {
+                        last_response = status_error_json(status, &body);
                         push_step(
                             &mut steps,
                             idx,
@@ -2051,10 +2045,8 @@ async fn run_http_fake_test(_test: &TestDef, scenario: &Scenario, root_dir: &Pat
                             offset_ms,
                         );
                     }
-                    Err(HttpBridgeError::StatusError { body, .. }) => {
-                        let err_val: Value =
-                            serde_json::from_str(&body).unwrap_or(json!({"raw": body}));
-                        last_response = err_val;
+                    Err(HttpBridgeError::StatusError { status, body }) => {
+                        last_response = status_error_json(status, &body);
                         push_step(
                             &mut steps,
                             idx,
@@ -2219,10 +2211,8 @@ async fn run_http_fake_test(_test: &TestDef, scenario: &Scenario, root_dir: &Pat
                         offset_ms,
                     );
                 }
-                Err(HttpBridgeError::StatusError { body, .. }) => {
-                    let err_val: Value =
-                        serde_json::from_str(&body).unwrap_or(json!({"raw": body}));
-                    last_response = err_val;
+                Err(HttpBridgeError::StatusError { status, body }) => {
+                    last_response = status_error_json(status, &body);
                     push_step(
                         &mut steps,
                         idx,
@@ -2261,10 +2251,8 @@ async fn run_http_fake_test(_test: &TestDef, scenario: &Scenario, root_dir: &Pat
                         offset_ms,
                     );
                 }
-                Err(HttpBridgeError::StatusError { body, .. }) => {
-                    let err_val: Value =
-                        serde_json::from_str(&body).unwrap_or(json!({"raw": body}));
-                    last_response = err_val;
+                Err(HttpBridgeError::StatusError { status, body }) => {
+                    last_response = status_error_json(status, &body);
                     push_step(
                         &mut steps,
                         idx,
@@ -2305,10 +2293,8 @@ async fn run_http_fake_test(_test: &TestDef, scenario: &Scenario, root_dir: &Pat
                             offset_ms,
                         );
                     }
-                    Err(HttpBridgeError::StatusError { body, .. }) => {
-                        let err_val: Value =
-                            serde_json::from_str(&body).unwrap_or(json!({"raw": body}));
-                        last_response = err_val;
+                    Err(HttpBridgeError::StatusError { status, body }) => {
+                        last_response = status_error_json(status, &body);
                         push_step(
                             &mut steps,
                             idx,
@@ -2381,10 +2367,8 @@ async fn run_http_fake_test(_test: &TestDef, scenario: &Scenario, root_dir: &Pat
                             offset_ms,
                         );
                     }
-                    Err(HttpBridgeError::StatusError { body, .. }) => {
-                        let err_val: Value =
-                            serde_json::from_str(&body).unwrap_or(json!({"raw": body}));
-                        last_response = err_val;
+                    Err(HttpBridgeError::StatusError { status, body }) => {
+                        last_response = status_error_json(status, &body);
                         push_step(
                             &mut steps,
                             idx,
@@ -2424,10 +2408,8 @@ async fn run_http_fake_test(_test: &TestDef, scenario: &Scenario, root_dir: &Pat
                         offset_ms,
                     );
                 }
-                Err(HttpBridgeError::StatusError { body, .. }) => {
-                    let err_val: Value =
-                        serde_json::from_str(&body).unwrap_or(json!({"raw": body}));
-                    last_response = err_val;
+                Err(HttpBridgeError::StatusError { status, body }) => {
+                    last_response = status_error_json(status, &body);
                     push_step(
                         &mut steps,
                         idx,
@@ -2466,10 +2448,8 @@ async fn run_http_fake_test(_test: &TestDef, scenario: &Scenario, root_dir: &Pat
                         offset_ms,
                     );
                 }
-                Err(HttpBridgeError::StatusError { body, .. }) => {
-                    let err_val: Value =
-                        serde_json::from_str(&body).unwrap_or(json!({"raw": body}));
-                    last_response = err_val;
+                Err(HttpBridgeError::StatusError { status, body }) => {
+                    last_response = status_error_json(status, &body);
                     push_step(
                         &mut steps,
                         idx,
@@ -2514,10 +2494,8 @@ async fn run_http_fake_test(_test: &TestDef, scenario: &Scenario, root_dir: &Pat
                             offset_ms,
                         );
                     }
-                    Err(HttpBridgeError::StatusError { body, .. }) => {
-                        let err_val: Value =
-                            serde_json::from_str(&body).unwrap_or(json!({"raw": body}));
-                        last_response = err_val;
+                    Err(HttpBridgeError::StatusError { status, body }) => {
+                        last_response = status_error_json(status, &body);
                         push_step(
                             &mut steps,
                             idx,
@@ -2559,10 +2537,8 @@ async fn run_http_fake_test(_test: &TestDef, scenario: &Scenario, root_dir: &Pat
                             offset_ms,
                         );
                     }
-                    Err(HttpBridgeError::StatusError { body, .. }) => {
-                        let err_val: Value =
-                            serde_json::from_str(&body).unwrap_or(json!({"raw": body}));
-                        last_response = err_val;
+                    Err(HttpBridgeError::StatusError { status, body }) => {
+                        last_response = status_error_json(status, &body);
                         push_step(
                             &mut steps,
                             idx,
@@ -2602,10 +2578,8 @@ async fn run_http_fake_test(_test: &TestDef, scenario: &Scenario, root_dir: &Pat
                         offset_ms,
                     );
                 }
-                Err(HttpBridgeError::StatusError { body, .. }) => {
-                    let err_val: Value =
-                        serde_json::from_str(&body).unwrap_or(json!({"raw": body}));
-                    last_response = err_val;
+                Err(HttpBridgeError::StatusError { status, body }) => {
+                    last_response = status_error_json(status, &body);
                     push_step(
                         &mut steps,
                         idx,
@@ -2644,10 +2618,8 @@ async fn run_http_fake_test(_test: &TestDef, scenario: &Scenario, root_dir: &Pat
                         offset_ms,
                     );
                 }
-                Err(HttpBridgeError::StatusError { body, .. }) => {
-                    let err_val: Value =
-                        serde_json::from_str(&body).unwrap_or(json!({"raw": body}));
-                    last_response = err_val;
+                Err(HttpBridgeError::StatusError { status, body }) => {
+                    last_response = status_error_json(status, &body);
                     push_step(
                         &mut steps,
                         idx,
@@ -2686,10 +2658,8 @@ async fn run_http_fake_test(_test: &TestDef, scenario: &Scenario, root_dir: &Pat
                         offset_ms,
                     );
                 }
-                Err(HttpBridgeError::StatusError { body, .. }) => {
-                    let err_val: Value =
-                        serde_json::from_str(&body).unwrap_or(json!({"raw": body}));
-                    last_response = err_val;
+                Err(HttpBridgeError::StatusError { status, body }) => {
+                    last_response = status_error_json(status, &body);
                     push_step(
                         &mut steps,
                         idx,
@@ -2728,10 +2698,8 @@ async fn run_http_fake_test(_test: &TestDef, scenario: &Scenario, root_dir: &Pat
                         offset_ms,
                     );
                 }
-                Err(HttpBridgeError::StatusError { body, .. }) => {
-                    let err_val: Value =
-                        serde_json::from_str(&body).unwrap_or(json!({"raw": body}));
-                    last_response = err_val;
+                Err(HttpBridgeError::StatusError { status, body }) => {
+                    last_response = status_error_json(status, &body);
                     push_step(
                         &mut steps,
                         idx,
@@ -2770,10 +2738,8 @@ async fn run_http_fake_test(_test: &TestDef, scenario: &Scenario, root_dir: &Pat
                         offset_ms,
                     );
                 }
-                Err(HttpBridgeError::StatusError { body, .. }) => {
-                    let err_val: Value =
-                        serde_json::from_str(&body).unwrap_or(json!({"raw": body}));
-                    last_response = err_val;
+                Err(HttpBridgeError::StatusError { status, body }) => {
+                    last_response = status_error_json(status, &body);
                     push_step(
                         &mut steps,
                         idx,
@@ -2821,10 +2787,8 @@ async fn run_http_fake_test(_test: &TestDef, scenario: &Scenario, root_dir: &Pat
                             offset_ms,
                         );
                     }
-                    Err(HttpBridgeError::StatusError { body, .. }) => {
-                        let err_val: Value =
-                            serde_json::from_str(&body).unwrap_or(json!({"raw": body}));
-                        last_response = err_val;
+                    Err(HttpBridgeError::StatusError { status, body }) => {
+                        last_response = status_error_json(status, &body);
                         push_step(
                             &mut steps,
                             idx,
@@ -2864,10 +2828,8 @@ async fn run_http_fake_test(_test: &TestDef, scenario: &Scenario, root_dir: &Pat
                         offset_ms,
                     );
                 }
-                Err(HttpBridgeError::StatusError { body, .. }) => {
-                    let err_val: Value =
-                        serde_json::from_str(&body).unwrap_or(json!({"raw": body}));
-                    last_response = err_val;
+                Err(HttpBridgeError::StatusError { status, body }) => {
+                    last_response = status_error_json(status, &body);
                     push_step(
                         &mut steps,
                         idx,
@@ -2906,10 +2868,8 @@ async fn run_http_fake_test(_test: &TestDef, scenario: &Scenario, root_dir: &Pat
                         offset_ms,
                     );
                 }
-                Err(HttpBridgeError::StatusError { body, .. }) => {
-                    let err_val: Value =
-                        serde_json::from_str(&body).unwrap_or(json!({"raw": body}));
-                    last_response = err_val;
+                Err(HttpBridgeError::StatusError { status, body }) => {
+                    last_response = status_error_json(status, &body);
                     push_step(
                         &mut steps,
                         idx,
@@ -2948,10 +2908,8 @@ async fn run_http_fake_test(_test: &TestDef, scenario: &Scenario, root_dir: &Pat
                         offset_ms,
                     );
                 }
-                Err(HttpBridgeError::StatusError { body, .. }) => {
-                    let err_val: Value =
-                        serde_json::from_str(&body).unwrap_or(json!({"raw": body}));
-                    last_response = err_val;
+                Err(HttpBridgeError::StatusError { status, body }) => {
+                    last_response = status_error_json(status, &body);
                     push_step(
                         &mut steps,
                         idx,
@@ -2995,10 +2953,8 @@ async fn run_http_fake_test(_test: &TestDef, scenario: &Scenario, root_dir: &Pat
                             offset_ms,
                         );
                     }
-                    Err(HttpBridgeError::StatusError { body, .. }) => {
-                        let err_val: Value =
-                            serde_json::from_str(&body).unwrap_or(json!({"raw": body}));
-                        last_response = err_val;
+                    Err(HttpBridgeError::StatusError { status, body }) => {
+                        last_response = status_error_json(status, &body);
                         push_step(
                             &mut steps,
                             idx,
@@ -3038,10 +2994,8 @@ async fn run_http_fake_test(_test: &TestDef, scenario: &Scenario, root_dir: &Pat
                         offset_ms,
                     );
                 }
-                Err(HttpBridgeError::StatusError { body, .. }) => {
-                    let err_val: Value =
-                        serde_json::from_str(&body).unwrap_or(json!({"raw": body}));
-                    last_response = err_val;
+                Err(HttpBridgeError::StatusError { status, body }) => {
+                    last_response = status_error_json(status, &body);
                     push_step(
                         &mut steps,
                         idx,
@@ -3080,10 +3034,8 @@ async fn run_http_fake_test(_test: &TestDef, scenario: &Scenario, root_dir: &Pat
                         offset_ms,
                     );
                 }
-                Err(HttpBridgeError::StatusError { body, .. }) => {
-                    let err_val: Value =
-                        serde_json::from_str(&body).unwrap_or(json!({"raw": body}));
-                    last_response = err_val;
+                Err(HttpBridgeError::StatusError { status, body }) => {
+                    last_response = status_error_json(status, &body);
                     push_step(
                         &mut steps,
                         idx,
@@ -3143,15 +3095,23 @@ async fn run_http_fake_test(_test: &TestDef, scenario: &Scenario, root_dir: &Pat
     Ok((steps, ()))
 }
 
+/// Parse an HTTP error response body as JSON and attach `"http_status": status`
+/// on JSON object payloads so scenarios can assert HTTP status codes directly.
+fn status_error_json(status: u16, body: &str) -> Value {
+    let mut val: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({ "raw": body }));
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("http_status".to_string(), json!(status));
+    }
+    val
+}
+
 /// Normalize a recording-route result: StatusError bodies are parsed into the
 /// error envelope the expect layer understands (matching the original inline
 /// behavior); transport errors surface as Err for step-trace capture.
 fn normalize_http_result(outcome: Result<Value, HttpBridgeError>) -> Result<Value, String> {
     match outcome {
         Ok(resp) => Ok(resp),
-        Err(HttpBridgeError::StatusError { body, .. }) => {
-            Ok(serde_json::from_str(&body).unwrap_or(json!({ "raw": body })))
-        }
+        Err(HttpBridgeError::StatusError { status, body }) => Ok(status_error_json(status, &body)),
         Err(e) => Err(e.to_string()),
     }
 }

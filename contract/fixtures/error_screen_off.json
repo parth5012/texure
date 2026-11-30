@@ -1,6 +1,7 @@
 {
   "error": {
     "code": "SCREEN_OFF",
-    "message": "display off; wake + reopen app"
+    "message": "display off",
+    "hint": "wake + reopen app (human step)"
   }
 }

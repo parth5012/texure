@@ -250,7 +250,7 @@ All 26 error codes (+ 1 non-error `WAIT_TIMEOUT` row) are defined in `docs/bridg
 | `DEVICE_LOCKED` | bridge (`device` + L2 twin) | 400 | `BB-B6` (`lock_screen.json`, `device`), `BB-E2` (`capture_failed.json`, L2 twin) | `error_device_locked.json` |
 | `HUMAN_STEERING` | bridge (`device`) | 409 | `BB-B7` (`human_win.json`, `device`) | `error_human_steering.json` |
 | `RECORDING_IDLE` | bridge | 400 | `BB-B12` (`recording_lifecycle.json`, `http`) | `error_recording_idle.json` |
-| `BRIDGE_STOPPED` | bridge / server conn-reset | conn-reset | `BB-B9` (`lock_release.json`, L1 server unit mapping) | `error_bridge_stopped.json` |
+| `BRIDGE_STOPPED` | bridge / server conn-reset | conn-reset | L1 unit (bridge_client.rs conn-reset) / BB-B9 | `error_bridge_stopped.json` |
 | `PORT_IN_USE` | bridge (device-only, no HTTP) | — | none (device-side bind conflict; no HTTP/blackbox coverage) | — (no HTTP envelope) |
 | `DB_NOT_FOUND` | bridge | 404 | `BB-E3` (`state_errors.json`, L2 `mcp-fake`) | `error_db_not_found.json` |
 | `SQL_ERROR` | bridge | 400 | `BB-E3` (`state_errors.json`, L2 `mcp-fake`) | `error_sql_error.json` |
@@ -262,3 +262,5 @@ All 26 error codes (+ 1 non-error `WAIT_TIMEOUT` row) are defined in `docs/bridg
 | `ACTIVITY_NOT_FOUND` | bridge | 400 | `BB-D1` (`deep_link_intent.json`, L2 `mcp-fake`) | `error_activity_not_found.json` |
 | `NOTIFICATIONS_DISABLED` | bridge | 403 | `BB-E4` (`notification_permissions.json`, L2 `mcp-fake`) | `error_notifications_disabled.json` |
 | `WAIT_TIMEOUT` *(non-error)* | mcp | — | `BB-C2` (`slow_screen.json`, `mcp`) | — (`{ "ok": false, "last_rev": N }`) |
+
+Route-level `BAD_REQUEST` input-validation errors are documented per-route outside the 26-code `ErrorCode` freeze.

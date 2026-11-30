@@ -336,9 +336,19 @@ mod tests {
     #[tokio::test]
     async fn test_map_http_error_preserves_all_26_codes() {
         for code in &ErrorCode::ALL {
+            let (expected_status, status_line) = match code {
+                ErrorCode::AuthFailed => (401, "401 Unauthorized"),
+                ErrorCode::NotificationsDisabled => (403, "403 Forbidden"),
+                ErrorCode::DbNotFound | ErrorCode::SnapshotNotFound => (404, "404 Not Found"),
+                ErrorCode::Busy | ErrorCode::HumanSteering => (409, "409 Conflict"),
+                ErrorCode::CommitFailed => (500, "500 Internal Server Error"),
+                ErrorCode::BridgeStopped => (503, "503 Service Unavailable"),
+                _ => (400, "400 Bad Request"),
+            };
+
             let envelope = BridgeErrorEnvelope::from_code(*code);
             let body = serde_json::to_string(&envelope).expect("serialize");
-            let url = spawn_one_shot_response("400 Bad Request", &body).await;
+            let url = spawn_one_shot_response(status_line, &body).await;
             let cfg = ResolvedDeviceConfig {
                 url,
                 token: "test-token".to_string(),
@@ -351,7 +361,7 @@ mod tests {
                 .expect_err("expected bridge error");
             assert_eq!(err.code, *code);
             assert_eq!(err.message, code.default_message());
-            assert_eq!(err.http_status, Some(400));
+            assert_eq!(err.http_status, Some(expected_status));
 
             let one_line = err.to_mcp_result(false, &client.config.url, true);
             assert_eq!(one_line.is_error, Some(true));
@@ -373,8 +383,34 @@ mod tests {
             assert_eq!(parsed["error"]["code"], code.as_str());
             assert_eq!(parsed["bridge_url"], client.config.url);
             assert_eq!(parsed["ws_connected"], true);
-            assert_eq!(parsed["http_status"], 400);
+            assert_eq!(parsed["http_status"], expected_status);
         }
+    }
+
+    #[tokio::test]
+    async fn test_map_reqwest_error_conn_reset_returns_bridge_stopped() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                drop(stream);
+            }
+        });
+
+        let cfg = ResolvedDeviceConfig {
+            url: format!("http://127.0.0.1:{port}"),
+            token: "test-token".to_string(),
+            timeout_secs: 5,
+        };
+        let client = BridgeClient::new(cfg).expect("client");
+        let err = client
+            .get_ui_tree(None, None)
+            .await
+            .expect_err("expected bridge stopped on conn reset");
+        assert_eq!(err.code, ErrorCode::BridgeStopped);
+        assert!(err.http_status.is_none());
     }
 
     #[tokio::test]
