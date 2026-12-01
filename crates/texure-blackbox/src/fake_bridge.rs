@@ -292,6 +292,36 @@ async fn handle_connection(
 
     // Check if this is a WebSocket upgrade request
     if req_str.contains("Upgrade: websocket") || req_str.contains("upgrade: websocket") {
+        let first_line = req_str.lines().next().unwrap_or("");
+        let mut req_parts = first_line.split_whitespace();
+        let req_method = req_parts.next().unwrap_or("");
+        let req_path = req_parts
+            .next()
+            .unwrap_or("")
+            .split('?')
+            .next()
+            .unwrap_or("");
+        match (req_method, req_path) {
+            ("GET", "/ws") => {}
+            _ => {
+                let err = json!({
+                    "error": {
+                        "code": "NOT_FOUND",
+                        "message": format!("Route not found: {req_method} {req_path}")
+                    }
+                });
+                let body = serde_json::to_vec(&err).expect("serialize NOT_FOUND response");
+                let resp = format!(
+                    "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    String::from_utf8_lossy(&body)
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.flush().await;
+                return;
+            }
+        }
+
         let expected_auth = format!("Bearer {}", state.expected_token);
         let has_valid_auth = req_str.lines().any(|l| {
             let l_trimmed = l.trim();
@@ -3215,5 +3245,36 @@ mod tests {
         assert_eq!(notif_err_json["error"]["code"], "NOTIFICATIONS_DISABLED");
 
         notif_server.stop();
+    }
+
+    #[tokio::test]
+    async fn test_fake_bridge_ws_upgrade_rejects_non_ws_path() {
+        let mut server = FakeBridgeServer::start(FakeBridgeConfig {
+            scenario_name: "static_screen".to_string(),
+            root_dir: ".".to_string(),
+            port: 0,
+            token: "test-token".to_string(),
+        })
+        .await
+        .expect("start fake bridge");
+
+        let mut stream = TcpStream::connect(server.addr).await.expect("connect");
+        let req = concat!(
+            "GET /not-ws HTTP/1.1\r\n",
+            "Host: 127.0.0.1\r\n",
+            "Connection: Upgrade\r\n",
+            "Upgrade: websocket\r\n",
+            "Sec-WebSocket-Version: 13\r\n",
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+            "Authorization: Bearer test-token\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.expect("write");
+        let mut buf = vec![0u8; 1024];
+        let n = stream.read(&mut buf).await.expect("read");
+        let resp = String::from_utf8_lossy(&buf[..n]);
+        assert!(resp.starts_with("HTTP/1.1 404 Not Found"), "resp: {resp}");
+        assert!(resp.contains("NOT_FOUND"), "resp: {resp}");
+
+        server.stop();
     }
 }

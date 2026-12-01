@@ -1,6 +1,7 @@
 pub mod ast_grep;
 pub mod docs_gate;
 pub mod hygiene;
+pub mod route_parity;
 pub mod scenario_dsl;
 
 use clap::Parser;
@@ -54,7 +55,10 @@ fn main() {
     // 1. Docs-gate checks (Class D)
     findings.extend(docs_gate::check_docs_gate(root));
 
-    // 2. Scenario DSL checks (Class D)
+    // 2. Route-parity checks across bridge-contract, BridgeServer.kt, fake_bridge.rs (Class D)
+    findings.extend(route_parity::check_route_parity(root));
+
+    // 3. Scenario DSL checks (Class D)
     findings.extend(scenario_dsl::check_scenarios(root));
 
     // 3. Hygiene checks (Class D)
