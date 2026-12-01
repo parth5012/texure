@@ -89,6 +89,25 @@ class BridgeServer(
         broadcastTreeChanged(treeExtractor.getRev())
     }
 
+    // NanoWSD.openWebSocket() cannot return an HTTP 404 Response, so enforce GET /ws before super.serve() upgrades.
+    override fun serve(session: IHTTPSession): Response {
+        val method = session.method
+        val uri = session.uri
+        if (isWebsocketRequested(session)) {
+            return if (method == Method.GET && uri == "/ws") {
+                super.serve(session)
+            } else {
+                jsonResponse(Response.Status.NOT_FOUND, JSONObject().apply {
+                    put("error", JSONObject().apply {
+                        put("code", "NOT_FOUND")
+                        put("message", "Route not found: ${method.name} $uri")
+                    })
+                })
+            }
+        }
+        return super.serve(session)
+    }
+
     override fun openWebSocket(session: IHTTPSession): WebSocket {
         return BridgeWebSocket(session)
     }
@@ -107,13 +126,19 @@ class BridgeServer(
         //    control-plane and exempt (BB-B12): the CLI `record` session drives the
         //    bridge while tool traffic stays locked by its own owner.
         val clientHandle = session.headers["remote-addr"] ?: session.remoteIpAddress ?: "client"
-        if (isRecordingRoute(method, uri)) {
+        if (isRecordingRoute(uri)) {
             return try {
                 when {
                     method == Method.POST && uri == "/recording/start" -> handleRecordingStart(session)
                     method == Method.POST && uri == "/recording/stop" -> handleRecordingStop(session)
                     method == Method.GET && uri == "/recording/export" -> handleRecordingExport()
-                    else -> handleRecordingDelete()
+                    method == Method.DELETE && uri == "/recording" -> handleRecordingDelete()
+                    else -> jsonResponse(Response.Status.NOT_FOUND, JSONObject().apply {
+                        put("error", JSONObject().apply {
+                            put("code", "NOT_FOUND")
+                            put("message", "Route not found: ${method.name} $uri")
+                        })
+                    })
                 }
             } catch (e: Exception) {
                 jsonResponse(Response.Status.INTERNAL_ERROR, JSONObject().apply {
@@ -187,9 +212,9 @@ class BridgeServer(
         }
         if (uri == "/logs") {
             return try {
-                when (method) {
-                    Method.GET -> handleGetLogs(session)
-                    Method.DELETE -> handleDeleteLogs()
+                when {
+                    method == Method.GET && uri == "/logs" -> handleGetLogs(session)
+                    method == Method.DELETE && uri == "/logs" -> handleDeleteLogs()
                     else -> jsonResponse(Response.Status.NOT_FOUND, JSONObject().apply {
                         put("error", JSONObject().apply {
                             put("code", "NOT_FOUND")
@@ -294,10 +319,8 @@ class BridgeServer(
 
     // --- Workflow recording control routes (contract: /recording/*, map #6 #23) ---
 
-    private fun isRecordingRoute(method: Method, uri: String): Boolean {
-        return (method == Method.POST && (uri == "/recording/start" || uri == "/recording/stop")) ||
-            (method == Method.GET && uri == "/recording/export") ||
-            (method == Method.DELETE && uri == "/recording")
+    private fun isRecordingRoute(uri: String): Boolean {
+        return uri == "/recording" || uri.startsWith("/recording/")
     }
 
     /** NanoHTTPD keep-alive hygiene: POST bodies must be drained, content ignored. */

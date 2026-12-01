@@ -1,0 +1,309 @@
+use super::docs_gate::Finding;
+use regex::Regex;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use std::sync::LazyLock;
+
+const CONTRACT_DOC: &str = "docs/bridge-contract.md";
+const KOTLIN_SERVER: &str =
+    "android/bridge/src/main/kotlin/com/texure/bridge/server/BridgeServer.kt";
+const FAKE_BRIDGE: &str = "crates/texure-blackbox/src/fake_bridge.rs";
+
+type RouteMap = BTreeMap<(String, String), usize>;
+
+static DOC_ROUTE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^#{3,4}\s+(GET|POST|PUT|DELETE|PATCH)\s+(/[^\s(]+)").unwrap());
+
+static KOTLIN_ROUTE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"method\s*==\s*Method\.(GET|POST|PUT|DELETE|PATCH)\s*&&\s*uri\s*==\s*"(/[^"]*)""#)
+        .unwrap()
+});
+
+static FAKE_ROUTE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"\(\s*"(GET|POST|PUT|DELETE|PATCH)"\s*,\s*"(/[^"]*)"\s*\)"#).unwrap()
+});
+
+/// Check bidirectional route parity between `docs/bridge-contract.md`,
+/// `BridgeServer.kt`, and `fake_bridge.rs`.
+pub fn check_route_parity(root_dir: &Path) -> Vec<Finding> {
+    let mut findings = Vec::new();
+
+    let contract_content = match read_target(root_dir, CONTRACT_DOC, &mut findings) {
+        Some(c) => c,
+        None => return findings,
+    };
+    let kotlin_content = match read_target(root_dir, KOTLIN_SERVER, &mut findings) {
+        Some(c) => c,
+        None => return findings,
+    };
+    let fake_content = match read_target(root_dir, FAKE_BRIDGE, &mut findings) {
+        Some(c) => c,
+        None => return findings,
+    };
+
+    let contract_routes = parse_contract_routes(&contract_content);
+    if contract_routes.is_empty() {
+        findings.push(Finding {
+            severity: "FAIL".to_string(),
+            rule: "route-parity/empty-contract".to_string(),
+            file: CONTRACT_DOC.to_string(),
+            line: 1,
+            message: format!("No route headings found in {CONTRACT_DOC}"),
+        });
+        return findings;
+    }
+
+    let kotlin_routes = parse_kotlin_routes(&kotlin_content);
+    let fake_routes = parse_fake_bridge_routes(&fake_content);
+
+    let kotlin_anchor = find_anchor_line(&kotlin_content, "override fun serveHttp(")
+        .or_else(|| kotlin_routes.values().copied().min())
+        .unwrap_or(1);
+    let fake_anchor = find_anchor_line(&fake_content, "match (method, path)")
+        .or_else(|| fake_routes.values().copied().min())
+        .unwrap_or(1);
+
+    for ((method, path), doc_line) in &contract_routes {
+        let key = (method.clone(), path.clone());
+        if !kotlin_routes.contains_key(&key) {
+            findings.push(Finding {
+                severity: "FAIL".to_string(),
+                rule: "route-parity/missing-in-kotlin".to_string(),
+                file: KOTLIN_SERVER.to_string(),
+                line: kotlin_anchor,
+                message: format!(
+                    "Route '{method} {path}' ({CONTRACT_DOC}:{doc_line}) missing in BridgeServer.kt — add handler in BridgeServer.kt or remove from {CONTRACT_DOC}"
+                ),
+            });
+        }
+        if !fake_routes.contains_key(&key) {
+            findings.push(Finding {
+                severity: "FAIL".to_string(),
+                rule: "route-parity/missing-in-fake-bridge".to_string(),
+                file: FAKE_BRIDGE.to_string(),
+                line: fake_anchor,
+                message: format!(
+                    "Route '{method} {path}' ({CONTRACT_DOC}:{doc_line}) missing in fake_bridge.rs — add (\"{method}\", \"{path}\") arm in fake_bridge.rs or remove from {CONTRACT_DOC}"
+                ),
+            });
+        }
+    }
+
+    report_undocumented(
+        &contract_routes,
+        &kotlin_routes,
+        KOTLIN_SERVER,
+        &mut findings,
+    );
+    report_undocumented(&contract_routes, &fake_routes, FAKE_BRIDGE, &mut findings);
+
+    findings
+}
+
+fn read_target(root_dir: &Path, rel_path: &str, findings: &mut Vec<Finding>) -> Option<String> {
+    let full = root_dir.join(rel_path);
+    if !full.exists() {
+        findings.push(Finding {
+            severity: "FAIL".to_string(),
+            rule: "route-parity/file-missing".to_string(),
+            file: rel_path.to_string(),
+            line: 1,
+            message: format!("Required route-parity target '{rel_path}' not found"),
+        });
+        return None;
+    }
+    match fs::read_to_string(&full) {
+        Ok(content) => Some(content),
+        Err(err) => {
+            findings.push(Finding {
+                severity: "FAIL".to_string(),
+                rule: "route-parity/read-error".to_string(),
+                file: rel_path.to_string(),
+                line: 1,
+                message: format!("Failed to read '{rel_path}': {err}"),
+            });
+            None
+        }
+    }
+}
+
+fn report_undocumented(
+    contract: &RouteMap,
+    impl_routes: &RouteMap,
+    impl_file: &str,
+    findings: &mut Vec<Finding>,
+) {
+    for ((method, path), line) in impl_routes {
+        if !contract.contains_key(&(method.clone(), path.clone())) {
+            findings.push(Finding {
+                severity: "FAIL".to_string(),
+                rule: "route-parity/undocumented-route".to_string(),
+                file: impl_file.to_string(),
+                line: *line,
+                message: format!(
+                    "Route '{method} {path}' in {impl_file} is not in {CONTRACT_DOC} — document it in {CONTRACT_DOC} first or remove the route"
+                ),
+            });
+        }
+    }
+}
+
+fn find_anchor_line(content: &str, needle: &str) -> Option<usize> {
+    content
+        .lines()
+        .enumerate()
+        .find(|(_, line)| line.contains(needle))
+        .map(|(idx, _)| idx + 1)
+}
+
+fn parse_contract_routes(content: &str) -> RouteMap {
+    let mut routes = BTreeMap::new();
+    let mut in_fence = false;
+
+    for (idx, line) in content.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if let Some(caps) = DOC_ROUTE_RE.captures(trimmed) {
+            let method = caps[1].to_string();
+            let path = caps[2].to_string();
+            routes.entry((method, path)).or_insert(idx + 1);
+        }
+    }
+
+    routes
+}
+
+fn parse_kotlin_routes(content: &str) -> RouteMap {
+    let mut routes = BTreeMap::new();
+    let mut in_block_comment = false;
+
+    for (idx, line) in content.lines().enumerate() {
+        let stripped = strip_line_comments(line, &mut in_block_comment);
+        for caps in KOTLIN_ROUTE_RE.captures_iter(&stripped) {
+            let method = caps[1].to_string();
+            let path = caps[2].to_string();
+            routes.entry((method, path)).or_insert(idx + 1);
+        }
+    }
+
+    routes
+}
+
+fn parse_fake_bridge_routes(content: &str) -> RouteMap {
+    let mut routes = BTreeMap::new();
+    let mut in_block_comment = false;
+
+    for (idx, line) in content.lines().enumerate() {
+        if line.trim_start().starts_with("#[cfg(test)]") {
+            break;
+        }
+        let stripped = strip_line_comments(line, &mut in_block_comment);
+        for caps in FAKE_ROUTE_RE.captures_iter(&stripped) {
+            let method = caps[1].to_string();
+            let path = caps[2].to_string();
+            routes.entry((method, path)).or_insert(idx + 1);
+        }
+    }
+
+    routes
+}
+
+/// Strip `//` and `/* ... */` comments outside string literals for one line.
+fn strip_line_comments(line: &str, in_block_comment: &mut bool) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    let mut in_string = false;
+
+    while i < bytes.len() {
+        if *in_block_comment {
+            if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                *in_block_comment = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+
+        if in_string {
+            let ch = line[i..].chars().next().unwrap();
+            out.push(ch);
+            if ch == '\\' && i + ch.len_utf8() < bytes.len() {
+                i += ch.len_utf8();
+                let esc = line[i..].chars().next().unwrap();
+                out.push(esc);
+                i += esc.len_utf8();
+                continue;
+            }
+            if ch == '"' {
+                in_string = false;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            break;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            *in_block_comment = true;
+            i += 2;
+            continue;
+        }
+
+        let ch = line[i..].chars().next().unwrap();
+        if ch == '"' {
+            in_string = true;
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_route_parity_on_repo() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let findings = check_route_parity(root);
+        assert!(
+            findings.is_empty(),
+            "Expected 0 route-parity findings on repo, found: {findings:#?}"
+        );
+    }
+
+    #[test]
+    fn test_parsers_ignore_comments_fences_and_cfg_test() {
+        let doc = "### GET /ui-tree\n```md\n### POST /example-only\n```\n#### POST /tag (note)\n";
+        let doc_routes = parse_contract_routes(doc);
+        assert_eq!(doc_routes.len(), 2);
+        assert!(doc_routes.contains_key(&("GET".to_string(), "/ui-tree".to_string())));
+        assert!(doc_routes.contains_key(&("POST".to_string(), "/tag".to_string())));
+
+        let kt = "// method == Method.POST && uri == \"/commented\"\n/* method == Method.DELETE && uri == \"/block\" */\nmethod == Method.GET && uri == \"/ws\"\n";
+        let kt_routes = parse_kotlin_routes(kt);
+        assert_eq!(kt_routes.len(), 1);
+        assert!(kt_routes.contains_key(&("GET".to_string(), "/ws".to_string())));
+
+        let fb = "(\"GET\", \"/ws\") => {}\n// (\"POST\", \"/commented\")\n#[cfg(test)]\nmod tests {\n    let _ = (\"POST\", \"/test-only\");\n}\n";
+        let fb_routes = parse_fake_bridge_routes(fb);
+        assert_eq!(fb_routes.len(), 1);
+        assert!(fb_routes.contains_key(&("GET".to_string(), "/ws".to_string())));
+    }
+}

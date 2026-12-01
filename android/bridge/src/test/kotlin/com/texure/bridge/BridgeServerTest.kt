@@ -462,4 +462,33 @@ class BridgeServerTest {
         val (_, histBodyAfter) = sendRequest("GET", "/network/history")
         assertEquals(0, JSONObject(histBodyAfter).getJSONArray("history").length())
     }
+
+    @Test
+    fun testWebSocketUpgradeRejectsNonWsPath() {
+        val executor = java.util.concurrent.Executors.newSingleThreadExecutor()
+        val future = executor.submit<String> {
+            java.net.Socket("127.0.0.1", testPort).use { socket ->
+                val req = buildString {
+                    append("GET /not-ws HTTP/1.1\r\n")
+                    append("Host: 127.0.0.1:$testPort\r\n")
+                    append("Connection: Upgrade\r\n")
+                    append("Upgrade: websocket\r\n")
+                    append("Sec-WebSocket-Version: 13\r\n")
+                    append("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n")
+                    append("Authorization: Bearer $testToken\r\n\r\n")
+                }
+                socket.getOutputStream().write(req.toByteArray(Charsets.UTF_8))
+                socket.getOutputStream().flush()
+                socket.soTimeout = 2000
+                socket.getInputStream().bufferedReader().readLine() ?: ""
+            }
+        }
+        while (!future.isDone) {
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+            Thread.sleep(10)
+        }
+        val statusLine = future.get()
+        executor.shutdown()
+        assertTrue("Expected 404 on /not-ws upgrade, got: $statusLine", statusLine.contains("404"))
+    }
 }
