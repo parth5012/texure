@@ -29,6 +29,13 @@
         android:contentDescription="Spike test clickable button"
         android:text="@string/test_button" />
 
+    <Button
+        android:id="@+id/btn_network"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:text="Test Network" />
+
     <EditText
         android:id="@+id/et_input"
         android:layout_width="match_parent"

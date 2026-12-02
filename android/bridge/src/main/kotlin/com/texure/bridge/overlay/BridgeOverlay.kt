@@ -35,6 +35,8 @@ class BridgeOverlay(
     private var infoText: TextView? = null
     private var crashText: TextView? = null
     private var qrImageView: ImageView? = null
+    private var startStopBtn: Button? = null
+    private var recordBtn: Button? = null
     private var showQr = false
     private var bridgeService: BridgeService? = null
     private var isBound = false
@@ -64,13 +66,13 @@ class BridgeOverlay(
     fun attach() {
         if (overlayContainer != null) return
         val act = activity ?: return
+        val decorView = act.window.decorView as? ViewGroup ?: return
+        if (decorView.findViewWithTag<View>("texure-bridge-overlay") != null) return
 
         BridgeService.activeActivity = act
 
         // Attach keep screen on for active debug sessions
         act.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-
-        val decorView = act.window.decorView as? ViewGroup ?: return
 
         val container = LinearLayout(act).apply {
             orientation = LinearLayout.VERTICAL
@@ -113,34 +115,36 @@ class BridgeOverlay(
             setPadding(0, 8, 0, 0)
         }
 
-        val startStopBtn = Button(act).apply {
+        val startBtn = Button(act).apply {
             text = "Start Service"
             textSize = 11f
             setOnClickListener {
                 if (bridgeService?.isRunning() == true) {
                     bridgeService?.stopBridge()
-                    text = "Start Service"
                 } else {
                     startForegroundService()
-                    text = "Stop Service"
                 }
                 updateDisplay()
             }
         }
-        buttonBar.addView(startStopBtn)
+        startStopBtn = startBtn
+        buttonBar.addView(startBtn)
 
         val rotateBtn = Button(act).apply {
             text = "Rotate Token"
             textSize = 11f
             setOnClickListener {
-                tokenManager.rotateToken()
-                bridgeService?.rotateToken()
+                if (bridgeService != null) {
+                    bridgeService?.rotateToken()
+                } else {
+                    tokenManager.rotateToken()
+                }
                 updateDisplay()
             }
         }
         buttonBar.addView(rotateBtn)
 
-        val recordBtn = Button(act).apply {
+        val recBtn = Button(act).apply {
             text = "Record"
             textSize = 11f
             setOnClickListener {
@@ -148,16 +152,15 @@ class BridgeOverlay(
                 if (controller != null) {
                     if (controller.isRecording()) {
                         controller.stop()
-                        text = "Record"
                     } else {
                         controller.start()
-                        text = "Stop Recording"
                     }
                 }
                 updateDisplay()
             }
         }
-        buttonBar.addView(recordBtn)
+        recordBtn = recBtn
+        buttonBar.addView(recBtn)
 
         val qrBtn = Button(act).apply {
             text = "Show QR"
@@ -223,9 +226,13 @@ class BridgeOverlay(
         val running = bridgeService?.isRunning() == true
         val portConflict = bridgeService?.isPortConflict() == true
         val recordingController = bridgeService?.getRecordingController()
+        val isRecording = recordingController?.isRecording() == true
 
-        val recordingStatus = if (recordingController?.isRecording() == true) {
-            " ● REC (${recordingController.count()} events)"
+        startStopBtn?.text = if (running) "Stop Service" else "Start Service"
+        recordBtn?.text = if (isRecording) "Stop Recording" else "Record"
+
+        val recordingStatus = if (isRecording) {
+            " ● REC (${recordingController?.count() ?: 0} events)"
         } else ""
 
         val statusText = if (portConflict) {

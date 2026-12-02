@@ -37,16 +37,33 @@ abstract class TexureOkHttpVisitorFactory : AsmClassVisitorFactory<TexureOkHttpP
             return false
         }
         val name = classData.className
-        return name == "okhttp3.OkHttpClient\$Builder" || name == "okhttp3/OkHttpClient\$Builder"
+        return name == "okhttp3.OkHttpClient\$Builder" ||
+            name == "okhttp3/OkHttpClient\$Builder" ||
+            name == "okhttp3.OkHttpClient" ||
+            name == "okhttp3/OkHttpClient"
     }
 }
 
 /**
- * ASM ClassVisitor targeting okhttp3.OkHttpClient$Builder.
+ * ASM ClassVisitor targeting okhttp3.OkHttpClient and okhttp3.OkHttpClient$Builder.
  */
 class TexureOkHttpClassVisitor(
     nextVisitor: ClassVisitor,
 ) : ClassVisitor(Opcodes.ASM9, nextVisitor) {
+
+    private var internalClassName: String? = null
+
+    override fun visit(
+        version: Int,
+        access: Int,
+        name: String?,
+        signature: String?,
+        superName: String?,
+        interfaces: Array<out String>?,
+    ) {
+        internalClassName = name
+        super.visit(version, access, name, signature, superName, interfaces)
+    }
 
     override fun visitMethod(
         access: Int,
@@ -56,8 +73,17 @@ class TexureOkHttpClassVisitor(
         exceptions: Array<out String>?,
     ): MethodVisitor {
         val mv = super.visitMethod(access, name, descriptor, signature, exceptions)
-        if (name == "build" && descriptor == "()Lokhttp3/OkHttpClient;") {
-            return TexureOkHttpBuildMethodVisitor(mv)
+        if (internalClassName == "okhttp3/OkHttpClient\$Builder" &&
+            name == "build" &&
+            descriptor == "()Lokhttp3/OkHttpClient;"
+        ) {
+            return TexureOkHttpBuildMethodVisitor(mv, builderLocalIndex = 0)
+        }
+        if (internalClassName == "okhttp3/OkHttpClient" &&
+            name == "<init>" &&
+            descriptor == "(Lokhttp3/OkHttpClient\$Builder;)V"
+        ) {
+            return TexureOkHttpBuildMethodVisitor(mv, builderLocalIndex = 1)
         }
         return mv
     }
@@ -65,10 +91,11 @@ class TexureOkHttpClassVisitor(
 
 /**
  * ASM MethodVisitor that injects TexureNetworkInterceptor.INSTANCE registration
- * into OkHttpClient.Builder.build().
+ * into OkHttpClient.Builder.build() and OkHttpClient(Builder).
  */
 class TexureOkHttpBuildMethodVisitor(
     mv: MethodVisitor,
+    private val builderLocalIndex: Int = 0,
 ) : MethodVisitor(Opcodes.ASM9, mv) {
 
     override fun visitCode() {
@@ -76,8 +103,8 @@ class TexureOkHttpBuildMethodVisitor(
 
         val alreadyAddedLabel = Label()
 
-        // 1. Check if this.interceptors().contains(TexureNetworkInterceptor.INSTANCE)
-        mv.visitVarInsn(Opcodes.ALOAD, 0)
+        // 1. Check if builder.interceptors().contains(TexureNetworkInterceptor.INSTANCE)
+        mv.visitVarInsn(Opcodes.ALOAD, builderLocalIndex)
         mv.visitMethodInsn(
             Opcodes.INVOKEVIRTUAL,
             "okhttp3/OkHttpClient\$Builder",
@@ -100,8 +127,8 @@ class TexureOkHttpBuildMethodVisitor(
         )
         mv.visitJumpInsn(Opcodes.IFNE, alreadyAddedLabel)
 
-        // 2. Add interceptor: this.addInterceptor(TexureNetworkInterceptor.INSTANCE)
-        mv.visitVarInsn(Opcodes.ALOAD, 0)
+        // 2. Add interceptor: builder.addInterceptor(TexureNetworkInterceptor.INSTANCE)
+        mv.visitVarInsn(Opcodes.ALOAD, builderLocalIndex)
         mv.visitFieldInsn(
             Opcodes.GETSTATIC,
             INTERCEPTOR_OWNER,
@@ -122,7 +149,7 @@ class TexureOkHttpBuildMethodVisitor(
     }
 
     override fun visitMaxs(maxStack: Int, maxLocals: Int) {
-        super.visitMaxs(maxOf(maxStack, 4), maxOf(maxLocals, 1))
+        super.visitMaxs(maxOf(maxStack, 4), maxOf(maxLocals, builderLocalIndex + 1))
     }
 
     companion object {

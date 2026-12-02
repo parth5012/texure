@@ -99,7 +99,7 @@ class SpikeInjectionDeviceTest {
 
         // 2. Dispatch scroll gesture on scrollview
         scenario.onActivity { activity ->
-            val scrollView = activity.findViewById<ScrollView>(R.id.scroll_view)
+            val scrollView = activity.findViewById<ScrollView>(R.id.scroll_container)
             val loc = IntArray(2)
             scrollView.getLocationInWindow(loc)
             val startX = loc[0] + scrollView.width / 2f
@@ -123,7 +123,7 @@ class SpikeInjectionDeviceTest {
 
         Thread.sleep(300)
         scenario.onActivity { activity ->
-            val scrollView = activity.findViewById<ScrollView>(R.id.scroll_view)
+            val scrollView = activity.findViewById<ScrollView>(R.id.scroll_container)
             assertTrue("ScrollView should handle scroll event", scrollView.scrollY >= 0)
         }
         scenario.close()
@@ -216,5 +216,17 @@ class SpikeInjectionDeviceTest {
         }
 
         scenario.close()
+    }
+
+    @Test
+    fun spikeAcceptance6_asmOkHttpInterceptorInjected() {
+        val client = okhttp3.OkHttpClient()
+        val hasBridgeInterceptor = client.interceptors.any {
+            it.javaClass.name == "com.texure.bridge.network.TexureNetworkInterceptor"
+        }
+        assertTrue(
+            "Expected AGP ASM instrumentation to weave TexureNetworkInterceptor into OkHttpClient",
+            hasBridgeInterceptor
+        )
     }
 }
