@@ -49,13 +49,19 @@ texure/
     src/                  # React + TypeScript frontend (QR pairing, status dashboard)
   contract/
     fixtures/             # golden JSON, shared Kotlin<->Rust
-  tests/blackbox/         # scenario JSONs (schema_version 1)
+  tests/
+    blackbox/             # scenario JSONs (schema_version 1)
+    e2e/                  # modular Python E2E suite (fast/browser/device/full)
 ```
 
 ## Commands
 
 | Task | Command | Status |
 |------|---------|--------|
+| E2E unit self-test | `python -m unittest discover -s tests/e2e -p "test_*_unit.py"` | live |
+| E2E fast gate (L0-L2 + FakeBridge) | `python tests/e2e/run_e2e.py --tier fast` | live |
+| E2E browser Playwright checks | `python tests/e2e/run_e2e.py --tier browser` | live |
+| E2E live device suite (L3) | `python tests/e2e/run_e2e.py --tier device --serial <id> [--agent-device <cmd>]` | live |
 | Docs-gate lint (L0) | `cargo run -p texure-lint` | live (#5 P0) |
 | Lint report only | `cargo run -p texure-lint -- --report lint-report.json` | live (#5 P0) |
 | Blackbox full run | `cargo run -p texure-blackbox -- --target all --report out.json` | live (#3, #17, #19) |

@@ -1,5 +1,40 @@
 # Log
 
+## 2026-12-02 (session) — Modular E2E Test Suite (`tests/e2e/`), Playwright Browser E2E & Live `Small_Phone` Run
+- Scope: Built modular E2E orchestration & live-device/browser test suite under `tests/e2e/` (`run_e2e.py`, `harness/`, `suites/`, `test_e2e_unit.py`, `README.md`) incorporating Council Round 1 reviews (`opencode/beam-free` 7/10, `gemini-4-hydrogen` 8.5/10; `gemini-3.8-flash` unavailable in provider capability advertisement). Updated `docs/repo-map.md`.
+- Suites & Harness Added:
+  - `tests/e2e/harness/`: stdlib `McpClient` (env-scrubbed, timeout-guarded), HTTP/tree helper (`bridge_client.py`), stdlib RFC 6455 `WsClient` (`ws_client.py`), `FakeBridge` + WS `/tunnel` proxy (`fake_bridge.py`), setup-only ADB + optional `agent-device` controller (`adb.py`), deterministic failure evidence writer (`.tmp/evidence/e2e-<ts>-<case>/` -> `step.md`, `tree.json`, `screenshot.png`, `logcat.txt`).
+  - `tests/e2e/suites/`: `suite_fast_l0_l2.py` (L0 `texure-lint`, core Rust unit tests, `texure-blackbox --target all`, Companion Vitest 7/7 files / 37/37 tests, plus `--tier full` Gradle G1 release-leak & connected tests), `suite_mcp_e2e.py`, `suite_bridge_e2e.py` (`409 BUSY` `10.0.2.15` isolation, AGP ASM OkHttp `btn_network` interception, DB/prefs/snapshots/reset, `pm revoke` -> 403 `NOTIFICATIONS_DISABLED` recovery, `/config/stress`, `texure-blackbox record` + `replay --target http`), `suite_server_browser_e2e.py` (`pair`, `auto` OFFLINE, `--enable-tunnel` WS RPC routing, `inspect` + 403 origin guard, Playwright Chromium tests for `inspect.html` & `companion/` Vite dashboard), `suite_device_lifecycle_e2e.py`.
+- Key Defects / Blockers Observed by Live E2E:
+  - **Pre-existing Companion APK launch crash**: `companion/src-tauri/gen/android/app/src/main/AndroidManifest.xml:25` declares `Theme.DeviceDefault.NoActionBar` while `MainActivity` extends `AppCompatActivity`, throwing `IllegalStateException` (`Theme.AppCompat` required) seconds after launch (`lifecycle.companion_apk_launch` reported `BLOCKED` cleanly).
+  - Unimplemented / emulator-blocked surfaces surfaced honestly as `BLOCKED`: `NsdManager` `code 0` on `_texure._tcp.local.`, `BridgeServer.setHumanSteering()` missing production caller, Shizuku `R7-R10` (no daemon), `texure-server --lifecycle-probe` (`device_state` pending).
+- Verification:
+  - Unit (`test_e2e_unit.py`): 6/6 OK (`python -m unittest discover -s tests/e2e -p "test_*_unit.py"`).
+  - Fast Gate (`--tier fast`): 5/5 PASS (`fast.l0_l2_parallel_gate`, `server.pair_qr_cli`, `server.mdns_auto_offline`, `server.reverse_tunnel_routing`, `server.inspect_http_ws_and_origin`).
+  - Browser (`--tier browser`): 2/2 PASS (Chromium Playwright on `inspect.html` & `companion/` Vite UI).
+  - Live Device (`--tier device --with-browser --serial emulator-5554`): 27 total — **25 PASS, 0 FAIL, 2 BLOCKED** (`lifecycle.companion_apk_launch`, `lifecycle.blocked_surface_probes`), recorded to `e2e_device_run.mp4`.
+VERIFY: L0 pass (`texure-lint`, `git diff --check`) · L1/L2 pass (`--tier fast` 5/5 + `test_e2e_unit.py` 6/6 + `browser` 2/2) · L3 pass (`--tier device --with-browser`: 25 PASS, 0 FAIL, 2 BLOCKED)
+EVIDENCE: C:/Users/DELL/.t3/userdata/providers/antigravity/ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32/antigravity-acp/brain/54521071-978f-4578-9958-3e82fb2c727c/e2e_device_run.mp4
+
+## 2026-12-01 (session) — Small_Phone On-Device Full-Feature Verification & Council Review
+- Scope: Booted T3-managed Android emulator `Small_Phone` (Android 17), fixed blockers uncovered during Council Round 1 & live device execution, ran full build/L0/L1/L2/L3 verification with MP4 screen recording (`texure_on_device_test.mp4`), and completed Council Round 2 (`gemini-4-hydrogen` 9.0/10 `APPROVE`, `opencode/beam-free` 9/10 `APPROVE`; `gemini-3.8-flash` unavailable in Round 2 due to provider model advertisement after Round 1 7.5/10).
+- Fixes applied (uncommitted working tree):
+  - `android/gradle-plugin/src/main/kotlin/com/texure/gradle/TexureOkHttpVisitorFactory.kt` + `TexureOkHttpVisitorTest.kt`: live `connectedDebugAndroidTest` caught that `OkHttpClient()` calls `OkHttpClient.<init>(Builder)` directly and never invokes `Builder.build()`; extended ASM visitor to instrument both `Builder.build()` (local 0) and `OkHttpClient.<init>(Builder)` (local 1) with `contains()` deduplication.
+  - `android/sample/src/androidTest/kotlin/com/texure/sample/SpikeInjectionDeviceTest.kt`: fixed `R.id.scroll_view` → `R.id.scroll_container` and added `spikeAcceptance6_asmOkHttpInterceptorInjected`.
+  - `android/sample/src/main/kotlin/com/texure/sample/MainActivity.kt` + `activity_main.xml`: removed duplicate manual `BridgeOverlay.install`/`detach` reflection (Guardrail G2), added `btn_network` (`OkHttpClient()` ping), and added debug-only `texure://sample/crash` deep-link trigger.
+  - `android/bridge/src/main/kotlin/com/texure/bridge/overlay/BridgeOverlay.kt`: added `texure-bridge-overlay` tag idempotency check in `attach()`, eliminated double token rotation, and synced `startStopBtn`/`recordBtn` labels in `updateDisplay()`.
+- Findings & boundaries observed on `Small_Phone`:
+  - `MdnsAdvertiser` (`_texure._tcp.local.`) failed at runtime in Android `NsdManager` (`code 0`), keeping static-IP bridge operation intact via its non-fatal guard; `TEXURE_URL=auto` timed out cleanly to `OFFLINE` under QEMU NAT.
+  - `com.texure.companion` APK built and launched (`pidof` 11271), with `MainActivity` having no UI view (`appstate` stayed on `com.texure.sample`) and Shizuku R7–R10 emulator-blocked (no Shizuku daemon).
+- Verification:
+  - L0 Static: `cargo run --offline -p texure-lint` (0 findings), `git diff --check` (clean).
+  - L1 Unit: `.\android\gradlew.bat --no-daemon :gradle-plugin:test :bridge:testDebugUnitTest :sample:testDebugUnitTest` (passed), `:sample:assembleRelease` (`checkTexureReleaseLeakRelease` passed), `cargo test -p texure-contract -p texure-lint -p texure-server -p texure-blackbox` (passed before Android-only edits).
+  - L2 Blackbox: `cargo run -p texure-blackbox -- --target all` (103 total: 75 passed, 0 failed, 22 skipped, 6 device-skipped, run before Android-only edits).
+  - L3 Device (`Small_Phone`): `.\android\gradlew.bat --no-daemon :sample:connectedDebugAndroidTest` (6/6 passed, 0 failed, 0 skipped) + recorded 33-check live suite (32 PASS, 1 BLOCKED `mdns.android_registration`, 0 FAIL).
+VERIFY: L0 pass · L1 pass · L2 pass(75/103, 22 skip, 6 device-skip) · L3 pass(6/6 connectedDebugAndroidTest + 32/33 live suite, 1 BLOCKED: NsdManager code 0)
+EVIDENCE: C:/Users/DELL/.t3/userdata/providers/antigravity/ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32/antigravity-acp/brain/54521071-978f-4578-9958-3e82fb2c727c/on-device-run/texure_on_device_test.mp4
+FLIPS: spikeAcceptance6_asmOkHttpInterceptorInjected + 32 live build-feature checks green on Small_Phone
+
 ## 2026-11-29 (session) — Wayfinder map 23 (#147) Error taxonomy scenario & fixture coverage
 - Scope: HITL ticket (#144), 2 AFK tickets (#145, #146) executed end-to-end in single-PR mode (< 5 tickets) on branch `wf/147-error-taxonomy`.
 - HITL #144: Grilling session partitioned all 26 error codes (+ 1 non-error `WAIT_TIMEOUT`) in `docs/bridge-contract.md` by surface, L2 twin vs `device`-only (`APP_NOT_FOREGROUND`, `SCREEN_OFF`, `DEVICE_LOCKED` get L2 twins in `capture_failed.json` alongside `BB-B5`/`BB-B6`; `HUMAN_STEERING` stays `device`-tagged `BB-B7`; `BRIDGE_STOPPED` stays L1/`BB-B9`; `PORT_IN_USE` stays device-only with no HTTP/L2 twin), scenario IDs `BB-E1`..`BB-E4`, and 20 individual `error_<code_lower>.json` contract fixtures (omitting `PORT_IN_USE` and `WAIT_TIMEOUT`). Recorded Code-to-Test-ID matrix in `docs/behavior-spec.md` §5.1. Closed #144.
