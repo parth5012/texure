@@ -14,7 +14,7 @@
   - Browser (`--tier browser`): 2/2 PASS (Chromium Playwright on `inspect.html` & `companion/` Vite UI).
   - Live Device (`--tier device --with-browser --serial emulator-5554`): 27 total — **25 PASS, 0 FAIL, 2 BLOCKED** (`lifecycle.companion_apk_launch`, `lifecycle.blocked_surface_probes`), recorded to `e2e_device_run.mp4`.
 VERIFY: L0 pass (`texure-lint`, `git diff --check`) · L1/L2 pass (`--tier fast` 5/5 + `test_e2e_unit.py` 6/6 + `browser` 2/2) · L3 pass (`--tier device --with-browser`: 25 PASS, 0 FAIL, 2 BLOCKED)
-EVIDENCE: C:/Users/DELL/.t3/userdata/providers/antigravity/ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32/antigravity-acp/brain/54521071-978f-4578-9958-3e82fb2c727c/e2e_device_run.mp4
+EVIDENCE: .tmp/evidence/ + e2e_device_run.mp4 (session artifact)
 
 ## 2026-12-01 (session) — Small_Phone On-Device Full-Feature Verification & Council Review
 - Scope: Booted T3-managed Android emulator `Small_Phone` (Android 17), fixed blockers uncovered during Council Round 1 & live device execution, ran full build/L0/L1/L2/L3 verification with MP4 screen recording (`texure_on_device_test.mp4`), and completed Council Round 2 (`gemini-4-hydrogen` 9.0/10 `APPROVE`, `opencode/beam-free` 9/10 `APPROVE`; `gemini-3.8-flash` unavailable in Round 2 due to provider model advertisement after Round 1 7.5/10).
@@ -32,7 +32,7 @@ EVIDENCE: C:/Users/DELL/.t3/userdata/providers/antigravity/ac0a3dfd6dddb20962cec
   - L2 Blackbox: `cargo run -p texure-blackbox -- --target all` (103 total: 75 passed, 0 failed, 22 skipped, 6 device-skipped, run before Android-only edits).
   - L3 Device (`Small_Phone`): `.\android\gradlew.bat --no-daemon :sample:connectedDebugAndroidTest` (6/6 passed, 0 failed, 0 skipped) + recorded 33-check live suite (32 PASS, 1 BLOCKED `mdns.android_registration`, 0 FAIL).
 VERIFY: L0 pass · L1 pass · L2 pass(75/103, 22 skip, 6 device-skip) · L3 pass(6/6 connectedDebugAndroidTest + 32/33 live suite, 1 BLOCKED: NsdManager code 0)
-EVIDENCE: C:/Users/DELL/.t3/userdata/providers/antigravity/ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32/antigravity-acp/brain/54521071-978f-4578-9958-3e82fb2c727c/on-device-run/texure_on_device_test.mp4
+EVIDENCE: .tmp/evidence/ + texure_on_device_test.mp4 (session artifact)
 FLIPS: spikeAcceptance6_asmOkHttpInterceptorInjected + 32 live build-feature checks green on Small_Phone
 
 ## 2026-11-29 (session) — Wayfinder map 23 (#147) Error taxonomy scenario & fixture coverage

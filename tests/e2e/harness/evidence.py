@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -26,8 +27,8 @@ def write_evidence_bundle(
 ) -> Path:
     """Write a diagnostic bundle (`step.md`, `tree.json`, `screenshot.png`, `logcat.txt`)."""
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    bundle_dir = evidence_root / f"e2e-{ts}-{_slugify(case_id)}"
-    bundle_dir.mkdir(parents=True, exist_ok=True)
+    evidence_root.mkdir(parents=True, exist_ok=True)
+    bundle_dir = Path(tempfile.mkdtemp(prefix=f"e2e-{ts}-{_slugify(case_id)}-", dir=evidence_root))
 
     step_lines = [
         f"# E2E Failure Evidence: {suite}/{case_id}",
