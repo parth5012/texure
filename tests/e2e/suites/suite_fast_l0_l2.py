@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import shutil
-from concurrent.futures import ThreadPoolExecutor
 
 from harness.adb import run_cmd
 from harness.models import CaseSpec, E2EContext, Tier
@@ -15,8 +14,8 @@ def _gradle_cmd(ctx: E2EContext, *tasks: str) -> list[str]:
     return [str(ctx.repo_root / "android" / wrapper), "--no-daemon", *tasks]
 
 
-def case_fast_parallel_gate(ctx: E2EContext) -> None:
-    """Run Rust L0-L2 checks sequentially (no .cargo-lock contention) alongside Companion Vitest."""
+def case_rust_l0_l2_gate(ctx: E2EContext) -> None:
+    """Run Rust L0 texure-lint, core crate unit tests, and L2 texure-blackbox --target all sequentially."""
     rust_steps: list[tuple[str, list[str]]] = [
         ("texure-lint", ["cargo", "run", "--offline", "-p", "texure-lint"]),
         (
@@ -38,40 +37,31 @@ def case_fast_parallel_gate(ctx: E2EContext) -> None:
         ("texure-blackbox", ["cargo", "run", "--offline", "-p", "texure-blackbox", "--", "--target", "all"]),
     ]
 
-    def run_rust_chain() -> list[str]:
-        errs: list[str] = []
-        for name, cmd in rust_steps:
-            res = run_cmd(cmd, timeout=300, cwd=ctx.repo_root)
-            if res.returncode != 0:
-                tail = (res.stdout + "\n" + res.stderr)[-800:]
-                errs.append(f"{name} exited {res.returncode}: {tail}")
-        return errs
+    failures: list[str] = []
+    for name, cmd in rust_steps:
+        res = run_cmd(cmd, timeout=300, cwd=ctx.repo_root)
+        if res.returncode != 0:
+            tail = (res.stdout + "\n" + res.stderr)[-800:]
+            failures.append(f"{name} exited {res.returncode}: {tail}")
+    if failures:
+        raise AssertionError("Rust L0-L2 gate failures:\n" + "\n---\n".join(failures))
 
+
+def case_companion_vitest(ctx: E2EContext) -> None:
+    """Run Companion Vitest suite, reporting SKIP explicitly if vitest/pnpm is unavailable."""
     companion_dir = ctx.repo_root / "companion"
     vitest_bin = companion_dir / "node_modules" / ".bin" / ("vitest.cmd" if ctx.is_windows else "vitest")
-    vitest_cmd: list[str] | None = None
     if vitest_bin.exists():
-        vitest_cmd = [str(vitest_bin), "run"]
+        cmd = [str(vitest_bin), "run"]
     else:
         pnpm = shutil.which("pnpm")
-        if pnpm:
-            vitest_cmd = [pnpm, "test"]
+        if not pnpm:
+            raise SkipCase("neither local companion vitest binary nor pnpm is available")
+        cmd = [pnpm, "test"]
 
-    failures: list[str] = []
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        rust_fut = pool.submit(run_rust_chain)
-        vitest_fut = (
-            pool.submit(run_cmd, vitest_cmd, timeout=300, cwd=companion_dir)
-            if vitest_cmd is not None
-            else None
-        )
-        failures.extend(rust_fut.result())
-        if vitest_fut is not None:
-            vres = vitest_fut.result()
-            if vres.returncode != 0:
-                failures.append(f"companion-vitest exited {vres.returncode}: {(vres.stdout + vres.stderr)[-800:]}")
-    if failures:
-        raise AssertionError("Fast L0-L2 gate failures:\n" + "\n---\n".join(failures))
+    res = run_cmd(cmd, timeout=300, cwd=companion_dir)
+    if res.returncode != 0:
+        raise AssertionError(f"companion-vitest exited {res.returncode}: {(res.stdout + res.stderr)[-800:]}")
 
 
 def case_gradle_unit_and_release_leak(ctx: E2EContext) -> None:
@@ -107,12 +97,20 @@ def case_gradle_connected_android_test(ctx: E2EContext) -> None:
 
 CASES: list[CaseSpec] = [
     CaseSpec(
-        case_id="fast.l0_l2_parallel_gate",
+        case_id="fast.l0_l2_rust_gate",
         suite="fast_l0_l2",
         tier=Tier.FAST,
-        description="L0 texure-lint, L1 cargo workspace tests, L2 blackbox (--target all), Companion Vitest",
-        features=("texure-lint", "rust-unit", "blackbox-all", "companion-vitest"),
-        fn=case_fast_parallel_gate,
+        description="L0 texure-lint, L1 core Rust unit tests, and L2 blackbox (--target all)",
+        features=("texure-lint", "rust-unit", "blackbox-all"),
+        fn=case_rust_l0_l2_gate,
+    ),
+    CaseSpec(
+        case_id="fast.companion_vitest",
+        suite="fast_l0_l2",
+        tier=Tier.FAST,
+        description="Companion React dashboard Vitest suite",
+        features=("companion-vitest",),
+        fn=case_companion_vitest,
     ),
     CaseSpec(
         case_id="full.gradle_unit_and_g1_release_leak",

@@ -83,35 +83,41 @@ def case_rotate_token_and_stop_start_overlay(ctx: E2EContext) -> None:
     snap2 = dev.agent("snapshot", "-i")
     m_stop = re.search(r"@(e\d+)\s+.*Stop Service", snap2.stdout, re.IGNORECASE)
     assert m_stop, f"Stop Service not found: {snap2.stdout[:300]}"
-    dev.agent("press", f"@{m_stop.group(1)}", "--settle")
+    p_stop = dev.agent("press", f"@{m_stop.group(1)}", "--settle")
+    assert p_stop.returncode == 0, f"Stop Service press failed: {p_stop.stdout} {p_stop.stderr}"
     time.sleep(0.8)
 
-    stopped_ok = False
     try:
-        http_json("GET", "/ui-tree", base_url=ctx.bridge_url, token=ctx.token, timeout=2.0)
-    except Exception:
-        stopped_ok = True
-    assert stopped_ok, "Bridge stayed reachable after pressing Stop Service"
-
-    snap3 = dev.agent("snapshot", "-i")
-    m_start = re.search(r"@(e\d+)\s+.*Start Service", snap3.stdout, re.IGNORECASE)
-    assert m_start, f"Start Service not found after Stop: {snap3.stdout[:300]}"
-    dev.agent("press", f"@{m_start.group(1)}", "--settle")
-    time.sleep(1.5)
-    ctx.token, _ = dev.extract_token_from_logcat()
+        stopped_ok = False
+        try:
+            http_json("GET", "/ui-tree", base_url=ctx.bridge_url, token=ctx.token, timeout=2.0)
+        except Exception:
+            stopped_ok = True
+        assert stopped_ok, "Bridge stayed reachable after pressing Stop Service"
+    finally:
+        snap3 = dev.agent("snapshot", "-i")
+        m_start = re.search(r"@(e\d+)\s+.*Start Service", snap3.stdout, re.IGNORECASE)
+        if m_start:
+            p_start = dev.agent("press", f"@{m_start.group(1)}", "--settle")
+            assert p_start.returncode == 0, f"Start Service press failed: {p_start.stdout} {p_start.stderr}"
+            time.sleep(1.5)
+        else:
+            dev.launch_app("com.texure.sample", relaunch=True)
+            time.sleep(2.5)
+        ctx.token, _ = dev.extract_token_from_logcat()
     st_up, _, _ = http_json("GET", "/ui-tree", base_url=ctx.bridge_url, token=ctx.token)
     assert st_up == 200, f"Start Service failed to restore /ui-tree: {st_up}"
 
 
 def case_last_crash_and_banner(ctx: E2EContext) -> None:
-    """Verify /last-crash 404 -> debug crash -> relaunch -> 200 crash bundle + update ctx.token."""
+    """Verify /last-crash 404 or prior timestamp -> debug crash -> relaunch -> new 200 crash bundle."""
     dev = DeviceController(ctx.serial, ctx.agent_device)
-    st_404, _, b_404 = http_json("GET", "/last-crash", base_url=ctx.bridge_url, token=ctx.token)
-    if st_404 == 200:
-        # Prior run crashed already; clear via fresh install/stop state before asserting clean 404? Keep flexible:
-        pass
+    st_init, _, b_init = http_json("GET", "/last-crash", base_url=ctx.bridge_url, token=ctx.token)
+    prev_ts = 0
+    if st_init == 200:
+        prev_ts = int(b_init.get("timestamp", 0))
     else:
-        assert st_404 == 404 and b_404["error"]["code"] == "NOT_FOUND", (st_404, b_404)
+        assert st_init == 404 and b_init["error"]["code"] == "NOT_FOUND", (st_init, b_init)
 
     try:
         http_json("POST", "/intent", base_url=ctx.bridge_url, token=ctx.token, body={"uri": "texure://sample/crash"})
@@ -124,6 +130,7 @@ def case_last_crash_and_banner(ctx: E2EContext) -> None:
     ctx.token, _ = dev.extract_token_from_logcat()
     st_200, _, b_200 = http_json("GET", "/last-crash", base_url=ctx.bridge_url, token=ctx.token)
     assert st_200 == 200 and "Texure sample debug crash" in b_200.get("stack_trace", ""), (st_200, b_200)
+    assert int(b_200.get("timestamp", 0)) > prev_ts, f"Expected fresh crash timestamp > {prev_ts}, got {b_200.get('timestamp')}"
 
 
 def case_companion_apk_launch(ctx: E2EContext) -> None:

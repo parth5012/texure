@@ -113,7 +113,11 @@ def execute_case(ctx: E2EContext, spec: CaseSpec) -> Status:
     except Exception as exc:
         elapsed_ms = int((time.monotonic() - start) * 1000)
         detail = f"{type(exc).__name__}: {exc}"
-        ev_dir = _capture_failure_evidence(ctx, spec, detail)
+        ev_dir = ""
+        try:
+            ev_dir = _capture_failure_evidence(ctx, spec, detail)
+        except Exception as ev_exc:
+            detail = f"{detail} (evidence capture failed: {type(ev_exc).__name__}: {ev_exc})"
         ctx.record(
             spec.case_id,
             spec.suite,

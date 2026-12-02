@@ -27,8 +27,42 @@ def encode_ws_frame(opcode: int, payload: bytes) -> bytes:
     return bytes(header) + mask + masked_payload
 
 
-def read_ws_raw_frame(read_exact: Callable[[int], bytes]) -> tuple[int, bytes]:
-    """Read one RFC 6455 frame and return `(opcode, unmasked_payload)`."""
+def try_pop_ws_frame(buf: bytearray) -> Optional[tuple[bool, int, bytes]]:
+    """Inspect `buf` non-destructively; pop and return `(fin, opcode, payload)` only when complete."""
+    if len(buf) < 2:
+        return None
+    b1, b2 = buf[0], buf[1]
+    fin = (b1 & 0x80) != 0
+    opcode = b1 & 0x0F
+    masked = (b2 & 0x80) != 0
+    length = b2 & 0x7F
+    offset = 2
+    if length == 126:
+        if len(buf) < offset + 2:
+            return None
+        length = struct.unpack("!H", buf[offset : offset + 2])[0]
+        offset += 2
+    elif length == 127:
+        if len(buf) < offset + 8:
+            return None
+        length = struct.unpack("!Q", buf[offset : offset + 8])[0]
+        offset += 8
+    mask_len = 4 if masked else 0
+    total = offset + mask_len + length
+    if len(buf) < total:
+        return None
+    mask = bytes(buf[offset : offset + 4]) if masked else b""
+    offset += mask_len
+    payload = bytearray(buf[offset : offset + length])
+    if masked:
+        for i in range(length):
+            payload[i] ^= mask[i % 4]
+    del buf[:total]
+    return fin, opcode, bytes(payload)
+
+
+def read_ws_frame(read_exact: Callable[[int], bytes]) -> Optional[str]:
+    """Read one RFC 6455 frame; return UTF-8 text payload or None on control frame."""
     b1, b2 = read_exact(2)
     opcode = b1 & 0x0F
     masked = (b2 & 0x80) != 0
@@ -42,12 +76,6 @@ def read_ws_raw_frame(read_exact: Callable[[int], bytes]) -> tuple[int, bytes]:
     if masked:
         for i in range(length):
             payload[i] ^= mask[i % 4]
-    return opcode, bytes(payload)
-
-
-def read_ws_frame(read_exact: Callable[[int], bytes]) -> Optional[str]:
-    """Read one RFC 6455 frame; return UTF-8 text payload or None on control frame."""
-    opcode, payload = read_ws_raw_frame(read_exact)
     if opcode == 0x8:
         raise RuntimeError("WS connection closed by peer")
     if opcode in (0x9, 0xA):
@@ -58,7 +86,7 @@ def read_ws_frame(read_exact: Callable[[int], bytes]) -> Optional[str]:
 
 
 class WsClient:
-    """Bidirectional stdlib WebSocket client supporting text and ping/pong frames."""
+    """Bidirectional stdlib WebSocket client preserving incomplete frames and strict deadlines."""
 
     def __init__(
         self,
@@ -72,7 +100,8 @@ class WsClient:
         key = base64.b64encode(os.urandom(16)).decode("ascii")
         self.sock = socket.create_connection((host, port), timeout=timeout)
         self.sock.settimeout(timeout)
-        self._buf = b""
+        self._buf = bytearray()
+        self._fragments = bytearray()
         req_lines = [
             f"GET {path} HTTP/1.1",
             f"Host: {host}:{port}",
@@ -85,27 +114,28 @@ class WsClient:
             req_lines.append(f"{hdr_k}: {hdr_v}")
         self.sock.sendall(("\r\n".join(req_lines) + "\r\n\r\n").encode("utf-8"))
 
+        deadline = time.monotonic() + timeout
         while b"\r\n\r\n" not in self._buf:
-            chunk = self.sock.recv(4096)
-            if not chunk:
-                self.close()
-                raise RuntimeError("WS handshake closed early")
-            self._buf += chunk
+            self._recv_more(deadline)
         header_end = self._buf.index(b"\r\n\r\n") + 4
-        status_line = self._buf[:header_end].decode("utf-8", errors="replace").splitlines()[0]
+        status_line = bytes(self._buf[:header_end]).decode("utf-8", errors="replace").splitlines()[0]
         if "101" not in status_line:
             self.close()
             raise RuntimeError(f"WS handshake failed: {status_line}")
-        self._buf = self._buf[header_end:]
+        del self._buf[:header_end]
 
-    def _read_exact(self, n: int) -> bytes:
-        while len(self._buf) < n:
+    def _recv_more(self, deadline: float) -> None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("WS receive deadline exceeded")
+        self.sock.settimeout(remaining)
+        try:
             chunk = self.sock.recv(4096)
-            if not chunk:
-                raise RuntimeError("WS closed before frame")
-            self._buf += chunk
-        out, self._buf = self._buf[:n], self._buf[n:]
-        return out
+        except socket.timeout as exc:
+            raise TimeoutError("WS socket receive timed out") from exc
+        if not chunk:
+            raise RuntimeError("WS connection closed before frame completed")
+        self._buf.extend(chunk)
 
     def send_text(self, text: str) -> None:
         self.sock.sendall(encode_ws_frame(0x1, text.encode("utf-8")))
@@ -114,10 +144,13 @@ class WsClient:
         self.sock.sendall(encode_ws_frame(0xA, payload))
 
     def recv_text(self, timeout: float = 5.0) -> str:
-        deadline = time.time() + timeout
-        self.sock.settimeout(timeout)
-        while time.time() < deadline:
-            opcode, payload = read_ws_raw_frame(self._read_exact)
+        deadline = time.monotonic() + timeout
+        while True:
+            frame = try_pop_ws_frame(self._buf)
+            if frame is None:
+                self._recv_more(deadline)
+                continue
+            fin, opcode, payload = frame
             if opcode == 0x8:
                 raise RuntimeError("WS connection closed by peer")
             if opcode == 0x9:
@@ -126,8 +159,20 @@ class WsClient:
             if opcode == 0xA:
                 continue
             if opcode == 0x1:
-                return payload.decode("utf-8", errors="replace")
-        raise TimeoutError("No WS text frame received")
+                if fin and not self._fragments:
+                    return payload.decode("utf-8", errors="replace")
+                self._fragments.extend(payload)
+                if fin:
+                    out = bytes(self._fragments).decode("utf-8", errors="replace")
+                    self._fragments.clear()
+                    return out
+            elif opcode == 0x0 and self._fragments:
+                self._fragments.extend(payload)
+                if fin:
+                    out = bytes(self._fragments).decode("utf-8", errors="replace")
+                    self._fragments.clear()
+                    return out
+
 
     def close(self) -> None:
         try:

@@ -16,7 +16,9 @@ import run_e2e  # noqa: E402
 from harness.bridge_client import find_node, http_json  # noqa: E402
 from harness.evidence import write_evidence_bundle  # noqa: E402
 from harness.fake_bridge import start_fake_bridge  # noqa: E402
-from harness.ws_client import encode_ws_frame, read_ws_frame  # noqa: E402
+from harness.models import CaseSpec, E2EContext, Status, Tier  # noqa: E402
+from harness.ws_client import encode_ws_frame, read_ws_frame, try_pop_ws_frame  # noqa: E402
+from suites import execute_case  # noqa: E402
 
 
 class TestE2EUnit(unittest.TestCase):
@@ -24,7 +26,8 @@ class TestE2EUnit(unittest.TestCase):
 
     def test_select_cases_tiers(self) -> None:
         fast = run_e2e.select_cases(tier="fast")
-        self.assertTrue(any(c.case_id == "fast.l0_l2_parallel_gate" for c in fast))
+        self.assertTrue(any(c.case_id == "fast.l0_l2_rust_gate" for c in fast))
+        self.assertTrue(any(c.case_id == "fast.companion_vitest" for c in fast))
         self.assertFalse(any(c.requires_device for c in fast))
         self.assertFalse(any(c.requires_browser for c in fast))
 
@@ -36,13 +39,20 @@ class TestE2EUnit(unittest.TestCase):
         full = run_e2e.select_cases(tier="full")
         self.assertEqual(len(full), len(run_e2e.ALL_CASES))
 
+        with self.assertRaises(ValueError):
+            run_e2e.select_cases(tier="fast", suites=["no_such_suite"])
+
     def test_resolve_serial_guards(self) -> None:
         self.assertEqual(run_e2e.resolve_serial("", ["emulator-5554"]), "emulator-5554")
         self.assertEqual(run_e2e.resolve_serial("pixel-9", ["a", "b"]), "pixel-9")
+        self.assertEqual(run_e2e.resolve_serial("", []), "")
         with self.assertRaises(RuntimeError):
             run_e2e.resolve_serial("", ["emulator-5554", "emulator-5556"])
-        with self.assertRaises(RuntimeError):
-            run_e2e.resolve_serial("", [])
+
+    def test_record_without_agent_device_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rc = run_e2e.main(["--record", str(Path(tmp) / "out.mp4"), "--dry-run"])
+            self.assertEqual(rc, 2)
 
     def test_dry_run_writes_report_without_device(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -66,8 +76,9 @@ class TestE2EUnit(unittest.TestCase):
             self.assertEqual(data["failed"], 0)
             self.assertEqual(data["skipped"], len(run_e2e.ALL_CASES))
 
-    def test_ws_frame_roundtrip(self) -> None:
+    def test_ws_frame_roundtrip_and_partial_buffer(self) -> None:
         encoded = encode_ws_frame(0x1, b'{"type":"tree_changed","rev":2}')
+        # Unmask via read_ws_frame
         offset = 0
 
         def read_exact(n: int) -> bytes:
@@ -79,21 +90,31 @@ class TestE2EUnit(unittest.TestCase):
         decoded = read_ws_frame(read_exact)
         self.assertEqual(decoded, '{"type":"tree_changed","rev":2}')
 
-    def test_evidence_bundle_writer(self) -> None:
+        # Non-destructive partial frame check leaves incomplete header/payload untouched
+        buf = bytearray(encoded[:3])
+        self.assertIsNone(try_pop_ws_frame(buf))
+        self.assertEqual(len(buf), 3)
+        buf.extend(encoded[3:])
+        popped = try_pop_ws_frame(buf)
+        self.assertIsNotNone(popped)
+        assert popped is not None
+        self.assertEqual(popped[2], b'{"type":"tree_changed","rev":2}')
+        self.assertEqual(len(buf), 0)
+
+    def test_evidence_bundle_unique_and_failure_recorded_on_write_error(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            bundle = write_evidence_bundle(
-                Path(tmp),
-                "mcp.tap/test",
-                "mcp_e2e",
-                "boom",
-                tree={"rev": 5, "nodes": []},
-                screenshot_png=b"\x89PNG\r\n\x1a\n",
-                logcat_text="I/TexureBridge: ok",
-            )
-            self.assertTrue((bundle / "step.md").exists())
-            self.assertTrue((bundle / "tree.json").exists())
-            self.assertTrue((bundle / "screenshot.png").exists())
-            self.assertTrue((bundle / "logcat.txt").exists())
+            b1 = write_evidence_bundle(Path(tmp), "mcp.tap/test", "mcp_e2e", "err1")
+            b2 = write_evidence_bundle(Path(tmp), "mcp.tap/test", "mcp_e2e", "err2")
+            self.assertNotEqual(b1, b2)
+
+            bad_file = Path(tmp) / "not-a-dir"
+            bad_file.write_text("file", encoding="utf-8")
+            ctx = E2EContext(repo_root=Path(tmp), out_dir=Path(tmp), evidence_root=bad_file)
+            spec = CaseSpec("boom", "unit", Tier.FAST, "boom", fn=lambda _c: (_ for _ in ()).throw(RuntimeError("kapow")))
+            status = execute_case(ctx, spec)
+            self.assertEqual(status, Status.FAIL)
+            self.assertEqual(len(ctx.results), 1)
+            self.assertIn("kapow", ctx.results[0].detail)
 
     def test_fake_bridge_http_and_find_node(self) -> None:
         srv, _state, url = start_fake_bridge(token="unit-tok")

@@ -9,7 +9,18 @@ from harness.adb import DeviceController, run_cmd
 from harness.bridge_client import find_node, http_json, http_req
 from harness.models import CaseSpec, E2EContext, Tier
 from harness.ws_client import ws_connect_and_recv
-from suites import reset_bridge_baseline
+from suites import SkipCase, reset_bridge_baseline
+
+
+def _discover_non_loopback_ip(dev: DeviceController) -> str:
+    """Discover a usable non-loopback IPv4 on the connected Android device."""
+    import re
+
+    out = dev.adb("shell", "ip", "-f", "inet", "addr", "show", timeout=10).stdout
+    for match in re.findall(r"\binet\s+(\d+\.\d+\.\d+\.\d+)/", out):
+        if not match.startswith("127."):
+            return match
+    return ""
 
 
 def case_auth_and_single_flight_busy(ctx: E2EContext) -> None:
@@ -21,25 +32,29 @@ def case_auth_and_single_flight_busy(ctx: E2EContext) -> None:
     st_owner, _, owner_tree = http_json("GET", "/ui-tree", base_url=ctx.bridge_url, token=ctx.token)
     assert st_owner == 200 and len(owner_tree.get("nodes", [])) > 0, (st_owner, owner_tree)
 
-    # NanoHTTPD overwrites remote-addr with the TCP socket IP, so test real second-IP contender via 10.0.2.15.
+    # NanoHTTPD overwrites remote-addr with the TCP socket IP, so connect from the device's non-loopback IP.
     dev = DeviceController(ctx.serial, ctx.agent_device)
+    contender_ip = _discover_non_loopback_ip(dev)
+    if not contender_ip:
+        raise SkipCase("no non-loopback device IPv4 found for second-client 409 BUSY probe")
+
     busy_cmd = (
-        f"printf 'GET /ui-tree HTTP/1.1\\r\\nHost: 10.0.2.15:{ctx.device_bridge_port}\\r\\n"
+        f"printf 'GET /ui-tree HTTP/1.1\\r\\nHost: {contender_ip}:{ctx.device_bridge_port}\\r\\n"
         f"Authorization: Bearer {ctx.token}\\r\\nConnection: close\\r\\n\\r\\n' | "
-        f"toybox nc 10.0.2.15 {ctx.device_bridge_port}"
+        f"toybox nc {contender_ip} {ctx.device_bridge_port}"
     )
     p_busy = dev.adb("shell", busy_cmd, timeout=15)
-    assert "409" in p_busy.stdout and "BUSY" in p_busy.stdout, (p_busy.returncode, p_busy.stdout, p_busy.stderr)
+    assert "409" in p_busy.stdout and "BUSY" in p_busy.stdout, (contender_ip, p_busy.returncode, p_busy.stdout, p_busy.stderr)
 
     # Exempt diagnostic routes stay 200 even from a different TCP client IP while lock is held.
     for exempt_path in ("/logs?limit=1", "/network/history", "/state/prefs?name=e2e", "/recording/export"):
         ex_cmd = (
-            f"printf 'GET {exempt_path} HTTP/1.1\\r\\nHost: 10.0.2.15:{ctx.device_bridge_port}\\r\\n"
+            f"printf 'GET {exempt_path} HTTP/1.1\\r\\nHost: {contender_ip}:{ctx.device_bridge_port}\\r\\n"
             f"Authorization: Bearer {ctx.token}\\r\\nConnection: close\\r\\n\\r\\n' | "
-            f"toybox nc 10.0.2.15 {ctx.device_bridge_port}"
+            f"toybox nc {contender_ip} {ctx.device_bridge_port}"
         )
         p_ex = dev.adb("shell", ex_cmd, timeout=15)
-        assert "200 OK" in p_ex.stdout, f"Expected exempt route {exempt_path} -> 200 OK from 10.0.2.15, got: {p_ex.stdout}"
+        assert "200 OK" in p_ex.stdout, f"Expected exempt route {exempt_path} -> 200 OK from {contender_ip}, got: {p_ex.stdout}"
 
 
 def case_node_guards_and_hash_only_tap(ctx: E2EContext) -> None:

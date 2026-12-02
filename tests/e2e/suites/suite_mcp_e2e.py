@@ -155,18 +155,23 @@ def case_mcp_tree_tap_type_keypress_wait(ctx: E2EContext) -> None:
 
 
 def case_mcp_screenshot_scales(ctx: E2EContext) -> None:
-    """Verify float screenshot `scale` parameters return valid PNGs of increasing size."""
+    """Verify float screenshot `scale` parameters return valid PNGs with proportional IHDR dimensions."""
+    import struct
+
     with McpClient(ctx.texure_server, ctx.bridge_url, ctx.token) as mcp:
         mcp.initialize("e2e-scales")
-        sizes: list[int] = []
+        dims: dict[float, tuple[int, int]] = {}
         for scale in (0.25, 0.5, 1.0):
             res = mcp.call_tool("screenshot", {"scale": scale})["result"]
             assert not res.get("isError", False), res
             img_b64 = next(c["data"] for c in res["content"] if c["type"] == "image")
             png = base64.b64decode(img_b64)
-            assert png[:4] == b"\x89PNG", "Invalid PNG header"
-            sizes.append(len(png))
-        assert sizes[0] <= sizes[1] <= sizes[2], f"Expected non-decreasing PNG bytes across scales: {sizes}"
+            assert png[:8] == b"\x89PNG\r\n\x1a\n" and png[12:16] == b"IHDR", "Invalid PNG IHDR"
+            w, h = struct.unpack("!II", png[16:24])
+            assert w > 0 and h > 0, (scale, w, h)
+            dims[scale] = (w, h)
+        assert dims[0.25][0] < dims[0.5][0] < dims[1.0][0], f"Width did not scale across requests: {dims}"
+        assert dims[0.25][1] < dims[0.5][1] < dims[1.0][1], f"Height did not scale across requests: {dims}"
 
 
 CASES: list[CaseSpec] = [

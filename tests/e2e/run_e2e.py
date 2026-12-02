@@ -40,14 +40,17 @@ def select_cases(
     with_browser: bool = False,
 ) -> list[CaseSpec]:
     """Filter registered `CaseSpec` entries by `--tier`, `--suite`, and `--with-browser`."""
+    known_suites = {c.suite for c in ALL_CASES}
     suite_filter = {s.strip() for s in suites if s.strip()}
+    unknown = sorted(suite_filter - known_suites)
+    if unknown:
+        raise ValueError(f"Unknown --suite name(s): {', '.join(unknown)}. Valid: {', '.join(sorted(known_suites))}")
+
     selected: list[CaseSpec] = []
     for spec in ALL_CASES:
-        if suite_filter and spec.suite not in suite_filter:
-            continue
         if suite_filter:
-            # Explicit --suite runs all matching cases unless browser requires opt-in? Run all in named suite.
-            selected.append(spec)
+            if spec.suite in suite_filter:
+                selected.append(spec)
             continue
         if tier == "fast":
             if spec.tier == Tier.FAST or (with_browser and spec.tier == Tier.BROWSER):
@@ -66,7 +69,7 @@ def select_cases(
 
 
 def resolve_serial(requested_serial: str, devices: list[str]) -> str:
-    """Resolve target ADB serial safely, failing fast if multiple devices are attached."""
+    """Resolve target ADB serial safely, returning empty string when no device is attached."""
     if requested_serial.strip():
         return requested_serial.strip()
     if len(devices) == 1:
@@ -75,7 +78,7 @@ def resolve_serial(requested_serial: str, devices: list[str]) -> str:
         raise RuntimeError(
             f"Multiple ADB devices attached ({devices}); pass --serial <id> to prevent targeting wrong device"
         )
-    raise RuntimeError("No connected Android device found; pass --serial or use --tier fast/--tier browser")
+    return ""
 
 
 def setup_device_session(ctx: E2EContext, *, skip_install: bool) -> None:
@@ -143,7 +146,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    cases = select_cases(tier=args.tier, suites=args.suite, with_browser=args.with_browser)
+    if args.record and not args.agent_device.strip():
+        print("Error: --record requires --agent-device to be configured", file=sys.stderr)
+        return 2
+    try:
+        cases = select_cases(tier=args.tier, suites=args.suite, with_browser=args.with_browser)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
 
     if args.list:
         payload = [
@@ -184,10 +194,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if needs_device:
             ctx.serial = resolve_serial(args.serial, list_connected_devices())
-            dev = DeviceController(ctx.serial, ctx.agent_device)
-            if ctx.record_path and dev.has_agent_device():
-                recording_started = dev.start_recording(ctx.record_path)
-            setup_device_session(ctx, skip_install=args.skip_install)
+            if ctx.serial:
+                dev = DeviceController(ctx.serial, ctx.agent_device)
+                if ctx.record_path and dev.has_agent_device():
+                    recording_started = dev.start_recording(ctx.record_path)
+                setup_device_session(ctx, skip_install=args.skip_install)
 
         for spec in cases:
             status = execute_case(ctx, spec)
@@ -196,6 +207,11 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         if recording_started and dev is not None:
             dev.stop_recording()
+        if dev is not None:
+            try:
+                dev.adb("forward", "--remove", f"tcp:{ctx.bridge_port}")
+            except Exception:
+                pass
         summary = build_summary(ctx)
         report_path = Path(args.report) if args.report else (out_dir / "report.json")
         report_path.parent.mkdir(parents=True, exist_ok=True)
