@@ -375,10 +375,7 @@ impl Drop for TunnelServer {
 /// Upgrade + authenticate + drives one companion connection.
 // `accept_hdr_async` fixes the handshake callback error type to tungstenite's
 // `ErrorResponse` (`http::Response<Option<String>>`); it cannot be boxed here.
-#[expect(
-    clippy::result_large_err,
-    reason = "handshake callback error type is fixed by tokio-tungstenite"
-)]
+#[allow(clippy::result_large_err)]
 async fn serve_connection(stream: TcpStream, peer: SocketAddr, shared: Arc<TunnelShared>) {
     let expected_token = shared.expected_token.clone();
     let path = shared.config.path.clone();
