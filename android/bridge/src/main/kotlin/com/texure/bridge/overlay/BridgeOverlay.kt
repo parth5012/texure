@@ -121,10 +121,14 @@ class BridgeOverlay(
             setOnClickListener {
                 if (bridgeService?.isRunning() == true) {
                     bridgeService?.stopBridge()
+                    updateDisplay()
                 } else {
                     startForegroundService()
+                    text = "Stop Service"
+                    // Re-sync after async onStartCommand starts the bridge on an already-bound service.
+                    postDelayed({ updateDisplay() }, 250)
+                    postDelayed({ updateDisplay() }, 600)
                 }
-                updateDisplay()
             }
         }
         startStopBtn = startBtn
@@ -276,7 +280,8 @@ class BridgeOverlay(
      */
     fun detach() {
         val act = activity
-        if (BridgeService.activeActivity == act) {
+        val ownedOverlay = overlayContainer != null
+        if (ownedOverlay && BridgeService.activeActivity == act) {
             BridgeService.activeActivity = null
         }
         if (isBound && act != null) {
@@ -290,7 +295,9 @@ class BridgeOverlay(
             parent?.removeView(it)
         }
         overlayContainer = null
-        act?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        if (ownedOverlay) {
+            act?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
     }
 
     companion object {
