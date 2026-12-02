@@ -46,15 +46,18 @@ class TexureOkHttpVisitorTest {
         }
 
         val okHttpBuilderClassData = DummyClassData("okhttp3.OkHttpClient\$Builder")
+        val okHttpClientClassData = DummyClassData("okhttp3.OkHttpClient")
         val otherClassData = DummyClassData("com.example.MyService")
 
         // With mocking enabled
         assertTrue(factory.isInstrumentable(okHttpBuilderClassData))
+        assertTrue(factory.isInstrumentable(okHttpClientClassData))
         assertFalse(factory.isInstrumentable(otherClassData))
 
         // With mocking disabled
         factory.parameters.get().networkMocking.set(false)
         assertFalse(factory.isInstrumentable(okHttpBuilderClassData))
+        assertFalse(factory.isInstrumentable(okHttpClientClassData))
     }
 
     @Test
@@ -128,35 +131,36 @@ class TexureOkHttpVisitorTest {
 
     @Test
     fun testRealOkHttpBytecodeWeavingAndDeduplication() {
-        // Read real okhttp3.OkHttpClient$Builder class bytes from okhttp-4.12.0.jar
-        val resourceName = "okhttp3/OkHttpClient\$Builder.class"
-        val realClassStream = okhttp3.OkHttpClient::class.java.classLoader.getResourceAsStream(resourceName)
-        org.junit.Assert.assertNotNull("Real OkHttp Builder class must exist in test classpath", realClassStream)
-        val originalBytes = realClassStream!!.readBytes()
-
-        // Transform real OkHttp Builder bytes with TexureOkHttpClassVisitor
-        val cr = ClassReader(originalBytes)
-        val targetWriter = object : ClassWriter(COMPUTE_FRAMES) {
-            override fun getClassLoader(): ClassLoader {
-                return okhttp3.OkHttpClient::class.java.classLoader
+        fun transformClass(resourceName: String): ByteArray {
+            val stream = okhttp3.OkHttpClient::class.java.classLoader.getResourceAsStream(resourceName)
+            org.junit.Assert.assertNotNull("Class $resourceName must exist in test classpath", stream)
+            val cr = ClassReader(stream!!.readBytes())
+            val targetWriter = object : ClassWriter(COMPUTE_FRAMES) {
+                override fun getClassLoader(): ClassLoader {
+                    return okhttp3.OkHttpClient::class.java.classLoader
+                }
             }
+            cr.accept(TexureOkHttpClassVisitor(targetWriter), 0)
+            return targetWriter.toByteArray()
         }
-        val visitor = TexureOkHttpClassVisitor(targetWriter)
-        cr.accept(visitor, 0)
-        val transformedBytes = targetWriter.toByteArray()
 
-        // Load transformed class into an isolated ClassLoader that intercepts all okhttp3 classes
+        val transformedBuilderBytes = transformClass("okhttp3/OkHttpClient\$Builder.class")
+        val transformedClientBytes = transformClass("okhttp3/OkHttpClient.class")
+
+        // Load transformed classes into an isolated ClassLoader that intercepts all okhttp3 classes
         val customClassLoader = object : ClassLoader(okhttp3.OkHttpClient::class.java.classLoader) {
             override fun loadClass(name: String, resolve: Boolean): Class<*> {
                 if (name.startsWith("okhttp3.")) {
                     val loaded = findLoadedClass(name)
                     if (loaded != null) return loaded
-                    val bytes = if (name == "okhttp3.OkHttpClient\$Builder") {
-                        transformedBytes
-                    } else {
-                        val res = name.replace('.', '/') + ".class"
-                        getResourceAsStream(res)?.readBytes()
-                            ?: return super.loadClass(name, resolve)
+                    val bytes = when (name) {
+                        "okhttp3.OkHttpClient\$Builder" -> transformedBuilderBytes
+                        "okhttp3.OkHttpClient" -> transformedClientBytes
+                        else -> {
+                            val res = name.replace('.', '/') + ".class"
+                            getResourceAsStream(res)?.readBytes()
+                                ?: return super.loadClass(name, resolve)
+                        }
                     }
                     val c = defineClass(name, bytes, 0, bytes.size)
                     if (resolve) resolveClass(c)
@@ -166,17 +170,27 @@ class TexureOkHttpVisitorTest {
             }
         }
 
+        // 1. Default OkHttpClient() constructor must also receive TexureNetworkInterceptor
+        val clientClass = customClassLoader.loadClass("okhttp3.OkHttpClient")
+        val defaultClient = clientClass.getDeclaredConstructor().newInstance()
+        val interceptorsMethod = clientClass.getMethod("interceptors")
+        val defaultInterceptors = interceptorsMethod.invoke(defaultClient) as List<*>
+        assertTrue(
+            "Default OkHttpClient() must contain TexureNetworkInterceptor",
+            defaultInterceptors.any { it?.javaClass?.name == "com.texure.bridge.network.TexureNetworkInterceptor" },
+        )
+
         val builderClass = customClassLoader.loadClass("okhttp3.OkHttpClient\$Builder")
         val builder = builderClass.getDeclaredConstructor().newInstance()
         val buildMethod = builderClass.getMethod("build")
         val client = buildMethod.invoke(builder)
 
-        // Verify that TexureNetworkInterceptor was attached to client.interceptors
-        val interceptorsMethod = client.javaClass.getMethod("interceptors")
+        // 2. Verify that TexureNetworkInterceptor was attached once via Builder.build() (no duplication)
         val interceptors = interceptorsMethod.invoke(client) as List<*>
-        assertTrue(
-            "Woven OkHttpClient must contain TexureNetworkInterceptor",
-            interceptors.any { it?.javaClass?.name == "com.texure.bridge.network.TexureNetworkInterceptor" },
+        assertEquals(
+            "TexureNetworkInterceptor must be attached once on Builder.build()",
+            1,
+            interceptors.count { it?.javaClass?.name == "com.texure.bridge.network.TexureNetworkInterceptor" },
         )
 
         // Verify deduplication on newBuilder().build()
