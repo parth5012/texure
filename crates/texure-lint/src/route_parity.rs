@@ -13,16 +13,14 @@ const FAKE_BRIDGE: &str = "crates/texure-blackbox/src/fake_bridge.rs";
 type RouteMap = BTreeMap<(String, String), usize>;
 
 static DOC_ROUTE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^#{3,4}\s+(GET|POST|PUT|DELETE|PATCH)\s+(/[^\s(]+)").unwrap());
+    LazyLock::new(|| Regex::new(r"^#{3,4}\s+([A-Z]+)\s+(/[^\s(]+)").unwrap());
 
 static KOTLIN_ROUTE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"method\s*==\s*Method\.(GET|POST|PUT|DELETE|PATCH)\s*&&\s*uri\s*==\s*"(/[^"]*)""#)
-        .unwrap()
+    Regex::new(r#"method\s*==\s*Method\.([A-Z]+)\s*&&\s*uri\s*==\s*"(/[^"]*)""#).unwrap()
 });
 
-static FAKE_ROUTE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"\(\s*"(GET|POST|PUT|DELETE|PATCH)"\s*,\s*"(/[^"]*)"\s*\)"#).unwrap()
-});
+static FAKE_ROUTE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"\(\s*"([A-Z]+)"\s*,\s*"(/[^"]*)"\s*\)"#).unwrap());
 
 /// Check bidirectional route parity between `docs/bridge-contract.md`,
 /// `BridgeServer.kt`, and `fake_bridge.rs`.
@@ -183,14 +181,21 @@ fn parse_contract_routes(content: &str) -> RouteMap {
 fn parse_kotlin_routes(content: &str) -> RouteMap {
     let mut routes = BTreeMap::new();
     let mut in_block_comment = false;
+    let mut stripped_src = String::with_capacity(content.len());
+    let mut line_starts = Vec::new();
 
-    for (idx, line) in content.lines().enumerate() {
-        let stripped = strip_line_comments(line, &mut in_block_comment);
-        for caps in KOTLIN_ROUTE_RE.captures_iter(&stripped) {
-            let method = caps[1].to_string();
-            let path = caps[2].to_string();
-            routes.entry((method, path)).or_insert(idx + 1);
-        }
+    for line in content.lines() {
+        line_starts.push(stripped_src.len());
+        stripped_src.push_str(&strip_line_comments(line, &mut in_block_comment));
+        stripped_src.push('\n');
+    }
+
+    for caps in KOTLIN_ROUTE_RE.captures_iter(&stripped_src) {
+        let m = caps.get(0).expect("full regex match");
+        let line_num = line_starts.partition_point(|&start| start <= m.start());
+        let method = caps[1].to_string();
+        let path = caps[2].to_string();
+        routes.entry((method, path)).or_insert(line_num);
     }
 
     routes
@@ -305,5 +310,45 @@ mod tests {
         let fb_routes = parse_fake_bridge_routes(fb);
         assert_eq!(fb_routes.len(), 1);
         assert!(fb_routes.contains_key(&("GET".to_string(), "/ws".to_string())));
+    }
+
+    #[test]
+    fn test_kotlin_parser_matches_split_line_condition() {
+        let kt = "when {\n    method == Method.POST &&\n        uri == \"/split-line\" -> handleSplit()\n}\n";
+        let kt_routes = parse_kotlin_routes(kt);
+        assert_eq!(
+            kt_routes.get(&("POST".to_string(), "/split-line".to_string())),
+            Some(&2)
+        );
+    }
+
+    #[test]
+    fn test_extractors_accept_any_http_method_token() {
+        let doc = "### HEAD /health\n";
+        let doc_routes = parse_contract_routes(doc);
+        assert_eq!(
+            doc_routes.get(&("HEAD".to_string(), "/health".to_string())),
+            Some(&1)
+        );
+
+        let kt = "method == Method.OPTIONS && uri == \"/health\" -> handleOptions()\n";
+        let kt_routes = parse_kotlin_routes(kt);
+        assert_eq!(
+            kt_routes.get(&("OPTIONS".to_string(), "/health".to_string())),
+            Some(&1)
+        );
+
+        let fb = "(\"HEAD\", \"/undocumented-head\") => {}\n";
+        let fb_routes = parse_fake_bridge_routes(fb);
+        assert_eq!(
+            fb_routes.get(&("HEAD".to_string(), "/undocumented-head".to_string())),
+            Some(&1)
+        );
+
+        let mut findings = Vec::new();
+        report_undocumented(&doc_routes, &fb_routes, FAKE_BRIDGE, &mut findings);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].rule, "route-parity/undocumented-route");
+        assert!(findings[0].message.contains("HEAD /undocumented-head"));
     }
 }

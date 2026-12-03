@@ -277,6 +277,32 @@ impl Drop for FakeBridgeServer {
     }
 }
 
+/// Drain the peeked WS upgrade request, write a JSON HTTP error response, and
+/// gracefully shut down the TCP write half so Windows clients read EOF instead of RST.
+async fn write_ws_upgrade_error(
+    stream: &mut TcpStream,
+    peeked_len: usize,
+    status: &str,
+    err: &Value,
+) {
+    let mut drain = vec![0u8; peeked_len];
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_millis(200),
+        stream.read_exact(&mut drain),
+    )
+    .await;
+
+    let body = serde_json::to_vec(err).expect("serialize WS error response");
+    let resp = format!(
+        "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        body.len(),
+        String::from_utf8_lossy(&body)
+    );
+    let _ = stream.write_all(resp.as_bytes()).await;
+    let _ = stream.flush().await;
+    let _ = stream.shutdown().await;
+}
+
 async fn handle_connection(
     mut stream: TcpStream,
     client_addr: SocketAddr,
@@ -310,14 +336,7 @@ async fn handle_connection(
                         "message": format!("Route not found: {req_method} {req_path}")
                     }
                 });
-                let body = serde_json::to_vec(&err).expect("serialize NOT_FOUND response");
-                let resp = format!(
-                    "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                    body.len(),
-                    String::from_utf8_lossy(&body)
-                );
-                let _ = stream.write_all(resp.as_bytes()).await;
-                let _ = stream.flush().await;
+                write_ws_upgrade_error(&mut stream, n, "404 Not Found", &err).await;
                 return;
             }
         }
@@ -341,14 +360,7 @@ async fn handle_connection(
                     "hint": "re-paste fresh token from overlay"
                 }
             });
-            let body = serde_json::to_vec(&err).unwrap();
-            let resp = format!(
-                "HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                body.len(),
-                String::from_utf8_lossy(&body)
-            );
-            let _ = stream.write_all(resp.as_bytes()).await;
-            let _ = stream.flush().await;
+            write_ws_upgrade_error(&mut stream, n, "401 Unauthorized", &err).await;
             return;
         }
 
@@ -3269,9 +3281,16 @@ mod tests {
             "Authorization: Bearer test-token\r\n\r\n"
         );
         stream.write_all(req.as_bytes()).await.expect("write");
-        let mut buf = vec![0u8; 1024];
-        let n = stream.read(&mut buf).await.expect("read");
-        let resp = String::from_utf8_lossy(&buf[..n]);
+        stream.flush().await.expect("flush");
+        let mut buf = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            stream.read_to_end(&mut buf),
+        )
+        .await
+        .expect("timed out reading 404 response")
+        .expect("read 404 response");
+        let resp = String::from_utf8_lossy(&buf);
         assert!(resp.starts_with("HTTP/1.1 404 Not Found"), "resp: {resp}");
         assert!(resp.contains("NOT_FOUND"), "resp: {resp}");
 
