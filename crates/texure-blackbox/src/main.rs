@@ -548,6 +548,30 @@ pub fn get_all_tests() -> Vec<TestDef> {
             is_device: false,
             write_first: true,
         },
+        TestDef {
+            id: "BB-R14".to_string(),
+            name: "Tunnel upgrade Origin allowlist, constant-time auth & frame cap".to_string(),
+            scenario_file: "tunnel_origin_auth_guard.json".to_string(),
+            target: "mcp-tunnel".to_string(),
+            is_device: false,
+            write_first: true,
+        },
+        TestDef {
+            id: "BB-R15".to_string(),
+            name: "Pre-token URL validation and redirect block (G11 boundary)".to_string(),
+            scenario_file: "tunnel_url_validation.json".to_string(),
+            target: "mcp-tunnel".to_string(),
+            is_device: false,
+            write_first: true,
+        },
+        TestDef {
+            id: "BB-R16".to_string(),
+            name: "Bounded tunnel connection/message flood with responsive gateway".to_string(),
+            scenario_file: "tunnel_flood_bound.json".to_string(),
+            target: "mcp-tunnel".to_string(),
+            is_device: false,
+            write_first: true,
+        },
         // Group N: in-app network mocking & inspection (map 14 #69)
         TestDef {
             id: "BB-N1".to_string(),

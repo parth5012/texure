@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "name": "tunnel_url_validation",
+  "kind": "scenario",
+  "description": "BB-R15 (spec 3R): direct bridge client refuses public/non-LAN URLs, userinfo, and non-HTTP schemes with NO_CONFIG before attaching bearer token and disables HTTP redirects",
+  "tags": ["remote", "tunnel", "write-first"],
+  "steps": [
+    {
+      "action": "url_token_probe",
+      "args": {
+        "mode": "static_url",
+        "url": "http://evil.example:8765",
+        "token": "secret-canary-token"
+      },
+      "expect": { "code": "NO_CONFIG", "canary_hit": false }
+    },
+    {
+      "action": "url_token_probe",
+      "args": {
+        "mode": "static_url",
+        "url": "http://8.8.8.8:8765",
+        "token": "secret-canary-token"
+      },
+      "expect": { "code": "NO_CONFIG", "canary_hit": false }
+    },
+    {
+      "action": "url_token_probe",
+      "args": {
+        "mode": "canary_scheme",
+        "scheme": "ws",
+        "token": "secret-canary-token"
+      },
+      "expect": { "code": "NO_CONFIG", "canary_hit": false }
+    },
+    {
+      "action": "url_token_probe",
+      "args": {
+        "mode": "canary_userinfo",
+        "token": "secret-canary-token"
+      },
+      "expect": { "code": "NO_CONFIG", "canary_hit": false }
+    },
+    {
+      "action": "url_token_probe",
+      "args": {
+        "mode": "redirect_canary",
+        "token": "secret-canary-token"
+      },
+      "expect": { "canary_hit": false, "state": "REJECTED" }
+    }
+  ],
+  "assertions": [
+    { "pred": "state", "target": "transport", "value": "REJECTED" }
+  ]
+}
