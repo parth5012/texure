@@ -22,13 +22,21 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use texure_contract::error::{BridgeError, BridgeErrorEnvelope, ErrorCode};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
-use tokio_tungstenite::accept_hdr_async;
+use tokio_tungstenite::accept_hdr_async_with_config;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode};
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, warn};
+
+/// Default WebSocket max message size (16 MiB, matches HTTP bridge cap).
+pub const DEFAULT_MAX_MESSAGE_SIZE: usize = 16 * 1024 * 1024;
+/// Default WebSocket max single frame size (4 MiB).
+pub const DEFAULT_MAX_FRAME_SIZE: usize = 4 * 1024 * 1024;
+/// Default max concurrent accepted/active tunnel connections.
+pub const DEFAULT_MAX_CONCURRENT_CONNECTIONS: usize = 16;
 
 /// Poison-tolerant mutex access, matching the repo's existing pattern.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -42,6 +50,15 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct TunnelConfig {
     /// HTTP path the companion must request during the upgrade.
     pub path: String,
+    /// Explicit `Origin` allowlist for browser-originated upgrades (empty by default:
+    /// absent `Origin` is allowed for native clients, any present `Origin` is rejected).
+    pub allowed_origins: Vec<String>,
+    /// WebSocket max assembled message size in bytes.
+    pub max_message_size: usize,
+    /// WebSocket max single frame size in bytes.
+    pub max_frame_size: usize,
+    /// Maximum concurrent connection handler tasks (pre-auth + active).
+    pub max_concurrent_connections: usize,
     /// How often the server emits a heartbeat ping.
     pub heartbeat_interval: Duration,
     /// Connection is torn down if no pong is seen within this window.
@@ -57,6 +74,10 @@ impl Default for TunnelConfig {
         let heartbeat_interval = Duration::from_secs(15);
         Self {
             path: crate::pair::DEFAULT_TUNNEL_PATH.to_string(),
+            allowed_origins: Vec::new(),
+            max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
+            max_frame_size: DEFAULT_MAX_FRAME_SIZE,
+            max_concurrent_connections: DEFAULT_MAX_CONCURRENT_CONNECTIONS,
             heartbeat_interval,
             // Mirror the companion: >= 2x interval, floor 10s.
             pong_timeout: (heartbeat_interval * 2).max(Duration::from_secs(10)),
@@ -121,11 +142,32 @@ struct ActiveConnection {
 struct TunnelShared {
     expected_token: String,
     config: TunnelConfig,
+    connection_permits: Arc<Semaphore>,
     connected: AtomicBool,
     active: Mutex<Option<ActiveConnection>>,
     pending: Mutex<HashMap<String, oneshot::Sender<String>>>,
     next_id: AtomicU64,
     shutdown: broadcast::Sender<()>,
+}
+
+/// Constant-time bearer token equality check (avoids prefix timing leaks).
+pub(crate) fn constant_time_eq(candidate: &[u8], expected: &[u8]) -> bool {
+    use subtle::{Choice, ConstantTimeEq};
+    let len_ok = candidate.len().ct_eq(&expected.len());
+    let mut bytes_ok = Choice::from(1u8);
+    for (i, &exp_byte) in expected.iter().enumerate() {
+        let cand_byte = candidate.get(i).copied().unwrap_or(0);
+        bytes_ok &= cand_byte.ct_eq(&exp_byte);
+    }
+    bool::from(bytes_ok & len_ok)
+}
+
+fn is_allowed_tunnel_origin(origin: &str, allowed: &[String]) -> bool {
+    let trimmed = origin.trim();
+    !trimmed.is_empty()
+        && allowed
+            .iter()
+            .any(|entry| entry.trim().eq_ignore_ascii_case(trimmed))
 }
 
 /// Extract a correlation key (`seq` or JSON-RPC `id`) from an envelope.
@@ -282,9 +324,11 @@ impl TunnelServer {
             .map_err(|error| TunnelError::Bind(error.to_string()))?;
 
         let (shutdown, _) = broadcast::channel::<()>(4);
+        let max_conns = config.max_concurrent_connections.max(1);
         let shared = Arc::new(TunnelShared {
             expected_token: expected_token.into(),
             config,
+            connection_permits: Arc::new(Semaphore::new(max_conns)),
             connected: AtomicBool::new(false),
             active: Mutex::new(None),
             pending: Mutex::new(HashMap::new()),
@@ -300,9 +344,14 @@ impl TunnelServer {
                     accepted = listener.accept() => {
                         match accepted {
                             Ok((stream, peer)) => {
+                                let Ok(permit) = Arc::clone(&accept_shared.connection_permits).try_acquire_owned() else {
+                                    warn!(peer = %peer, "tunnel connection concurrency limit reached; dropping connection");
+                                    drop(stream);
+                                    continue;
+                                };
                                 let state = Arc::clone(&accept_shared);
                                 tokio::spawn(async move {
-                                    serve_connection(stream, peer, state).await;
+                                    serve_connection(stream, peer, state, permit).await;
                                 });
                             }
                             Err(error) => {
@@ -376,11 +425,18 @@ impl Drop for TunnelServer {
 // `accept_hdr_async` fixes the handshake callback error type to tungstenite's
 // `ErrorResponse` (`http::Response<Option<String>>`); it cannot be boxed here.
 #[allow(clippy::result_large_err)]
-async fn serve_connection(stream: TcpStream, peer: SocketAddr, shared: Arc<TunnelShared>) {
+async fn serve_connection(
+    stream: TcpStream,
+    peer: SocketAddr,
+    shared: Arc<TunnelShared>,
+    _permit: OwnedSemaphorePermit,
+) {
     let expected_token = shared.expected_token.clone();
     let path = shared.config.path.clone();
+    let allowed_origins = shared.config.allowed_origins.clone();
 
-    // Header check during the HTTP upgrade gives a real 401 when present.
+    // Header check during the HTTP upgrade gives a real 403 on disallowed Origin
+    // and 401 on bearer mismatch.
     let callback = |request: &Request, response: Response| -> Result<Response, ErrorResponse> {
         if request.uri().path() != path {
             return Err(http_error(
@@ -389,12 +445,29 @@ async fn serve_connection(stream: TcpStream, peer: SocketAddr, shared: Arc<Tunne
                 "tunnel endpoint not found",
             ));
         }
+        let origins: Vec<_> = request.headers().get_all("Origin").iter().collect();
+        if !origins.is_empty() {
+            let allowed = origins.len() == 1
+                && origins[0]
+                    .to_str()
+                    .ok()
+                    .is_some_and(|origin| is_allowed_tunnel_origin(origin, &allowed_origins));
+            if !allowed {
+                return Err(http_error(
+                    StatusCode::FORBIDDEN,
+                    "FORBIDDEN",
+                    "Origin header not allowed on tunnel upgrade",
+                ));
+            }
+        }
         if let Some(value) = request.headers().get("Authorization") {
             let valid = value
                 .to_str()
                 .ok()
                 .and_then(|raw| raw.strip_prefix("Bearer "))
-                .is_some_and(|token| token.trim() == expected_token);
+                .is_some_and(|token| {
+                    constant_time_eq(token.trim().as_bytes(), expected_token.as_bytes())
+                });
             if !valid {
                 return Err(http_error(
                     StatusCode::UNAUTHORIZED,
@@ -406,10 +479,25 @@ async fn serve_connection(stream: TcpStream, peer: SocketAddr, shared: Arc<Tunne
         Ok(response)
     };
 
-    let websocket = match accept_hdr_async(stream, callback).await {
-        Ok(websocket) => websocket,
-        Err(error) => {
+    let ws_config = WebSocketConfig {
+        max_message_size: Some(shared.config.max_message_size),
+        max_frame_size: Some(shared.config.max_frame_size),
+        ..Default::default()
+    };
+
+    let websocket = match tokio::time::timeout(
+        shared.config.handshake_timeout,
+        accept_hdr_async_with_config(stream, callback, Some(ws_config)),
+    )
+    .await
+    {
+        Ok(Ok(websocket)) => websocket,
+        Ok(Err(error)) => {
             debug!(error = %error, "tunnel upgrade rejected");
+            return;
+        }
+        Err(_) => {
+            debug!("tunnel upgrade timed out");
             return;
         }
     };
@@ -457,7 +545,9 @@ async fn serve_connection(stream: TcpStream, peer: SocketAddr, shared: Arc<Tunne
             return;
         }
     };
-    let token_ok = register["token"].as_str() == Some(expected_token.as_str());
+    let token_ok = register["token"]
+        .as_str()
+        .is_some_and(|tok| constant_time_eq(tok.as_bytes(), expected_token.as_bytes()));
     if register["action"].as_str() != Some("register") || !token_ok {
         let _ = write
             .send(Message::Text(error_frame(
@@ -472,6 +562,7 @@ async fn serve_connection(stream: TcpStream, peer: SocketAddr, shared: Arc<Tunne
 
     // Single-flight: one active driver. Losers get BUSY with the owner label.
     let (outbound_tx, mut outbound_rx) = mpsc::channel::<Message>(64);
+    let (control_tx, mut control_rx) = mpsc::channel::<Message>(16);
     let busy_owner = {
         let mut active = lock(&shared.active);
         match active.as_ref() {
@@ -501,8 +592,32 @@ async fn serve_connection(stream: TcpStream, peer: SocketAddr, shared: Arc<Tunne
     let pong_timeout = shared.config.pong_timeout;
 
     let failure: Option<String> = loop {
+        // Drain prioritized heartbeat/control frames before polling data frames
+        // so outbound bursts cannot starve or delay pongs, while keeping the
+        // select! below fair across read.next(), heartbeat.tick(), and outbound_rx.
+        let mut control_err = None;
+        while let Ok(message) = control_rx.try_recv() {
+            if let Err(error) = write.send(message).await {
+                control_err = Some(error.to_string());
+                break;
+            }
+        }
+        if let Some(err) = control_err {
+            break Some(err);
+        }
+
         tokio::select! {
             _ = shutdown_rx.recv() => break None,
+            ctrl = control_rx.recv() => {
+                match ctrl {
+                    Some(message) => {
+                        if let Err(error) = write.send(message).await {
+                            break Some(error.to_string());
+                        }
+                    }
+                    None => break None,
+                }
+            }
             outgoing = outbound_rx.recv() => {
                 match outgoing {
                     Some(message) => {
@@ -517,11 +632,10 @@ async fn serve_connection(stream: TcpStream, peer: SocketAddr, shared: Arc<Tunne
                 if lock(&last_pong).elapsed() > pong_timeout {
                     break Some("pong timeout".to_string());
                 }
-                // Mirror the companion: native Ping plus text tunnel.ping.
-                let _ = outbound_tx.send(Message::Ping(Vec::new())).await;
-                let _ = outbound_tx
-                    .send(Message::Text("tunnel.ping".to_string()))
-                    .await;
+                // Mirror the companion: native Ping plus text tunnel.ping on the
+                // prioritized control channel so data bursts never drop heartbeats.
+                let _ = control_tx.try_send(Message::Ping(Vec::new()));
+                let _ = control_tx.try_send(Message::Text("tunnel.ping".to_string()));
             }
             incoming = read.next() => {
                 match incoming {
@@ -529,9 +643,7 @@ async fn serve_connection(stream: TcpStream, peer: SocketAddr, shared: Arc<Tunne
                         let trimmed = text.trim();
                         if trimmed == "tunnel.ping" {
                             *lock(&last_pong) = Instant::now();
-                            let _ = outbound_tx
-                                .send(Message::Text("tunnel.pong".to_string()))
-                                .await;
+                            let _ = control_tx.try_send(Message::Text("tunnel.pong".to_string()));
                         } else if trimmed == "tunnel.pong" {
                             *lock(&last_pong) = Instant::now();
                         } else if let Some(key) = correlation_key(&text) {
@@ -662,6 +774,7 @@ mod tests {
         let shared = TunnelShared {
             expected_token: "good-token".to_string(),
             config: TunnelConfig::default(),
+            connection_permits: Arc::new(Semaphore::new(16)),
             connected: AtomicBool::new(true),
             active: Mutex::new(Some(ActiveConnection {
                 id: 2,
@@ -858,6 +971,196 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<Value>(&reply).unwrap()["payload"],
             "ok"
+        );
+    }
+
+    #[test]
+    fn constant_time_eq_handles_matches_mismatches_and_lengths() {
+        assert!(constant_time_eq(b"good-token", b"good-token"));
+        assert!(!constant_time_eq(b"good-tokeX", b"good-token"));
+        assert!(!constant_time_eq(b"good", b"good-token"));
+        assert!(!constant_time_eq(b"good-token-extra", b"good-token"));
+        assert!(!constant_time_eq(b"", b"good-token"));
+    }
+
+    #[tokio::test]
+    async fn upgrade_rejects_disallowed_origin_and_allows_explicit_allowlist() {
+        let server = TunnelServer::bind_with_config(0, fast_config(), "good-token")
+            .await
+            .expect("bind");
+        let url = format!("ws://{}/tunnel", server.connect_addr());
+        let mut req = url.clone().into_client_request().expect("req");
+        req.headers_mut().insert(
+            "Authorization",
+            HeaderValue::from_static("Bearer good-token"),
+        );
+        req.headers_mut()
+            .insert("Origin", HeaderValue::from_static("https://evil.example"));
+        let err = connect_async(req)
+            .await
+            .expect_err("Origin must be rejected with 403");
+        assert!(
+            matches!(
+                err,
+                tokio_tungstenite::tungstenite::Error::Http(ref resp) if resp.status() == StatusCode::FORBIDDEN
+            ),
+            "expected HTTP 403, got {err:?}"
+        );
+
+        let mut allowed_cfg = fast_config();
+        allowed_cfg.allowed_origins = vec!["https://trusted.local".to_string()];
+        let allowed_srv = TunnelServer::bind_with_config(0, allowed_cfg, "good-token")
+            .await
+            .expect("bind");
+        let allowed_url = format!("ws://{}/tunnel", allowed_srv.connect_addr());
+        let mut req2 = allowed_url.clone().into_client_request().expect("req");
+        req2.headers_mut().insert(
+            "Authorization",
+            HeaderValue::from_static("Bearer good-token"),
+        );
+        req2.headers_mut()
+            .insert("Origin", HeaderValue::from_static("https://trusted.local"));
+        assert!(connect_async(req2).await.is_ok());
+
+        // Multiple Origin headers must be rejected even if the first is allowlisted.
+        let mut req_multi = allowed_url.into_client_request().expect("req");
+        req_multi.headers_mut().insert(
+            "Authorization",
+            HeaderValue::from_static("Bearer good-token"),
+        );
+        req_multi
+            .headers_mut()
+            .append("Origin", HeaderValue::from_static("https://trusted.local"));
+        req_multi
+            .headers_mut()
+            .append("Origin", HeaderValue::from_static("https://evil.example"));
+        let err_multi = connect_async(req_multi)
+            .await
+            .expect_err("multiple Origin headers must be rejected");
+        assert!(
+            matches!(
+                err_multi,
+                tokio_tungstenite::tungstenite::Error::Http(ref resp)
+                    if resp.status() == StatusCode::FORBIDDEN
+            ),
+            "expected HTTP 403 on multiple Origin headers, got {err_multi:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_tcp_connections_timeout_and_release_permits() {
+        let mut cfg = fast_config();
+        cfg.handshake_timeout = Duration::from_millis(120);
+        cfg.max_concurrent_connections = 2;
+        let server = TunnelServer::bind_with_config(0, cfg, "good-token")
+            .await
+            .expect("bind");
+
+        // Hold 2 raw TCP sockets idle without sending HTTP upgrade bytes.
+        let _raw1 = TcpStream::connect(server.connect_addr())
+            .await
+            .expect("raw1");
+        let _raw2 = TcpStream::connect(server.connect_addr())
+            .await
+            .expect("raw2");
+
+        // Wait past handshake_timeout so both permits are reclaimed.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+
+        let _client = connect_companion(server.local_addr(), "good-token", None)
+            .await
+            .expect("legitimate companion must connect once idle permits expire");
+        assert!(wait_until(|| server.is_connected(), Duration::from_secs(2)).await);
+    }
+
+    #[tokio::test]
+    async fn oversized_frame_is_rejected_and_connection_cap_enforced() {
+        let mut cfg = fast_config();
+        cfg.max_frame_size = 1024;
+        cfg.max_message_size = 2048;
+        cfg.max_concurrent_connections = 2;
+        let server = TunnelServer::bind_with_config(0, cfg, "good-token")
+            .await
+            .expect("bind");
+
+        let mut c1 = connect_companion(server.local_addr(), "good-token", None)
+            .await
+            .expect("c1 connects");
+        assert!(wait_until(|| server.is_connected(), Duration::from_secs(2)).await);
+
+        // Second connection holds the 2nd permit; 3rd must be dropped immediately.
+        let url = format!("ws://{}/tunnel", server.connect_addr());
+        let _c2 = connect_async(url.clone()).await.expect("c2 holds slot 2");
+        let c3 = tokio::time::timeout(Duration::from_millis(500), connect_async(url)).await;
+        assert!(
+            matches!(c3, Ok(Err(_))),
+            "3rd connection exceeding max_concurrent_connections=2 must be rejected, got {c3:?}"
+        );
+
+        // Sending >1024 byte frame tears down c1 cleanly.
+        let _ = c1.send(Message::Text("a".repeat(4096))).await;
+        let next = tokio::time::timeout(Duration::from_secs(1), c1.next()).await;
+        assert!(
+            !matches!(next, Ok(Some(Ok(Message::Text(_))))),
+            "oversized frame must close/reject session, got {next:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn outbound_saturation_preserves_heartbeat() {
+        let mut cfg = fast_config();
+        cfg.heartbeat_interval = Duration::from_secs(5);
+        cfg.pong_timeout = Duration::from_secs(10);
+        cfg.request_timeout = Duration::from_secs(3);
+        let server = TunnelServer::bind_with_config(0, cfg, "good-token")
+            .await
+            .expect("bind");
+        let mut client = connect_companion(server.local_addr(), "good-token", None)
+            .await
+            .expect("companion connects");
+        assert!(wait_until(|| server.is_connected(), Duration::from_secs(2)).await);
+
+        let handle = server.handle();
+        let stop_producer = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop_producer);
+        let producer = tokio::spawn(async move {
+            let mut seq = 1u64;
+            while !stop_flag.load(Ordering::Relaxed) {
+                let h = handle.clone();
+                let req = json!({"v": 1, "seq": seq, "payload": {"type": "rpc"}}).to_string();
+                seq += 1;
+                tokio::spawn(async move {
+                    let _ = h.request(&req).await;
+                });
+                tokio::task::yield_now().await;
+            }
+        });
+
+        // Wait until outbound frames start arriving, then send tunnel.ping while
+        // the producer continuously refills outbound_tx.
+        let _ = tokio::time::timeout(Duration::from_millis(500), client.next()).await;
+        client
+            .send(Message::Text("tunnel.ping".to_string()))
+            .await
+            .expect("send tunnel.ping");
+
+        let mut pong_seen = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if let Ok(Some(Ok(Message::Text(txt)))) =
+                tokio::time::timeout(Duration::from_millis(200), client.next()).await
+            {
+                if txt.trim() == "tunnel.pong" {
+                    pong_seen = true;
+                    break;
+                }
+            }
+        }
+        stop_producer.store(true, Ordering::Relaxed);
+        producer.abort();
+        assert!(
+            pong_seen,
+            "tunnel.pong must not be starved under continuous outbound load"
         );
     }
 }

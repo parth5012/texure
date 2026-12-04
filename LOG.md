@@ -1,5 +1,23 @@
 # Log
 
+## 2026-12-04 (session) — Wayfinder map 25 (#155): Reverse tunnel hardening (#152, #153, #154)
+- Scope: Executed Wayfinder Map #155 end-to-end on branch `wf/155-tunnel-hardening` in single-PR mode (< 5 code-changing AFK tickets: #153, #154).
+- HITL #152: Grilled and recorded human-confirmed threat model, Origin allowlist policy (absent `Origin` allowed for native clients; any present `Origin` rejected with `403` unless in explicit `allowed_origins`, empty by default), constant-time token comparison, WebSocket caps (`16 MiB` message / `4 MiB` frame / `16` concurrent connections), pre-token URL validation preserving Guardrail G11, bounded `MAX_IN_FLIGHT_RPC = 16` per-message spawn with `BUSY` backpressure, and drafted `BB-R14..BB-R16` rows in `DECISIONS.md` (`2df5d25`, zero code changes). Closed #152.
+- AFK #153: Authored write-first protocol-only RED scenarios `BB-R14` (`tunnel_origin_auth_guard.json`), `BB-R15` (`tunnel_url_validation.json`), and `BB-R16` (`tunnel_flood_bound.json`) under `--target mcp-tunnel` (`d631f9f`, zero production edits). Fixed `FakeCompanion::flood_test` review finding (`accepted_idle > 0` guard against vacuous pass). Captured RED evidence (`13 passed | 3 failed`, `BB-R14..BB-R16` failing) in `tmp/evidence/153/red-run.txt`. Note: `ocr review` timed out at 90s on the local LLM endpoint (`OCR_TIMEOUT_OR_ERR:124`); no UI changed (`ocr-review` UI inspection n/a). Closed #153.
+- AFK #154: Implemented tunnel guards across `crates/texure-contract/src/config.rs` (`validate_bridge_url`, `validate_tunnel_url` via `url = "2.5"`), `crates/texure-server/src/{bridge_client,ws_supervisor,tunnel_server}.rs` (pre-token URL validation + `Policy::none()` redirect disable -> `NO_CONFIG`; `Origin` `get_all` allowlist check -> `403`; `subtle` constant-time token comparison on upgrade header and `register` frame; `16 MiB`/`4 MiB` `WebSocketConfig` limits; `handshake_timeout` around `accept_hdr_async_with_config`; 16-connection `Semaphore` cap; prioritized `control_tx` heartbeat channel), and `companion/src-tauri/src/tunnel.rs` (pre-token `validate_tunnel_url`, `16 MiB`/`4 MiB` `WebSocketConfig`, `MAX_IN_FLIGHT_RPC = 16` via `Semaphore::try_acquire_owned()` + `JoinSet` + `abort_all()` + correlated `BUSY` backpressure, prioritized `control_tx` heartbeat channel).
+- Self-review (3 iterations):
+  - Iter 1 caught `outbound_tx.send().await` deadlock inside `select!`, missing `accept_hdr_async_with_config` timeout, and multi-`Origin` header bypass (`get` vs `get_all`).
+  - Iter 2 caught missing prioritized `control_tx` channel in `tunnel_server.rs`.
+  - Iter 3 caught `biased;` starving `read.next()` and `heartbeat.tick()` under continuous outbound load; replaced `biased;` with top-of-loop `control_rx.try_recv()` draining + fair `select!` in both `tunnel_server.rs` and `tunnel.rs` and strengthened `outbound_saturation_preserves_heartbeat`.
+- Verification:
+  - L0: `cargo fmt --check` clean · `cargo run -p texure-lint` 0 findings (0 FAIL | 0 WARN) · `cargo clippy --workspace --all-targets -- -D warnings` 0 warnings.
+  - L1: `cargo test --workspace` 197/197 passed (`companion` 11/11, `texure-blackbox` 49/49, `texure-contract` 34/34, `texure-lint` 9/9 + 6/6, `texure-server` 88/88).
+  - L2: `mcp-tunnel` 16/16 passed (`BB-R1..BB-R16`, 0 failed, 0 xfail) · `mcp-fake` 39/39 passed · `mcp-real` 24 passed, 0 failed, 24 skipped (bridge-HTTP routes).
+  - L3: n/a (server + companion protocol/unit surface; no Android device attached).
+VERIFY: L0 pass · L1 pass · L2 pass(mcp-tunnel 16/16, mcp-fake 39/39, mcp-real 24/24+24 skip) · L3 n/a
+EVIDENCE: tmp/evidence/153/red-run.txt
+FLIPS: BB-R14, BB-R15, BB-R16 (RED -> GREEN)
+
 ## 2026-12-02 (session) — Modular E2E Test Suite (`tests/e2e/`), Playwright Browser E2E & Live `Small_Phone` Run
 - Scope: Built modular E2E orchestration & live-device/browser test suite under `tests/e2e/` (`run_e2e.py`, `harness/`, `suites/`, `test_e2e_unit.py`, `README.md`) incorporating Council Round 1 reviews (`opencode/beam-free` 7/10, `gemini-4-hydrogen` 8.5/10; `gemini-3.8-flash` unavailable in provider capability advertisement). Updated `docs/repo-map.md`.
 - Suites & Harness Added:
