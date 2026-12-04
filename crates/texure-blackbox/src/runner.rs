@@ -1190,7 +1190,9 @@ async fn run_url_token_probe(
             let mut buf = [0u8; 2048];
             let _ = tokio::time::timeout(Duration::from_millis(100), stream.read(&mut buf)).await;
             let _ = stream
-                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .write_all(
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
                 .await;
         }
     });
@@ -1203,10 +1205,7 @@ async fn run_url_token_probe(
             .ok_or_else(|| "url_token_probe static_url missing 'url'".to_string())?
             .to_string(),
         "canary_scheme" => {
-            let scheme = args
-                .get("scheme")
-                .and_then(|s| s.as_str())
-                .unwrap_or("ws");
+            let scheme = args.get("scheme").and_then(|s| s.as_str()).unwrap_or("ws");
             format!("{scheme}://127.0.0.1:{canary_port}")
         }
         "canary_userinfo" => format!("http://user:pass@127.0.0.1:{canary_port}"),
