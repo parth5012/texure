@@ -215,7 +215,10 @@ impl FakeCompanion {
     }
 
     /// Send an oversized WebSocket text frame and verify the server rejects it (BB-R14).
-    pub async fn probe_oversized_frame(&mut self, payload_bytes: usize) -> Result<Value, CompanionError> {
+    pub async fn probe_oversized_frame(
+        &mut self,
+        payload_bytes: usize,
+    ) -> Result<Value, CompanionError> {
         let (raw_tx, closed, pong_count) = {
             let guard = lock(&self.session);
             let session = guard.as_ref().ok_or_else(|| {
