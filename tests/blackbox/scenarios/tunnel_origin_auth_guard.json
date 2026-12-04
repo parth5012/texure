@@ -1,0 +1,66 @@
+{
+  "schema_version": 1,
+  "name": "tunnel_origin_auth_guard",
+  "kind": "scenario",
+  "description": "BB-R14 (spec 3R): tunnel upgrade rejects non-allowlisted Origin (403), accepts absent Origin with valid token, rejects mismatched tokens uniformly (constant-time), and rejects oversized frames (> 4 MiB)",
+  "tags": ["remote", "tunnel", "write-first"],
+  "steps": [
+    {
+      "action": "tunnel_connect",
+      "args": {
+        "endpoint": "wss://desktop.example/tunnel",
+        "token": "valid-bearer-token",
+        "origin": "https://evil.example"
+      },
+      "expect": { "connected": false, "http_status": 403 }
+    },
+    {
+      "action": "tunnel_connect",
+      "args": {
+        "endpoint": "wss://desktop.example/tunnel",
+        "token": "valid-bearer-token",
+        "origin": "http://localhost:3000"
+      },
+      "expect": { "connected": false, "http_status": 403 }
+    },
+    {
+      "action": "tunnel_connect",
+      "args": {
+        "endpoint": "wss://desktop.example/tunnel",
+        "token": "valid-bearer-tokeX"
+      },
+      "expect": { "connected": false, "code": "AUTH_FAILED" }
+    },
+    {
+      "action": "tunnel_connect",
+      "args": {
+        "endpoint": "wss://desktop.example/tunnel",
+        "token": "valid-bearer-token"
+      },
+      "expect": { "connected": true, "state": "CONNECTED" }
+    },
+    {
+      "action": "tunnel_frame_probe",
+      "args": {
+        "payload_bytes": 5242880
+      },
+      "expect": { "frame_rejected": true }
+    },
+    {
+      "action": "tunnel_connect",
+      "args": {
+        "endpoint": "wss://desktop.example/tunnel",
+        "token": "valid-bearer-token"
+      },
+      "expect": { "connected": true, "state": "CONNECTED" }
+    },
+    {
+      "action": "gateway_proxy",
+      "args": { "rpc": "device_tree", "args": {} },
+      "expect": { "rev": "> 0" }
+    }
+  ],
+  "assertions": [
+    { "pred": "state", "target": "tunnel", "value": "CONNECTED" }
+  ]
+}

@@ -84,6 +84,9 @@ impl Scenario {
             "tunnel_connect",
             "tunnel_drop",
             "tunnel_heartbeat",
+            "tunnel_frame_probe",
+            "url_token_probe",
+            "tunnel_flood",
             // Group R: companion gateway proxying
             "gateway_proxy",
             // Group R: Shizuku remote lifecycle

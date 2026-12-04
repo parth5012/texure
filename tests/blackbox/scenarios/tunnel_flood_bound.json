@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "name": "tunnel_flood_bound",
+  "kind": "scenario",
+  "description": "BB-R16 (spec 3R): concurrent connection/message flood is capped at agreed bound without stalling heartbeats or gateway device_tree RPC",
+  "tags": ["remote", "tunnel", "write-first"],
+  "steps": [
+    {
+      "action": "tunnel_connect",
+      "args": {
+        "endpoint": "wss://desktop.example/tunnel",
+        "token": "valid-bearer-token"
+      },
+      "expect": { "connected": true, "state": "CONNECTED" }
+    },
+    {
+      "action": "tunnel_flood",
+      "args": {
+        "connections": 24,
+        "messages": 200,
+        "max_concurrent": 16
+      },
+      "expect": { "bounded": true, "heartbeat_alive": true }
+    },
+    {
+      "action": "gateway_proxy",
+      "args": { "rpc": "device_tree", "args": {} },
+      "expect": { "rev": "> 0" }
+    }
+  ],
+  "assertions": [
+    { "pred": "state", "target": "tunnel", "value": "CONNECTED" }
+  ]
+}

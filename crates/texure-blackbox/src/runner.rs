@@ -1155,6 +1155,139 @@ async fn wait_for_tunnel_listener(port: u16) -> Result<(), String> {
     Err(format!("tunnel listener on port {port} did not start"))
 }
 
+/// BB-R15: Spawn a fresh `texure-server` configured with `[network] transport_order = ["lan_direct"]`
+/// and probe whether an invalid/non-LAN/redirecting URL is rejected before any bearer token leaves.
+async fn run_url_token_probe(
+    server_bin: &str,
+    args: &Value,
+    step_idx: usize,
+) -> Result<Value, String> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mode = args
+        .get("mode")
+        .and_then(|m| m.as_str())
+        .unwrap_or("static_url");
+    let token = args
+        .get("token")
+        .and_then(|t| t.as_str())
+        .unwrap_or("secret-canary-token");
+
+    let canary_hit = Arc::new(AtomicBool::new(false));
+    let canary_hit_srv = Arc::clone(&canary_hit);
+    let canary_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("failed to bind canary listener: {e}"))?;
+    let canary_port = canary_listener
+        .local_addr()
+        .map_err(|e| format!("canary addr error: {e}"))?
+        .port();
+    let canary_task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = canary_listener.accept().await {
+            canary_hit_srv.store(true, Ordering::SeqCst);
+            let mut buf = [0u8; 2048];
+            let _ = tokio::time::timeout(Duration::from_millis(100), stream.read(&mut buf)).await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+        }
+    });
+
+    let mut redirect_task = None;
+    let target_url = match mode {
+        "static_url" => args
+            .get("url")
+            .and_then(|u| u.as_str())
+            .ok_or_else(|| "url_token_probe static_url missing 'url'".to_string())?
+            .to_string(),
+        "canary_scheme" => {
+            let scheme = args
+                .get("scheme")
+                .and_then(|s| s.as_str())
+                .unwrap_or("ws");
+            format!("{scheme}://127.0.0.1:{canary_port}")
+        }
+        "canary_userinfo" => format!("http://user:pass@127.0.0.1:{canary_port}"),
+        "redirect_canary" => {
+            let redirect_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .map_err(|e| format!("failed to bind redirect listener: {e}"))?;
+            let redirect_port = redirect_listener
+                .local_addr()
+                .map_err(|e| format!("redirect addr error: {e}"))?
+                .port();
+            redirect_task = Some(tokio::spawn(async move {
+                while let Ok((mut stream, _)) = redirect_listener.accept().await {
+                    let mut buf = [0u8; 2048];
+                    let _ = tokio::time::timeout(Duration::from_millis(100), stream.read(&mut buf))
+                        .await;
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{canary_port}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            }));
+            format!("http://127.0.0.1:{redirect_port}")
+        }
+        other => {
+            canary_task.abort();
+            return Err(format!("unknown url_token_probe mode: {other}"));
+        }
+    };
+
+    let cfg_path = env::temp_dir().join(format!(
+        "texure-bb-url-probe-{}-{}.toml",
+        std::process::id(),
+        step_idx
+    ));
+    let cfg_body = format!(
+        "url = \"{target_url}\"\ntoken = \"{token}\"\ntimeout_secs = 2\n\n[network]\ntransport_order = [\"lan_direct\"]\n"
+    );
+    std::fs::write(&cfg_path, cfg_body)
+        .map_err(|e| format!("failed to write url probe config: {e}"))?;
+    let cfg_str = cfg_path.to_string_lossy().to_string();
+
+    let mut client =
+        McpStdioClient::spawn_filtered(server_bin, &["--config", &cfg_str], &TEXURE_ENV_KEYS)
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&cfg_path);
+                format!("failed to spawn texure-server for url_token_probe: {e}")
+            })?;
+
+    let call_res = client
+        .call_tool("device_tree", json!({ "verbose": true }))
+        .await;
+    drop(client);
+    let _ = std::fs::remove_file(&cfg_path);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    canary_task.abort();
+    if let Some(t) = redirect_task {
+        t.abort();
+    }
+
+    let hit = canary_hit.load(Ordering::SeqCst);
+    let payload = match call_res {
+        Ok(res) => mcp_content_to_response(&res),
+        Err(e) => return Err(format!("url_token_probe MCP call failed: {e}")),
+    };
+    let code = payload
+        .get("error")
+        .and_then(|e| e.get("code"))
+        .and_then(|c| c.as_str())
+        .unwrap_or("OK")
+        .to_string();
+    let state = if !hit { "REJECTED" } else { "LEAKED" };
+
+    Ok(json!({
+        "code": code,
+        "canary_hit": hit,
+        "state": state,
+        "response": payload,
+    }))
+}
+
 /// BB-R11: exercise the real `texure-server pair` subcommand and parse the
 /// `wss://host:port/path?token=...` connection string it prints.
 fn run_pair_payload(server_bin: &str, config_path: &str) -> Result<Value, String> {
@@ -1228,6 +1361,9 @@ async fn run_mcp_tunnel_test(scenario: &Scenario, root_dir: &Path) -> WalkOutcom
         "tunnel_connect",
         "tunnel_drop",
         "tunnel_heartbeat",
+        "tunnel_frame_probe",
+        "url_token_probe",
+        "tunnel_flood",
         "gateway_proxy",
         "shizuku_cmd",
         "pairing_qr",
@@ -1349,7 +1485,8 @@ async fn walk_mcp_tunnel_steps(
                     .get("client")
                     .and_then(|c| c.as_str())
                     .unwrap_or("companion");
-                match companion.connect(token, label).await {
+                let origin = step.args.get("origin").and_then(|o| o.as_str());
+                match companion.connect_with_origin(token, label, origin).await {
                     Ok(v) => v,
                     Err(e) => {
                         let msg = format!("tunnel_connect failed: {e}");
@@ -1365,6 +1502,77 @@ async fn walk_mcp_tunnel_steps(
                     }
                 }
             }
+            "tunnel_frame_probe" => {
+                let payload_bytes = step
+                    .args
+                    .get("payload_bytes")
+                    .and_then(|n| n.as_u64())
+                    .unwrap_or(5 * 1024 * 1024) as usize;
+                match companion.probe_oversized_frame(payload_bytes).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let msg = format!("tunnel_frame_probe failed: {e}");
+                        push_error_step(
+                            &mut steps,
+                            idx,
+                            &step.action,
+                            Some(&step.args),
+                            &msg,
+                            offset_ms,
+                        );
+                        return Err((steps, msg));
+                    }
+                }
+            }
+            "tunnel_flood" => {
+                let connections = step
+                    .args
+                    .get("connections")
+                    .and_then(|n| n.as_u64())
+                    .unwrap_or(24) as usize;
+                let messages = step
+                    .args
+                    .get("messages")
+                    .and_then(|n| n.as_u64())
+                    .unwrap_or(200) as usize;
+                let max_concurrent = step
+                    .args
+                    .get("max_concurrent")
+                    .and_then(|n| n.as_u64())
+                    .unwrap_or(16) as usize;
+                match companion
+                    .flood_test(connections, messages, max_concurrent)
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let msg = format!("tunnel_flood failed: {e}");
+                        push_error_step(
+                            &mut steps,
+                            idx,
+                            &step.action,
+                            Some(&step.args),
+                            &msg,
+                            offset_ms,
+                        );
+                        return Err((steps, msg));
+                    }
+                }
+            }
+            "url_token_probe" => match run_url_token_probe(server_bin, &step.args, idx).await {
+                Ok(v) => v,
+                Err(msg) => {
+                    push_error_step(
+                        &mut steps,
+                        idx,
+                        &step.action,
+                        Some(&step.args),
+                        &msg,
+                        offset_ms,
+                    );
+                    return Err((steps, msg));
+                }
+            },
             "tunnel_drop" => companion.drop_tunnel().await,
             "tunnel_heartbeat" => match companion.heartbeat().await {
                 Ok(v) => v,
@@ -1568,7 +1776,7 @@ fn record_step_context(
             context.insert("state:tunnel".to_string(), json!(s));
         } else if action == "pairing_qr" {
             context.insert("state:pairing".to_string(), json!(s));
-        } else if action == "transport_resolve" {
+        } else if action == "transport_resolve" || action == "url_token_probe" {
             context.insert("state:transport".to_string(), json!(s));
         }
     }
