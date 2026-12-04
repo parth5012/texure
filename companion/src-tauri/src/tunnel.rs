@@ -3,10 +3,62 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
+use tokio::task::JoinSet;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, error, info, warn};
+
+/// Maximum concurrent per-message RPC handler tasks spawned by the tunnel reader.
+pub const MAX_IN_FLIGHT_RPC: usize = 16;
+/// Maximum assembled WebSocket message size (16 MiB).
+pub const MAX_TUNNEL_MESSAGE_SIZE: usize = 16 * 1024 * 1024;
+/// Maximum single WebSocket frame size (4 MiB).
+pub const MAX_TUNNEL_FRAME_SIZE: usize = 4 * 1024 * 1024;
+
+/// Build a correlated `BUSY` backpressure reply when the per-message concurrency cap is full.
+fn busy_backpressure_reply(raw_msg: &str) -> String {
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_msg) {
+        if let Some(seq) = val.get("seq").cloned() {
+            return serde_json::json!({
+                "v": 1,
+                "seq": seq,
+                "payload": {
+                    "error": {
+                        "code": "BUSY",
+                        "message": "companion RPC concurrency limit reached",
+                        "hint": "retry after active tunnel RPC completes"
+                    }
+                }
+            })
+            .to_string();
+        }
+        if val.get("jsonrpc").is_some() || val.get("id").is_some() {
+            let id = val.get("id").cloned().unwrap_or(serde_json::Value::Null);
+            return serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {
+                    "code": -32000,
+                    "message": "BUSY: companion RPC concurrency limit reached"
+                }
+            })
+            .to_string();
+        }
+    }
+    serde_json::json!({
+        "v": 1,
+        "payload": {
+            "error": {
+                "code": "BUSY",
+                "message": "companion RPC concurrency limit reached",
+                "hint": "retry after active tunnel RPC completes"
+            }
+        }
+    })
+    .to_string()
+}
 
 /// Connection state of the reverse WebSocket tunnel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,6 +236,13 @@ impl ReverseTunnel {
         let latency_clone = latency_ms.clone();
 
         let join_handle = tokio::spawn(async move {
+            if let Err(reason) = texure_contract::config::validate_tunnel_url(&self.config.url) {
+                error!(error = %reason, "Refusing to attach bearer token to invalid tunnel URL");
+                self.notify_state(TunnelState::Error);
+                running_clone.store(false, Ordering::SeqCst);
+                return;
+            }
+
             let backoff_schedule = if self.config.backoff_delays_secs.is_empty() {
                 vec![1, 3, 10]
             } else {
@@ -197,6 +256,13 @@ impl ReverseTunnel {
                 info!(url = %self.config.url, "Attempting reverse WebSocket connection");
 
                 let connect_fut = async {
+                    if let Err(reason) =
+                        texure_contract::config::validate_tunnel_url(&self.config.url)
+                    {
+                        return Err(tokio_tungstenite::tungstenite::Error::Io(
+                            std::io::Error::new(std::io::ErrorKind::InvalidInput, reason),
+                        ));
+                    }
                     let mut request = match self.config.url.as_str().into_client_request() {
                         Ok(r) => r,
                         Err(e) => {
@@ -218,7 +284,13 @@ impl ReverseTunnel {
                             }
                         }
                     }
-                    tokio_tungstenite::connect_async(request).await
+                    let ws_config = WebSocketConfig {
+                        max_message_size: Some(MAX_TUNNEL_MESSAGE_SIZE),
+                        max_frame_size: Some(MAX_TUNNEL_FRAME_SIZE),
+                        ..Default::default()
+                    };
+                    tokio_tungstenite::connect_async_with_config(request, Some(ws_config), false)
+                        .await
                 };
 
                 let connect_timed = tokio::time::timeout(Duration::from_secs(10), connect_fut);
@@ -242,6 +314,8 @@ impl ReverseTunnel {
                         let (mut write, mut read) = ws_stream.split();
                         let (outbound_tx, mut outbound_rx) =
                             tokio::sync::mpsc::channel::<Message>(64);
+                        let (control_tx, mut control_rx) =
+                            tokio::sync::mpsc::channel::<Message>(16);
 
                         // 1. Send register handshake
                         let handshake = RegisterHandshake::new(&self.config.token);
@@ -264,13 +338,32 @@ impl ReverseTunnel {
                                     .max(Duration::from_secs(10));
 
                             let mut session_active = true;
+                            let rpc_semaphore = Arc::new(Semaphore::new(MAX_IN_FLIGHT_RPC));
+                            let mut rpc_tasks: JoinSet<()> = JoinSet::new();
 
                             while session_active && !*stop_rx.borrow() {
+                                while let Ok(ctrl_msg) = control_rx.try_recv() {
+                                    if let Err(e) = write.send(ctrl_msg).await {
+                                        warn!(error = %e, "Failed to write heartbeat WebSocket message");
+                                        session_active = false;
+                                        break;
+                                    }
+                                }
+                                if !session_active {
+                                    break;
+                                }
+
                                 tokio::select! {
                                     res = stop_rx.changed() => {
                                         if res.is_err() || *stop_rx.borrow() {
                                             info!("Stop signal received, closing WebSocket tunnel");
                                             let _ = write.send(Message::Close(None)).await;
+                                            session_active = false;
+                                        }
+                                    }
+                                    Some(ctrl_msg) = control_rx.recv() => {
+                                        if let Err(e) = write.send(ctrl_msg).await {
+                                            warn!(error = %e, "Failed to write heartbeat WebSocket message");
                                             session_active = false;
                                         }
                                     }
@@ -280,6 +373,7 @@ impl ReverseTunnel {
                                             session_active = false;
                                         }
                                     }
+                                    _ = rpc_tasks.join_next(), if !rpc_tasks.is_empty() => {}
                                     _ = ping_interval.tick() => {
                                         if last_pong.elapsed() > pong_timeout {
                                             warn!("Heartbeat pong timeout exceeded; terminating tunnel to reconnect");
@@ -300,7 +394,7 @@ impl ReverseTunnel {
                                                 if trimmed == "tunnel.ping" {
                                                     debug!("Received text-framed heartbeat ping; replying with tunnel.pong");
                                                     last_pong = std::time::Instant::now();
-                                                    let _ = outbound_tx.send(Message::Text("tunnel.pong".to_string())).await;
+                                                    let _ = control_tx.try_send(Message::Text("tunnel.pong".to_string()));
                                                 } else if trimmed == "tunnel.pong" {
                                                     debug!("Received text-framed heartbeat pong ACK");
                                                     last_pong = std::time::Instant::now();
@@ -310,25 +404,35 @@ impl ReverseTunnel {
                                                     }
                                                 } else {
                                                     debug!(len = txt.len(), "Received RPC message over tunnel");
-                                                    let router = self.proxy_router.clone();
-                                                    let handler = self.message_handler.clone();
-                                                    let tx = outbound_tx.clone();
-                                                    tokio::spawn(async move {
-                                                        if let Some(ref r) = router {
-                                                            if let Some(reply) = r.handle_message(&txt).await {
-                                                                let _ = tx.send(Message::Text(reply)).await;
-                                                            }
-                                                        } else if let Some(ref h) = handler {
-                                                            if let Some(reply) = h(txt) {
-                                                                let _ = tx.send(Message::Text(reply)).await;
-                                                            }
+                                                    match Arc::clone(&rpc_semaphore).try_acquire_owned() {
+                                                        Ok(permit) => {
+                                                            let router = self.proxy_router.clone();
+                                                            let handler = self.message_handler.clone();
+                                                            let tx = outbound_tx.clone();
+                                                            rpc_tasks.spawn(async move {
+                                                                let _permit = permit;
+                                                                if let Some(ref r) = router {
+                                                                    if let Some(reply) = r.handle_message(&txt).await {
+                                                                        let _ = tx.send(Message::Text(reply)).await;
+                                                                    }
+                                                                } else if let Some(ref h) = handler {
+                                                                    if let Some(reply) = h(txt) {
+                                                                        let _ = tx.send(Message::Text(reply)).await;
+                                                                    }
+                                                                }
+                                                            });
                                                         }
-                                                    });
+                                                        Err(_) => {
+                                                            warn!("Tunnel RPC concurrency bound ({MAX_IN_FLIGHT_RPC}) saturated; sending BUSY backpressure");
+                                                            let busy = busy_backpressure_reply(&txt);
+                                                            let _ = outbound_tx.try_send(Message::Text(busy));
+                                                        }
+                                                    }
                                                 }
                                             }
                                             Some(Ok(Message::Ping(payload))) => {
                                                 debug!("Received ping, replying with pong");
-                                                let _ = outbound_tx.send(Message::Pong(payload)).await;
+                                                let _ = control_tx.try_send(Message::Pong(payload));
                                             }
                                             Some(Ok(Message::Pong(_))) => {
                                                 debug!("Received pong heartbeat ACK");
@@ -355,6 +459,7 @@ impl ReverseTunnel {
                                     }
                                 }
                             }
+                            rpc_tasks.abort_all();
                         }
                     }
                     Ok(Err(e)) => {
@@ -583,5 +688,153 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert!(!running_clone.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn test_rejects_http_and_non_loopback_ws_before_attaching_token() {
+        let canary_hit = Arc::new(AtomicBool::new(false));
+        let canary_hit_srv = Arc::clone(&canary_hit);
+        let canary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let canary_port = canary.local_addr().unwrap().port();
+        let canary_task = tokio::spawn(async move {
+            if canary.accept().await.is_ok() {
+                canary_hit_srv.store(true, Ordering::SeqCst);
+            }
+        });
+
+        for bad_url in [
+            format!("http://127.0.0.1:{canary_port}/tunnel"),
+            "ws://192.168.1.50:8766/tunnel".to_string(),
+        ] {
+            let tunnel = ReverseTunnel::new(TunnelConfig {
+                url: bad_url.clone(),
+                token: "secret-token".to_string(),
+                heartbeat_interval_secs: 5,
+                backoff_delays_secs: vec![1],
+            });
+            let handle = tunnel.start();
+            let start = std::time::Instant::now();
+            while handle.is_running() && start.elapsed() < Duration::from_secs(2) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(!handle.is_running(), "must stop immediately on {bad_url}");
+            assert_eq!(handle.current_state(), TunnelState::Error);
+        }
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        canary_task.abort();
+        assert!(!canary_hit.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn test_bounded_rpc_spawn_with_busy_backpressure() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak_in_flight = Arc::new(AtomicUsize::new(0));
+        let in_flight_srv = Arc::clone(&in_flight);
+        let peak_srv = Arc::clone(&peak_in_flight);
+
+        let bridge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bridge_port = bridge_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = bridge_listener.accept().await {
+                let inf = Arc::clone(&in_flight_srv);
+                let pk = Arc::clone(&peak_srv);
+                tokio::spawn(async move {
+                    let cur = inf.fetch_add(1, Ordering::SeqCst) + 1;
+                    pk.fetch_max(cur, Ordering::SeqCst);
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    let body = r#"{"rev":42,"window":"com.example/.Main","nodes":[]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    inf.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+
+        let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_port = ws_listener.local_addr().unwrap().port();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<(usize, usize, bool)>();
+        tokio::spawn(async move {
+            let (stream, _) = ws_listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            // Consume register frame.
+            let _ = ws.next().await;
+
+            // Flood 90 concurrent device_tree RPCs (exceeding both the 16-task cap
+            // and 64-slot outbound queue) plus a heartbeat ping to prove no select! deadlock.
+            for seq in 1..=90u64 {
+                let frame = serde_json::json!({
+                    "v": 1,
+                    "seq": seq,
+                    "payload": { "type": "rpc", "rpc": "device_tree", "args": {} }
+                })
+                .to_string();
+                ws.send(Message::Text(frame)).await.unwrap();
+            }
+            ws.send(Message::Text("tunnel.ping".to_string()))
+                .await
+                .unwrap();
+
+            let mut ok_count = 0usize;
+            let mut busy_count = 0usize;
+            let mut pong_seen = false;
+            let deadline = std::time::Instant::now() + Duration::from_secs(4);
+            while (ok_count + busy_count < 90 || !pong_seen) && std::time::Instant::now() < deadline
+            {
+                if let Ok(Some(Ok(Message::Text(txt)))) =
+                    tokio::time::timeout(Duration::from_millis(500), ws.next()).await
+                {
+                    if txt.trim() == "tunnel.pong" {
+                        pong_seen = true;
+                    } else if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
+                        if v["payload"]["error"]["code"].as_str() == Some("BUSY") {
+                            busy_count += 1;
+                        } else if v["payload"]["rev"].as_u64() == Some(42) {
+                            ok_count += 1;
+                        }
+                    }
+                }
+            }
+            let _ = done_tx.send((ok_count, busy_count, pong_seen));
+        });
+
+        let router = Arc::new(crate::proxy::ProxyRouter::new(format!(
+            "http://127.0.0.1:{bridge_port}"
+        )));
+        let tunnel = ReverseTunnel::new(TunnelConfig {
+            url: format!("ws://127.0.0.1:{ws_port}/tunnel"),
+            token: "tok".to_string(),
+            heartbeat_interval_secs: 10,
+            backoff_delays_secs: vec![1],
+        })
+        .with_proxy_router(router);
+        let handle = tunnel.start();
+
+        let (ok_count, busy_count, pong_seen) = done_rx.await.expect("test server outcome");
+        handle.stop().await;
+
+        assert!(pong_seen, "heartbeat must remain responsive during flood");
+        assert!(
+            busy_count >= 14,
+            "expected BUSY backpressure, got {busy_count}"
+        );
+        assert!(
+            ok_count > 0 && ok_count <= MAX_IN_FLIGHT_RPC,
+            "expected bounded completed RPCs, got {ok_count}"
+        );
+        assert!(
+            peak_in_flight.load(Ordering::SeqCst) <= MAX_IN_FLIGHT_RPC,
+            "peak in-flight {} exceeded bound {}",
+            peak_in_flight.load(Ordering::SeqCst),
+            MAX_IN_FLIGHT_RPC
+        );
     }
 }
