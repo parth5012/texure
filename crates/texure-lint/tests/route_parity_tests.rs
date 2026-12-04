@@ -3,10 +3,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
-static LINT_EXEC_LOCK: Mutex<()> = Mutex::new(());
 
 struct TempLintWorkspace {
     root: PathBuf,
@@ -32,23 +30,11 @@ impl TempLintWorkspace {
         fs::create_dir_all(&root).expect("create temp lint workspace");
 
         for rel_file in [
-            "AGENTS.md",
-            "LOG.md",
-            "sgconfig.yml",
-            "docs/behavior-spec.md",
             "docs/bridge-contract.md",
             "android/bridge/src/main/kotlin/com/texure/bridge/server/BridgeServer.kt",
             "crates/texure-blackbox/src/fake_bridge.rs",
         ] {
             copy_file(&repo_root.join(rel_file), &root.join(rel_file));
-        }
-
-        for rel_dir in [
-            "lint/ast-grep",
-            "contract/fixtures",
-            "tests/blackbox/scenarios",
-        ] {
-            copy_dir_recursive(&repo_root.join(rel_dir), &root.join(rel_dir));
         }
 
         Self { root }
@@ -74,54 +60,15 @@ fn copy_file(src: &Path, dst: &Path) {
     });
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) {
-    fs::create_dir_all(dst).expect("create target dir");
-    for entry in fs::read_dir(src).expect("read source dir").flatten() {
-        let path = entry.path();
-        let target = dst.join(entry.file_name());
-        if path.is_dir() {
-            copy_dir_recursive(&path, &target);
-        } else {
-            copy_file(&path, &target);
-        }
-    }
-}
-
-fn path_with_cached_ast_grep() -> std::ffi::OsString {
-    let current = std::env::var_os("PATH").unwrap_or_default();
-    let mut paths: Vec<PathBuf> = std::env::split_paths(&current).collect();
-
-    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-        let npx_cache = PathBuf::from(home).join(".npm/_npx");
-        if let Ok(entries) = fs::read_dir(npx_cache) {
-            for entry in entries.flatten() {
-                let bin_dir = entry.path().join("node_modules/.bin");
-                if bin_dir.join("ast-grep").exists()
-                    || bin_dir.join("ast-grep.cmd").exists()
-                    || bin_dir.join("ast-grep.exe").exists()
-                {
-                    paths.insert(0, bin_dir);
-                }
-            }
-        }
-    }
-
-    std::env::join_paths(paths).expect("join PATH entries")
-}
-
 fn run_texure_lint(root: &Path) -> (ExitStatus, String, Value) {
-    let _guard = LINT_EXEC_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let report_path = root.join("lint-report.json");
     let bin = env!("CARGO_BIN_EXE_texure-lint");
 
     let output = Command::new(bin)
-        .args(["--root"])
+        .args(["--only", "route-parity", "--root"])
         .arg(root)
         .args(["--report"])
         .arg(&report_path)
-        .env("PATH", path_with_cached_ast_grep())
         .output()
         .expect("spawn texure-lint binary");
 
@@ -338,5 +285,48 @@ fn route_parity_drift_undocumented_route_in_fake_bridge_fails_with_named_fix() {
     assert!(
         matched,
         "expected route-parity/undocumented-route finding with named fix, got:\n{report:#}"
+    );
+}
+
+#[test]
+fn route_parity_drift_undocumented_route_in_kotlin_fails_with_named_fix() {
+    let ws = TempLintWorkspace::from_repo();
+    let kt_path =
+        ws.path("android/bridge/src/main/kotlin/com/texure/bridge/server/BridgeServer.kt");
+    let content = fs::read_to_string(&kt_path).expect("read BridgeServer.kt");
+    let target = "method == Method.POST && uri == \"/back\" -> handlePostBack()";
+    assert!(
+        content.contains(target),
+        "expected POST /back handler in BridgeServer.kt"
+    );
+    let mutated = content.replacen(
+        target,
+        "method == Method.POST && uri == \"/undocumented-kotlin\" -> handlePostBack()\n                method == Method.POST && uri == \"/back\" -> handlePostBack()",
+        1,
+    );
+    fs::write(&kt_path, mutated).expect("write mutated BridgeServer.kt");
+
+    let (status, output, report) = run_texure_lint(&ws.root);
+
+    assert!(
+        !status.success(),
+        "expected texure-lint to exit non-zero on undocumented Kotlin route\n{output}"
+    );
+    let matched = findings(&report).iter().any(|f| {
+        f["severity"] == "FAIL"
+            && f["rule"] == "route-parity/undocumented-route"
+            && f["file"]
+                == "android/bridge/src/main/kotlin/com/texure/bridge/server/BridgeServer.kt"
+            && f["line"].as_u64().unwrap_or(0) >= 1
+            && f["message"].as_str().is_some_and(|m| {
+                m.contains("POST /undocumented-kotlin")
+                    && m.contains(
+                        "document it in docs/bridge-contract.md first or remove the route",
+                    )
+            })
+    });
+    assert!(
+        matched,
+        "expected route-parity/undocumented-route finding for BridgeServer.kt, got:\n{report:#}"
     );
 }

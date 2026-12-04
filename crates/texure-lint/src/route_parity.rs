@@ -20,7 +20,7 @@ static KOTLIN_ROUTE_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static FAKE_ROUTE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"\(\s*"([A-Z]+)"\s*,\s*"(/[^"]*)"\s*\)"#).unwrap());
+    LazyLock::new(|| Regex::new(r#"\(\s*"([A-Z]+)"\s*,\s*"(/[^"]*)"\s*,?\s*\)"#).unwrap());
 
 /// Check bidirectional route parity between `docs/bridge-contract.md`,
 /// `BridgeServer.kt`, and `fake_bridge.rs`.
@@ -179,18 +179,18 @@ fn parse_contract_routes(content: &str) -> RouteMap {
 }
 
 fn parse_kotlin_routes(content: &str) -> RouteMap {
+    extract_source_routes(content, &KOTLIN_ROUTE_RE, false)
+}
+
+fn parse_fake_bridge_routes(content: &str) -> RouteMap {
+    extract_source_routes(content, &FAKE_ROUTE_RE, true)
+}
+
+fn extract_source_routes(content: &str, re: &Regex, stop_at_cfg_test: bool) -> RouteMap {
+    let (stripped_src, line_starts) = strip_and_index_lines(content, stop_at_cfg_test);
     let mut routes = BTreeMap::new();
-    let mut in_block_comment = false;
-    let mut stripped_src = String::with_capacity(content.len());
-    let mut line_starts = Vec::new();
 
-    for line in content.lines() {
-        line_starts.push(stripped_src.len());
-        stripped_src.push_str(&strip_line_comments(line, &mut in_block_comment));
-        stripped_src.push('\n');
-    }
-
-    for caps in KOTLIN_ROUTE_RE.captures_iter(&stripped_src) {
+    for caps in re.captures_iter(&stripped_src) {
         let m = caps.get(0).expect("full regex match");
         let line_num = line_starts.partition_point(|&start| start <= m.start());
         let method = caps[1].to_string();
@@ -201,23 +201,26 @@ fn parse_kotlin_routes(content: &str) -> RouteMap {
     routes
 }
 
-fn parse_fake_bridge_routes(content: &str) -> RouteMap {
-    let mut routes = BTreeMap::new();
+fn strip_and_index_lines(content: &str, stop_at_cfg_test: bool) -> (String, Vec<usize>) {
     let mut in_block_comment = false;
+    let mut stripped_src = String::with_capacity(content.len());
+    let mut line_starts = Vec::new();
 
-    for (idx, line) in content.lines().enumerate() {
-        if line.trim_start().starts_with("#[cfg(test)]") {
+    for line in content.lines() {
+        let was_in_block_comment = in_block_comment;
+        let stripped = strip_line_comments(line, &mut in_block_comment);
+        if stop_at_cfg_test
+            && !was_in_block_comment
+            && stripped.trim_start().starts_with("#[cfg(test)]")
+        {
             break;
         }
-        let stripped = strip_line_comments(line, &mut in_block_comment);
-        for caps in FAKE_ROUTE_RE.captures_iter(&stripped) {
-            let method = caps[1].to_string();
-            let path = caps[2].to_string();
-            routes.entry((method, path)).or_insert(idx + 1);
-        }
+        line_starts.push(stripped_src.len());
+        stripped_src.push_str(&stripped);
+        stripped_src.push('\n');
     }
 
-    routes
+    (stripped_src, line_starts)
 }
 
 /// Strip `//` and `/* ... */` comments outside string literals for one line.
@@ -350,5 +353,16 @@ mod tests {
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].rule, "route-parity/undocumented-route");
         assert!(findings[0].message.contains("HEAD /undocumented-head"));
+    }
+
+    #[test]
+    fn test_fake_bridge_parser_matches_multiline_arm_and_ignores_commented_cfg_test() {
+        let fb = "/*\n#[cfg(test)]\n(\"POST\", \"/commented-out\") => {}\n*/\n(\n    \"POST\",\n    \"/multiline-fb\",\n) => {}\n#[cfg(test)]\nmod tests {\n    let _ = (\"POST\", \"/real-test-only\");\n}\n";
+        let fb_routes = parse_fake_bridge_routes(fb);
+        assert_eq!(fb_routes.len(), 1);
+        assert_eq!(
+            fb_routes.get(&("POST".to_string(), "/multiline-fb".to_string())),
+            Some(&5)
+        );
     }
 }
