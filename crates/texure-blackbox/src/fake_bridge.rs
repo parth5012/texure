@@ -277,8 +277,9 @@ impl Drop for FakeBridgeServer {
     }
 }
 
-/// Drain the peeked WS upgrade request, write a JSON HTTP error response, and
-/// gracefully shut down the TCP write half so Windows clients read EOF instead of RST.
+/// Drain the peeked WS upgrade request (plus any trailing buffered bytes up to
+/// 64 KiB), write a JSON HTTP error response, and gracefully shut down the TCP
+/// write half so Windows clients read EOF instead of RST.
 async fn write_ws_upgrade_error(
     stream: &mut TcpStream,
     peeked_len: usize,
@@ -291,6 +292,21 @@ async fn write_ws_upgrade_error(
         stream.read_exact(&mut drain),
     )
     .await;
+
+    let mut extra = [0u8; 4096];
+    let mut extra_drained = 0usize;
+    while extra_drained < 64 * 1024 {
+        match tokio::time::timeout(
+            std::time::Duration::from_millis(10),
+            stream.read(&mut extra),
+        )
+        .await
+        {
+            Ok(Ok(0)) | Err(_) => break,
+            Ok(Ok(n)) => extra_drained += n,
+            Ok(Err(_)) => break,
+        }
+    }
 
     let body = serde_json::to_vec(err).expect("serialize WS error response");
     let resp = format!(
@@ -318,29 +334,6 @@ async fn handle_connection(
 
     // Check if this is a WebSocket upgrade request
     if req_str.contains("Upgrade: websocket") || req_str.contains("upgrade: websocket") {
-        let first_line = req_str.lines().next().unwrap_or("");
-        let mut req_parts = first_line.split_whitespace();
-        let req_method = req_parts.next().unwrap_or("");
-        let req_path = req_parts
-            .next()
-            .unwrap_or("")
-            .split('?')
-            .next()
-            .unwrap_or("");
-        match (req_method, req_path) {
-            ("GET", "/ws") => {}
-            _ => {
-                let err = json!({
-                    "error": {
-                        "code": "NOT_FOUND",
-                        "message": format!("Route not found: {req_method} {req_path}")
-                    }
-                });
-                write_ws_upgrade_error(&mut stream, n, "404 Not Found", &err).await;
-                return;
-            }
-        }
-
         let expected_auth = format!("Bearer {}", state.expected_token);
         let has_valid_auth = req_str.lines().any(|l| {
             let l_trimmed = l.trim();
@@ -362,6 +355,29 @@ async fn handle_connection(
             });
             write_ws_upgrade_error(&mut stream, n, "401 Unauthorized", &err).await;
             return;
+        }
+
+        let first_line = req_str.lines().next().unwrap_or("");
+        let mut req_parts = first_line.split_whitespace();
+        let req_method = req_parts.next().unwrap_or("");
+        let req_path = req_parts
+            .next()
+            .unwrap_or("")
+            .split('?')
+            .next()
+            .unwrap_or("");
+        match (req_method, req_path) {
+            ("GET", "/ws") => {}
+            _ => {
+                let err = json!({
+                    "error": {
+                        "code": "NOT_FOUND",
+                        "message": format!("Route not found: {req_method} {req_path}")
+                    }
+                });
+                write_ws_upgrade_error(&mut stream, n, "404 Not Found", &err).await;
+                return;
+            }
         }
 
         if let Ok(mut ws_stream) = tokio_tungstenite::accept_async(stream).await {
@@ -3293,6 +3309,36 @@ mod tests {
         let resp = String::from_utf8_lossy(&buf);
         assert!(resp.starts_with("HTTP/1.1 404 Not Found"), "resp: {resp}");
         assert!(resp.contains("NOT_FOUND"), "resp: {resp}");
+
+        // Unauthenticated WS upgrade on non-/ws path returns 401 AUTH_FAILED before 404.
+        let mut unauth_stream = TcpStream::connect(server.addr).await.expect("connect");
+        let unauth_req = concat!(
+            "GET /not-ws HTTP/1.1\r\n",
+            "Host: 127.0.0.1\r\n",
+            "Connection: Upgrade\r\n",
+            "Upgrade: websocket\r\n",
+            "Sec-WebSocket-Version: 13\r\n",
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        );
+        unauth_stream
+            .write_all(unauth_req.as_bytes())
+            .await
+            .expect("write unauth");
+        unauth_stream.flush().await.expect("flush unauth");
+        let mut unauth_buf = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            unauth_stream.read_to_end(&mut unauth_buf),
+        )
+        .await
+        .expect("timed out reading 401 response")
+        .expect("read 401 response");
+        let unauth_resp = String::from_utf8_lossy(&unauth_buf);
+        assert!(
+            unauth_resp.starts_with("HTTP/1.1 401 Unauthorized"),
+            "resp: {unauth_resp}"
+        );
+        assert!(unauth_resp.contains("AUTH_FAILED"), "resp: {unauth_resp}");
 
         server.stop();
     }

@@ -463,32 +463,79 @@ class BridgeServerTest {
         assertEquals(0, JSONObject(histBodyAfter).getJSONArray("history").length())
     }
 
-    @Test
-    fun testWebSocketUpgradeRejectsNonWsPath() {
+    private fun sendRawWsUpgrade(
+        method: String,
+        path: String,
+        token: String? = testToken
+    ): Pair<String, String> {
         val executor = java.util.concurrent.Executors.newSingleThreadExecutor()
-        val future = executor.submit<String> {
-            java.net.Socket("127.0.0.1", testPort).use { socket ->
-                val req = buildString {
-                    append("GET /not-ws HTTP/1.1\r\n")
-                    append("Host: 127.0.0.1:$testPort\r\n")
-                    append("Connection: Upgrade\r\n")
-                    append("Upgrade: websocket\r\n")
-                    append("Sec-WebSocket-Version: 13\r\n")
-                    append("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n")
-                    append("Authorization: Bearer $testToken\r\n\r\n")
+        try {
+            val future = executor.submit<Pair<String, String>> {
+                java.net.Socket("127.0.0.1", testPort).use { socket ->
+                    val req = buildString {
+                        append("$method $path HTTP/1.1\r\n")
+                        append("Host: 127.0.0.1:$testPort\r\n")
+                        append("Connection: Upgrade\r\n")
+                        append("Upgrade: websocket\r\n")
+                        append("Sec-WebSocket-Version: 13\r\n")
+                        append("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n")
+                        if (token != null) {
+                            append("Authorization: Bearer $token\r\n")
+                        }
+                        append("\r\n")
+                    }
+                    socket.getOutputStream().write(req.toByteArray(Charsets.UTF_8))
+                    socket.getOutputStream().flush()
+                    socket.soTimeout = 2000
+                    val raw = socket.getInputStream().bufferedReader().readText()
+                    val splitIdx = raw.indexOf("\r\n\r\n")
+                    if (splitIdx >= 0) {
+                        val headerPart = raw.substring(0, splitIdx)
+                        val bodyPart = raw.substring(splitIdx + 4)
+                        val statusLine = headerPart.lineSequence().firstOrNull() ?: ""
+                        Pair(statusLine, bodyPart)
+                    } else {
+                        Pair(raw.lineSequence().firstOrNull() ?: "", "")
+                    }
                 }
-                socket.getOutputStream().write(req.toByteArray(Charsets.UTF_8))
-                socket.getOutputStream().flush()
-                socket.soTimeout = 2000
-                socket.getInputStream().bufferedReader().readLine() ?: ""
             }
+            while (!future.isDone) {
+                org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                Thread.sleep(10)
+            }
+            return future.get()
+        } finally {
+            executor.shutdown()
         }
-        while (!future.isDone) {
-            org.robolectric.shadows.ShadowLooper.idleMainLooper()
-            Thread.sleep(10)
-        }
-        val statusLine = future.get()
-        executor.shutdown()
-        assertTrue("Expected 404 on /not-ws upgrade, got: $statusLine", statusLine.contains("404"))
+    }
+
+    @Test
+    fun testWebSocketUpgradeRejectsNonWsPathAndRequiresAuth() {
+        val (unauthWsStatus, unauthWsBody) = sendRawWsUpgrade("GET", "/ws", token = null)
+        assertTrue("Expected 401 on unauthenticated /ws upgrade, got: $unauthWsStatus", unauthWsStatus.contains("401"))
+        assertEquals(BridgeError.AUTH_FAILED.name, JSONObject(unauthWsBody).getJSONObject("error").getString("code"))
+
+        val (unauthBadPathStatus, unauthBadPathBody) = sendRawWsUpgrade("GET", "/not-ws", token = "wrong")
+        assertTrue("Expected 401 before 404 on unauthenticated /not-ws upgrade, got: $unauthBadPathStatus", unauthBadPathStatus.contains("401"))
+        assertEquals(BridgeError.AUTH_FAILED.name, JSONObject(unauthBadPathBody).getJSONObject("error").getString("code"))
+
+        val (notWsStatus, notWsBody) = sendRawWsUpgrade("GET", "/not-ws")
+        assertTrue("Expected 404 on /not-ws upgrade, got: $notWsStatus", notWsStatus.contains("404"))
+        assertEquals("NOT_FOUND", JSONObject(notWsBody).getJSONObject("error").getString("code"))
+
+        val (postWsStatus, postWsBody) = sendRawWsUpgrade("POST", "/ws")
+        assertTrue("Expected 404 on POST /ws upgrade, got: $postWsStatus", postWsStatus.contains("404"))
+        assertEquals("NOT_FOUND", JSONObject(postWsBody).getJSONObject("error").getString("code"))
+    }
+
+    @Test
+    fun testNormalizedRecordingAndLogsMethodMismatchesReturn404() {
+        val (recCode, recBody) = sendRequest("GET", "/recording")
+        assertEquals(404, recCode)
+        assertEquals("NOT_FOUND", JSONObject(recBody).getJSONObject("error").getString("code"))
+
+        val (logsCode, logsBody) = sendRequest("POST", "/logs", "{}")
+        assertEquals(404, logsCode)
+        assertEquals("NOT_FOUND", JSONObject(logsBody).getJSONObject("error").getString("code"))
     }
 }

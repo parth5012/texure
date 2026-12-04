@@ -4,10 +4,19 @@ pub mod hygiene;
 pub mod route_parity;
 pub mod scenario_dsl;
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
+enum LintCheck {
+    DocsGate,
+    RouteParity,
+    ScenarioDsl,
+    Hygiene,
+    AstGrep,
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -22,6 +31,10 @@ struct Args {
     /// Repository root directory (defaults to current dir)
     #[arg(long, default_value = ".")]
     root: PathBuf,
+
+    /// Optional single lint check to run (defaults to all checks)
+    #[arg(long, value_enum)]
+    only: Option<LintCheck>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -51,21 +64,32 @@ fn main() {
     let root = &args.root;
 
     let mut findings = Vec::new();
+    let should_run = |check: LintCheck| args.only.is_none_or(|only| only == check);
 
     // 1. Docs-gate checks (Class D)
-    findings.extend(docs_gate::check_docs_gate(root));
+    if should_run(LintCheck::DocsGate) {
+        findings.extend(docs_gate::check_docs_gate(root));
+    }
 
     // 2. Route-parity checks across bridge-contract, BridgeServer.kt, fake_bridge.rs (Class D)
-    findings.extend(route_parity::check_route_parity(root));
+    if should_run(LintCheck::RouteParity) {
+        findings.extend(route_parity::check_route_parity(root));
+    }
 
     // 3. Scenario DSL checks (Class D)
-    findings.extend(scenario_dsl::check_scenarios(root));
+    if should_run(LintCheck::ScenarioDsl) {
+        findings.extend(scenario_dsl::check_scenarios(root));
+    }
 
-    // 3. Hygiene checks (Class D)
-    findings.extend(hygiene::check_hygiene(root));
+    // 4. Hygiene checks (Class D)
+    if should_run(LintCheck::Hygiene) {
+        findings.extend(hygiene::check_hygiene(root));
+    }
 
-    // 4. ast-grep Guardrail checks (Class C)
-    findings.extend(ast_grep::check_ast_grep(root));
+    // 5. ast-grep Guardrail checks (Class C)
+    if should_run(LintCheck::AstGrep) {
+        findings.extend(ast_grep::check_ast_grep(root));
+    }
 
     let fails = findings.iter().filter(|f| f.severity == "FAIL").count();
     let warns = findings.iter().filter(|f| f.severity == "WARN").count();

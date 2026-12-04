@@ -89,11 +89,16 @@ class BridgeServer(
         broadcastTreeChanged(treeExtractor.getRev())
     }
 
-    // NanoWSD.openWebSocket() cannot return an HTTP 404 Response, so enforce GET /ws before super.serve() upgrades.
+    // NanoWSD.openWebSocket() cannot return an HTTP 401/404 Response, so enforce auth + GET /ws before super.serve() upgrades.
     override fun serve(session: IHTTPSession): Response {
         val method = session.method
         val uri = session.uri
         if (isWebsocketRequested(session)) {
+            if (!tokenManager.validateToken(session.headers["authorization"])) {
+                return jsonResponse(Response.Status.UNAUTHORIZED, BridgeError.AUTH_FAILED.toJson()).apply {
+                    closeConnection(true)
+                }
+            }
             return if (method == Method.GET && uri == "/ws") {
                 super.serve(session)
             } else {
@@ -102,7 +107,9 @@ class BridgeServer(
                         put("code", "NOT_FOUND")
                         put("message", "Route not found: ${method.name} $uri")
                     })
-                })
+                }).apply {
+                    closeConnection(true)
+                }
             }
         }
         return super.serve(session)
