@@ -112,9 +112,14 @@ impl FakeCompanion {
                 Ok(Err(tokio_tungstenite::tungstenite::Error::Http(resp))) => {
                     let status = resp.status().as_u16();
                     let code = match status {
+                        401 => "AUTH_FAILED",
                         403 => "FORBIDDEN",
                         503 => "BUSY",
-                        _ => "AUTH_FAILED",
+                        other => {
+                            return Err(CompanionError::Connect(format!(
+                                "unexpected HTTP status {other} during tunnel upgrade"
+                            )));
+                        }
                     };
                     return Ok(json!({
                         "connected": false,
@@ -233,8 +238,28 @@ impl FakeCompanion {
 
         let before_pongs = pong_count.load(Ordering::SeqCst);
         let big_payload = "x".repeat(payload_bytes);
-        let _ = raw_tx.send(Message::Text(big_payload)).await;
-        let _ = raw_tx.send(Message::Text("tunnel.ping".to_string())).await;
+        if raw_tx.send(Message::Text(big_payload)).await.is_err() {
+            if closed.load(Ordering::SeqCst) {
+                self.teardown().await;
+                return Ok(json!({ "frame_rejected": true }));
+            }
+            return Err(CompanionError::Connect(
+                "frame probe: session channel closed sending oversized frame".to_string(),
+            ));
+        }
+        if raw_tx
+            .send(Message::Text("tunnel.ping".to_string()))
+            .await
+            .is_err()
+        {
+            if closed.load(Ordering::SeqCst) {
+                self.teardown().await;
+                return Ok(json!({ "frame_rejected": true }));
+            }
+            return Err(CompanionError::Connect(
+                "frame probe: session channel closed sending ping".to_string(),
+            ));
+        }
 
         let deadline = tokio::time::Instant::now() + Duration::from_millis(800);
         while tokio::time::Instant::now() < deadline {
@@ -305,12 +330,23 @@ impl FakeCompanion {
 
         // Send rapid unsolicited text frames over the active tunnel, then verify heartbeat.
         for i in 0..messages {
-            let _ = raw_tx
+            if raw_tx
                 .send(Message::Text(format!("{{\"flood_noise\":{i}}}")))
-                .await;
+                .await
+                .is_err()
+            {
+                break;
+            }
         }
         let before_pongs = pong_count.load(Ordering::SeqCst);
-        let _ = raw_tx.send(Message::Text("tunnel.ping".to_string())).await;
+        raw_tx
+            .send(Message::Text("tunnel.ping".to_string()))
+            .await
+            .map_err(|_| {
+                CompanionError::Connect(
+                    "flood test: session channel closed sending ping".to_string(),
+                )
+            })?;
         let mut heartbeat_alive = false;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         while tokio::time::Instant::now() < deadline {
