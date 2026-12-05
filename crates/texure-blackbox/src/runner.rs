@@ -1276,8 +1276,14 @@ async fn run_url_token_probe(
     }
 
     let hit = canary_hit.load(Ordering::SeqCst);
-    let payload = match call_res {
-        Ok(res) => mcp_content_to_response(&res),
+    let (payload, raw_http_status) = match call_res {
+        Ok(res) => {
+            let status = res
+                .get("structuredContent")
+                .and_then(|s| s.get("http_status"))
+                .and_then(|s| s.as_u64());
+            (mcp_content_to_response(&res), status)
+        }
         Err(e) => return Err(format!("url_token_probe MCP call failed: {e}")),
     };
     let code = payload
@@ -1286,10 +1292,19 @@ async fn run_url_token_probe(
         .and_then(|c| c.as_str())
         .unwrap_or("OK")
         .to_string();
+    let http_status = raw_http_status
+        .or_else(|| payload.get("http_status").and_then(|s| s.as_u64()))
+        .or_else(|| {
+            payload
+                .get("error")
+                .and_then(|e| e.get("http_status"))
+                .and_then(|s| s.as_u64())
+        });
     let state = if !hit { "REJECTED" } else { "LEAKED" };
 
     Ok(json!({
         "code": code,
+        "http_status": http_status,
         "canary_hit": hit,
         "state": state,
         "response": payload,

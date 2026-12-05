@@ -46,7 +46,7 @@
         "mode": "redirect_canary",
         "token": "secret-canary-token"
       },
-      "expect": { "canary_hit": false, "state": "REJECTED" }
+      "expect": { "code": "INJECT_FAILED", "http_status": 302, "canary_hit": false, "state": "REJECTED" }
     }
   ],
   "assertions": [
