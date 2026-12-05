@@ -56,14 +56,20 @@ impl WsSupervisor {
         let config = self.config.clone();
 
         tokio::spawn(async move {
+            if let Err(reason) = texure_contract::config::validate_bridge_url(&config.url) {
+                error!(error = %reason, "Refusing to dial invalid bridge WebSocket URL");
+                return;
+            }
             let mut backoff = Duration::from_secs(1);
-            let ws_url = format!(
-                "{}/ws",
-                config
-                    .normalized_url()
-                    .replace("http://", "ws://")
-                    .replace("https://", "wss://")
-            );
+            let normalized = config.normalized_url();
+            let ws_base = if let Some(rest) = normalized.strip_prefix("https://") {
+                format!("wss://{rest}")
+            } else if let Some(rest) = normalized.strip_prefix("http://") {
+                format!("ws://{rest}")
+            } else {
+                return;
+            };
+            let ws_url = format!("{ws_base}/ws");
 
             loop {
                 debug!("Attempting WebSocket dial to {ws_url}...");
@@ -131,5 +137,27 @@ impl WsSupervisor {
                 };
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_ws_supervisor_refuses_non_lan_url_before_dial() {
+        let cfg = ResolvedDeviceConfig {
+            url: "http://evil.example:8765".to_string(),
+            token: "secret-token".to_string(),
+            timeout_secs: 2,
+        };
+        let sup = WsSupervisor::new(cfg);
+        let handle = sup.spawn();
+        let res = tokio::time::timeout(Duration::from_secs(1), handle).await;
+        assert!(
+            res.is_ok(),
+            "supervisor should exit immediately on invalid URL"
+        );
+        assert!(!sup.is_connected());
     }
 }

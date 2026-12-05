@@ -84,6 +84,9 @@ pub struct BridgeClient {
 
 impl BridgeClient {
     pub fn new(config: ResolvedDeviceConfig) -> Result<Self, BridgeCallError> {
+        texure_contract::config::validate_bridge_url(&config.url)
+            .map_err(|msg| BridgeCallError::new(ErrorCode::NoConfig, msg))?;
+
         let mut headers = HeaderMap::new();
         let auth_val = format!("Bearer {}", config.token);
         let header_val = HeaderValue::from_str(&auth_val).map_err(|_| {
@@ -97,6 +100,7 @@ impl BridgeClient {
 
         let client = Client::builder()
             .default_headers(headers)
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(3))
             .timeout(Duration::from_secs(config.timeout_secs))
             .build()
@@ -438,5 +442,73 @@ mod tests {
             assert_eq!(err.code, expected, "status {status_line}");
             assert_eq!(err.message, "plain text failure");
         }
+    }
+
+    #[tokio::test]
+    async fn test_bridge_client_refuses_non_lan_and_userinfo_before_token() {
+        for bad_url in [
+            "http://evil.example:8765",
+            "http://8.8.8.8:8765",
+            "ws://127.0.0.1:8765",
+            "http://user:pass@127.0.0.1:8765",
+        ] {
+            let cfg = ResolvedDeviceConfig {
+                url: bad_url.to_string(),
+                token: "secret-token".to_string(),
+                timeout_secs: 2,
+            };
+            let err = match BridgeClient::new(cfg) {
+                Ok(_) => panic!("expected refusal for {bad_url}"),
+                Err(e) => e,
+            };
+            assert_eq!(err.code, ErrorCode::NoConfig, "url={bad_url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_bridge_client_disables_http_redirects() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let canary_hit = Arc::new(AtomicBool::new(false));
+        let canary_hit_srv = Arc::clone(&canary_hit);
+        let canary_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind canary");
+        let canary_port = canary_listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = canary_listener.accept().await {
+                canary_hit_srv.store(true, Ordering::SeqCst);
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                    .await;
+            }
+        });
+
+        let redirect_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind redirector");
+        let redirect_port = redirect_listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = redirect_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{canary_port}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let cfg = ResolvedDeviceConfig {
+            url: format!("http://127.0.0.1:{redirect_port}"),
+            token: "secret-token".to_string(),
+            timeout_secs: 2,
+        };
+        let client = BridgeClient::new(cfg).expect("loopback redirector client");
+        let err = client
+            .get_ui_tree(None, None)
+            .await
+            .expect_err("302 must not be followed");
+        assert!(!canary_hit.load(Ordering::SeqCst));
+        assert!(err.http_status == Some(302));
     }
 }

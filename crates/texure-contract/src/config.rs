@@ -1,6 +1,8 @@
 use crate::error::ErrorCode;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::net::{Ipv4Addr, Ipv6Addr};
+use url::{Host, Url};
 
 /// Default transport resolution order (Group R, ticket #62):
 /// reverse-WS companion first, then direct LAN, then Tailscale when configured.
@@ -84,6 +86,128 @@ impl ResolvedDeviceConfig {
     /// Format base URL to guarantee no trailing slash.
     pub fn normalized_url(&self) -> &str {
         self.url.trim_end_matches('/')
+    }
+}
+
+fn is_tailscale_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    // 100.64.0.0/10 CGNAT space reserved for Tailscale.
+    octets[0] == 100 && (octets[1] & 0b1100_0000) == 64
+}
+
+fn is_allowed_lan_ipv4(ip: Ipv4Addr) -> bool {
+    !ip.is_unspecified()
+        && !ip.is_multicast()
+        && !ip.is_broadcast()
+        && (ip.is_loopback() || ip.is_private() || ip.is_link_local() || is_tailscale_ipv4(ip))
+}
+
+fn is_allowed_lan_ipv6(ip: Ipv6Addr) -> bool {
+    if ip.is_unspecified() || ip.is_multicast() {
+        return false;
+    }
+    if let Some(mapped) = ip.to_ipv4_mapped() {
+        return is_allowed_lan_ipv4(mapped);
+    }
+    let first = ip.segments()[0];
+    let is_ula = (first & 0xfe00) == 0xfc00;
+    let is_link_local = (first & 0xffc0) == 0xfe80;
+    ip.is_loopback() || is_ula || is_link_local
+}
+
+fn is_loopback_host(host: &Host<&str>) -> bool {
+    match host {
+        Host::Ipv4(ip) => ip.is_loopback(),
+        Host::Ipv6(ip) => {
+            ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+        Host::Domain(domain) => {
+            let normalized = domain.trim_end_matches('.').to_ascii_lowercase();
+            normalized == "localhost"
+        }
+    }
+}
+
+fn is_allowed_bridge_host(host: &Host<&str>) -> bool {
+    match host {
+        Host::Ipv4(ip) => is_allowed_lan_ipv4(*ip),
+        Host::Ipv6(ip) => is_allowed_lan_ipv6(*ip),
+        Host::Domain(domain) => {
+            let normalized = domain.trim_end_matches('.').to_ascii_lowercase();
+            normalized == "localhost"
+                || (normalized.ends_with(".local") && normalized.len() > ".local".len())
+                || (normalized.ends_with(".ts.net") && normalized.len() > ".ts.net".len())
+        }
+    }
+}
+
+/// Validate a direct in-app bridge URL before attaching bearer credentials (Guardrail G11).
+///
+/// Permits only `http://` / `https://` URLs with no embedded userinfo/fragments targeting
+/// loopback, RFC1918 private LAN, link-local, ULA IPv6, `.local` mDNS, or Tailscale hosts.
+pub fn validate_bridge_url(raw: &str) -> Result<Url, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("bridge URL must not be empty".to_string());
+    }
+    let parsed = Url::parse(trimmed)
+        .map_err(|e| format!("invalid bridge URL: {e}; use http://<lan-ip>:8765"))?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        other => {
+            return Err(format!(
+                "refusing bearer token on unsupported bridge scheme '{other}://'; direct bridge requires http:// on LAN (use wss:// reverse tunnel for remote)"
+            ));
+        }
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(
+            "refusing bridge URL with embedded userinfo credentials (Guardrail G11)".to_string(),
+        );
+    }
+    if parsed.fragment().is_some() {
+        return Err("refusing bridge URL with fragment".to_string());
+    }
+    let host = parsed
+        .host()
+        .ok_or_else(|| "bridge URL is missing a valid host".to_string())?;
+    if !is_allowed_bridge_host(&host) {
+        return Err(format!(
+            "refusing bearer token on non-LAN bridge host '{host}' (Guardrail G11: direct bridge is LAN/loopback/tailnet only; use wss:// reverse tunnel for remote)"
+        ));
+    }
+    Ok(parsed)
+}
+
+/// Validate an outbound reverse-tunnel URL before attaching bearer credentials (Guardrail G11).
+///
+/// Requires `wss://` for any non-loopback target; permits plaintext `ws://` strictly on loopback
+/// (`localhost`, `127.0.0.0/8`, `::1`) for local development and tests.
+pub fn validate_tunnel_url(raw: &str) -> Result<Url, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("tunnel URL must not be empty".to_string());
+    }
+    let parsed = Url::parse(trimmed)
+        .map_err(|e| format!("invalid tunnel URL: {e}; expected wss://<host>/tunnel"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("refusing tunnel URL with embedded userinfo credentials".to_string());
+    }
+    if parsed.fragment().is_some() {
+        return Err("refusing tunnel URL with fragment".to_string());
+    }
+    let host = parsed
+        .host()
+        .ok_or_else(|| "tunnel URL is missing a valid host".to_string())?;
+    match parsed.scheme() {
+        "wss" => Ok(parsed),
+        "ws" if is_loopback_host(&host) => Ok(parsed),
+        "ws" => Err(format!(
+            "refusing bearer token over unencrypted ws:// to non-loopback host '{host}' (Guardrail G11: remote tunnel requires wss://)"
+        )),
+        other => Err(format!(
+            "refusing bearer token on unsupported tunnel scheme '{other}://' (requires wss://)"
+        )),
     }
 }
 
@@ -378,5 +502,79 @@ mod tests {
             .resolve(|key| (key == "TEXURE_TIMEOUT").then(|| "0".to_string()))
             .expect("resolve");
         assert_eq!(resolved.timeout_secs, 10);
+    }
+
+    #[test]
+    fn test_validate_bridge_url_allows_lan_loopback_and_tailscale() {
+        for valid in [
+            "http://127.0.0.1:8765",
+            "http://localhost:8765",
+            "http://[::1]:8765",
+            "http://192.168.1.42:8765",
+            "http://10.0.0.5:8765",
+            "http://172.16.4.9:8765",
+            "http://169.254.10.2:8765",
+            "http://100.64.0.5:8765",
+            "http://pixel.local:8765",
+            "http://phone.tail123.ts.net:8765",
+            "http://[fe80::1]:8765",
+            "http://[fd00::1]:8765",
+        ] {
+            assert!(
+                validate_bridge_url(valid).is_ok(),
+                "expected valid LAN bridge URL: {valid}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_validate_bridge_url_rejects_public_userinfo_and_non_http() {
+        for invalid in [
+            "http://evil.example:8765",
+            "https://evil.example:8765",
+            "http://8.8.8.8:8765",
+            "http://[::ffff:8.8.8.8]:8765",
+            "http://0.0.0.0:8765",
+            "http://tablet:8765",
+            "ws://127.0.0.1:8765",
+            "wss://127.0.0.1:8765",
+            "http://user:pass@127.0.0.1:8765",
+            "http://127.0.0.1:8765/#frag",
+            "",
+        ] {
+            assert!(
+                validate_bridge_url(invalid).is_err(),
+                "expected invalid bridge URL to be refused: {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_validate_tunnel_url_enforces_wss_off_loopback() {
+        for valid in [
+            "wss://desktop.example/tunnel",
+            "wss://192.168.1.10:8766/tunnel",
+            "ws://127.0.0.1:8766/tunnel",
+            "ws://localhost:8766/tunnel",
+            "ws://[::1]:8766/tunnel",
+        ] {
+            assert!(
+                validate_tunnel_url(valid).is_ok(),
+                "expected valid tunnel URL: {valid}"
+            );
+        }
+        for invalid in [
+            "http://127.0.0.1:8766/tunnel",
+            "https://desktop.example/tunnel",
+            "ws://desktop.example/tunnel",
+            "ws://192.168.1.10:8766/tunnel",
+            "wss://user:pass@desktop.example/tunnel",
+            "",
+        ] {
+            assert!(
+                validate_tunnel_url(invalid).is_err(),
+                "expected invalid tunnel URL to be refused: {invalid}"
+            );
+        }
     }
 }
