@@ -9,9 +9,13 @@
   - Iter 1 caught `outbound_tx.send().await` deadlock inside `select!`, missing `accept_hdr_async_with_config` timeout, and multi-`Origin` header bypass (`get` vs `get_all`).
   - Iter 2 caught missing prioritized `control_tx` channel in `tunnel_server.rs`.
   - Iter 3 caught `biased;` starving `read.next()` and `heartbeat.tick()` under continuous outbound load; replaced `biased;` with top-of-loop `control_rx.try_recv()` draining + fair `select!` in both `tunnel_server.rs` and `tunnel.rs` and strengthened `outbound_saturation_preserves_heartbeat`.
+- PR #468 Review Remediation (CodeRabbit + OCR):
+  - `companion/src-tauri/src/tunnel.rs` + `DECISIONS.md`: Added `send_tunnel_message` atomic WebSocket continuation fragmentation (`<= MAX_TUNNEL_FRAME_SIZE` chunks for `4 MiB..=16 MiB` replies, e.g., large base64 `/screenshot` PNGs) plus correlated `CAPTURE_FAILED` error via `oversized_reply_error` for replies `> MAX_TUNNEL_MESSAGE_SIZE`, removed redundant inner `validate_tunnel_url` inside `connect_fut`, and added L1 tests (`test_fragments_oversized_reply_within_frame_cap`, `test_oversized_reply_above_message_cap_returns_correlated_error`).
+  - `crates/texure-blackbox/src/fake_companion.rs` + `runner.rs`: Mapped only HTTP `401` to `AUTH_FAILED` (returning error on unexpected HTTP statuses), checked `raw_tx.send` errors in `probe_oversized_frame`/`flood_test`, and aborted `canary_task`/`redirect_task` on early-return errors in `run_url_token_probe`.
+  - `crates/texure-server/src/tunnel_server.rs` + `DECISIONS.md`: Tightened `connection_cap_and_frame_limit_enforced` to fail on timeout and verify `!server.is_connected()`, and aligned `DECISIONS.md` `BB-R15` redirect wording with `docs/behavior-spec.md`.
 - Verification:
   - L0: `cargo fmt --check` clean · `cargo run -p texure-lint` 0 findings (0 FAIL | 0 WARN) · `cargo clippy --workspace --all-targets -- -D warnings` 0 warnings.
-  - L1: `cargo test --workspace` 197/197 passed (`companion` 11/11, `texure-blackbox` 49/49, `texure-contract` 34/34, `texure-lint` 9/9 + 6/6, `texure-server` 88/88).
+  - L1: `cargo test --workspace` 199/199 passed (`companion` 13/13, `texure-blackbox` 49/49, `texure-contract` 34/34, `texure-lint` 9/9 + 6/6, `texure-server` 88/88).
   - L2: `mcp-tunnel` 16/16 passed (`BB-R1..BB-R16`, 0 failed, 0 xfail) · `mcp-fake` 39/39 passed · `mcp-real` 24 passed, 0 failed, 24 skipped (bridge-HTTP routes).
   - L3: n/a (server + companion protocol/unit surface; no Android device attached).
 VERIFY: L0 pass · L1 pass · L2 pass(mcp-tunnel 16/16, mcp-fake 39/39, mcp-real 24/24+24 skip) · L3 n/a

@@ -1099,10 +1099,31 @@ mod tests {
 
         // Sending >1024 byte frame tears down c1 cleanly.
         let _ = c1.send(Message::Text("a".repeat(4096))).await;
-        let next = tokio::time::timeout(Duration::from_secs(1), c1.next()).await;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut rejected = false;
+        while Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match tokio::time::timeout(remaining, c1.next()).await {
+                Ok(Some(Ok(Message::Ping(_)))) | Ok(Some(Ok(Message::Pong(_)))) => continue,
+                Ok(Some(Ok(Message::Text(ref txt))))
+                    if txt.trim() == "tunnel.ping" || txt.trim() == "tunnel.pong" =>
+                {
+                    continue;
+                }
+                Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Ok(Some(Err(_))) => {
+                    rejected = true;
+                    break;
+                }
+                Ok(Some(Ok(other))) => {
+                    panic!("oversized frame must close/reject session, got {other:?}");
+                }
+                Err(_) => panic!("timed out waiting for oversized frame rejection"),
+            }
+        }
+        assert!(rejected, "oversized frame must close/reject session");
         assert!(
-            !matches!(next, Ok(Some(Ok(Message::Text(_))))),
-            "oversized frame must close/reject session, got {next:?}"
+            wait_until(|| !server.is_connected(), Duration::from_secs(2)).await,
+            "server must release active session after oversized frame"
         );
     }
 

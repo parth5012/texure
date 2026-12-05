@@ -6,6 +6,8 @@ use std::time::Duration;
 use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinSet;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::{Data, OpCode};
+use tokio_tungstenite::tungstenite::protocol::frame::Frame;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, error, info, warn};
@@ -17,8 +19,8 @@ pub const MAX_TUNNEL_MESSAGE_SIZE: usize = 16 * 1024 * 1024;
 /// Maximum single WebSocket frame size (4 MiB).
 pub const MAX_TUNNEL_FRAME_SIZE: usize = 4 * 1024 * 1024;
 
-/// Build a correlated `BUSY` backpressure reply when the per-message concurrency cap is full.
-fn busy_backpressure_reply(raw_msg: &str) -> String {
+/// Build a correlated error envelope for an incoming tunnel RPC message.
+fn correlated_error_reply(raw_msg: &str, code: &str, message: &str, hint: &str) -> String {
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_msg) {
         if let Some(seq) = val.get("seq").cloned() {
             return serde_json::json!({
@@ -26,9 +28,9 @@ fn busy_backpressure_reply(raw_msg: &str) -> String {
                 "seq": seq,
                 "payload": {
                     "error": {
-                        "code": "BUSY",
-                        "message": "companion RPC concurrency limit reached",
-                        "hint": "retry after active tunnel RPC completes"
+                        "code": code,
+                        "message": message,
+                        "hint": hint
                     }
                 }
             })
@@ -41,7 +43,7 @@ fn busy_backpressure_reply(raw_msg: &str) -> String {
                 "id": id,
                 "error": {
                     "code": -32000,
-                    "message": "BUSY: companion RPC concurrency limit reached"
+                    "message": format!("{code}: {message}")
                 }
             })
             .to_string();
@@ -51,13 +53,73 @@ fn busy_backpressure_reply(raw_msg: &str) -> String {
         "v": 1,
         "payload": {
             "error": {
-                "code": "BUSY",
-                "message": "companion RPC concurrency limit reached",
-                "hint": "retry after active tunnel RPC completes"
+                "code": code,
+                "message": message,
+                "hint": hint
             }
         }
     })
     .to_string()
+}
+
+/// Build a correlated `BUSY` backpressure reply when the per-message concurrency cap is full.
+fn busy_backpressure_reply(raw_msg: &str) -> String {
+    correlated_error_reply(
+        raw_msg,
+        "BUSY",
+        "companion RPC concurrency limit reached",
+        "retry after active tunnel RPC completes",
+    )
+}
+
+/// Build a correlated error reply when an RPC response exceeds `MAX_TUNNEL_MESSAGE_SIZE`.
+fn oversized_reply_error(raw_msg: &str, len: usize) -> String {
+    correlated_error_reply(
+        raw_msg,
+        "CAPTURE_FAILED",
+        &format!(
+            "tunnel reply size ({len} bytes) exceeds maximum message limit ({MAX_TUNNEL_MESSAGE_SIZE} bytes)"
+        ),
+        "reduce screenshot or payload size below 16 MiB",
+    )
+}
+
+/// Send an outbound tunnel message, fragmenting oversized text payloads into
+/// `<= MAX_TUNNEL_FRAME_SIZE` WebSocket continuation frames so no single frame
+/// exceeds the gateway's frame cap (and never interleaving text heartbeats).
+async fn send_tunnel_message<S>(
+    write: &mut S,
+    msg: Message,
+) -> Result<(), tokio_tungstenite::tungstenite::Error>
+where
+    S: futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    match msg {
+        Message::Text(txt) if txt.len() > MAX_TUNNEL_FRAME_SIZE => {
+            if txt.len() > MAX_TUNNEL_MESSAGE_SIZE {
+                return Err(tokio_tungstenite::tungstenite::Error::Capacity(
+                    tokio_tungstenite::tungstenite::error::CapacityError::MessageTooLong {
+                        size: txt.len(),
+                        max_size: MAX_TUNNEL_MESSAGE_SIZE,
+                    },
+                ));
+            }
+            let bytes = txt.into_bytes();
+            let total_chunks = bytes.len().div_ceil(MAX_TUNNEL_FRAME_SIZE);
+            for (idx, chunk) in bytes.chunks(MAX_TUNNEL_FRAME_SIZE).enumerate() {
+                let opcode = if idx == 0 {
+                    OpCode::Data(Data::Text)
+                } else {
+                    OpCode::Data(Data::Continue)
+                };
+                let is_final = idx + 1 == total_chunks;
+                let frame = Frame::message(chunk.to_vec(), opcode, is_final);
+                write.send(Message::Frame(frame)).await?;
+            }
+            Ok(())
+        }
+        other => write.send(other).await,
+    }
 }
 
 /// Connection state of the reverse WebSocket tunnel.
@@ -256,13 +318,6 @@ impl ReverseTunnel {
                 info!(url = %self.config.url, "Attempting reverse WebSocket connection");
 
                 let connect_fut = async {
-                    if let Err(reason) =
-                        texure_contract::config::validate_tunnel_url(&self.config.url)
-                    {
-                        return Err(tokio_tungstenite::tungstenite::Error::Io(
-                            std::io::Error::new(std::io::ErrorKind::InvalidInput, reason),
-                        ));
-                    }
                     let mut request = match self.config.url.as_str().into_client_request() {
                         Ok(r) => r,
                         Err(e) => {
@@ -368,7 +423,7 @@ impl ReverseTunnel {
                                         }
                                     }
                                     Some(out_msg) = outbound_rx.recv() => {
-                                        if let Err(e) = write.send(out_msg).await {
+                                        if let Err(e) = send_tunnel_message(&mut write, out_msg).await {
                                             warn!(error = %e, "Failed to write outbound WebSocket message");
                                             session_active = false;
                                         }
@@ -411,14 +466,25 @@ impl ReverseTunnel {
                                                             let tx = outbound_tx.clone();
                                                             rpc_tasks.spawn(async move {
                                                                 let _permit = permit;
-                                                                if let Some(ref r) = router {
-                                                                    if let Some(reply) = r.handle_message(&txt).await {
-                                                                        let _ = tx.send(Message::Text(reply)).await;
-                                                                    }
+                                                                let reply = if let Some(ref r) = router {
+                                                                    r.handle_message(&txt).await
                                                                 } else if let Some(ref h) = handler {
-                                                                    if let Some(reply) = h(txt) {
-                                                                        let _ = tx.send(Message::Text(reply)).await;
-                                                                    }
+                                                                    h(txt.clone())
+                                                                } else {
+                                                                    None
+                                                                };
+                                                                if let Some(reply) = reply {
+                                                                    let bounded = if reply.len() > MAX_TUNNEL_MESSAGE_SIZE {
+                                                                        warn!(
+                                                                            len = reply.len(),
+                                                                            max = MAX_TUNNEL_MESSAGE_SIZE,
+                                                                            "Tunnel RPC reply exceeds max message size; returning correlated error"
+                                                                        );
+                                                                        oversized_reply_error(&txt, reply.len())
+                                                                    } else {
+                                                                        reply
+                                                                    };
+                                                                    let _ = tx.send(Message::Text(bounded)).await;
                                                                 }
                                                             });
                                                         }
@@ -835,6 +901,169 @@ mod tests {
             "peak in-flight {} exceeded bound {}",
             peak_in_flight.load(Ordering::SeqCst),
             MAX_IN_FLIGHT_RPC
+        );
+    }
+
+    #[tokio::test]
+    async fn test_fragments_oversized_reply_within_frame_cap() {
+        let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_port = ws_listener.local_addr().unwrap().port();
+        let reply_payload = "A".repeat(MAX_TUNNEL_FRAME_SIZE + 1024 * 1024);
+        let expected_len = reply_payload.len();
+
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<(usize, bool)>();
+        tokio::spawn(async move {
+            let (stream, _) = ws_listener.accept().await.unwrap();
+            let ws_cfg = WebSocketConfig {
+                max_message_size: Some(MAX_TUNNEL_MESSAGE_SIZE),
+                max_frame_size: Some(MAX_TUNNEL_FRAME_SIZE),
+                ..Default::default()
+            };
+            let mut ws = tokio_tungstenite::accept_async_with_config(stream, Some(ws_cfg))
+                .await
+                .unwrap();
+            let _ = ws.next().await; // register
+
+            ws.send(Message::Text(
+                serde_json::json!({ "v": 1, "seq": 77, "payload": { "type": "rpc", "rpc": "screenshot" } })
+                    .to_string(),
+            ))
+            .await
+            .unwrap();
+
+            let mut received_len = 0usize;
+            let pong_seen;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+            loop {
+                match tokio::time::timeout_at(deadline, ws.next()).await {
+                    Ok(Some(Ok(Message::Text(txt)))) => {
+                        if txt.trim() == "tunnel.pong" {
+                            pong_seen = true;
+                            break;
+                        }
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
+                            if v["seq"] == 77 {
+                                received_len =
+                                    v["payload"]["image"].as_str().map(str::len).unwrap_or(0);
+                                ws.send(Message::Text("tunnel.ping".to_string()))
+                                    .await
+                                    .unwrap();
+                            }
+                        }
+                    }
+                    Ok(Some(Ok(Message::Ping(_)))) | Ok(Some(Ok(Message::Pong(_)))) => {}
+                    other => panic!("unexpected ws.next() in fragment test: {other:?}"),
+                }
+            }
+            let _ = done_tx.send((received_len, pong_seen));
+        });
+
+        let tunnel = ReverseTunnel::new(TunnelConfig {
+            url: format!("ws://127.0.0.1:{ws_port}/tunnel"),
+            token: "tok".to_string(),
+            heartbeat_interval_secs: 10,
+            backoff_delays_secs: vec![1],
+        })
+        .with_message_handler(move |_req| {
+            Some(
+                serde_json::json!({
+                    "v": 1,
+                    "seq": 77,
+                    "payload": { "image": reply_payload }
+                })
+                .to_string(),
+            )
+        });
+        let handle = tunnel.start();
+
+        let (received_len, pong_seen) = done_rx.await.expect("fragment test result");
+        handle.stop().await;
+
+        assert_eq!(received_len, expected_len);
+        assert!(
+            pong_seen,
+            "tunnel session must remain healthy after fragmented reply"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_oversized_reply_above_message_cap_returns_correlated_error() {
+        let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_port = ws_listener.local_addr().unwrap().port();
+        let oversized = "B".repeat(MAX_TUNNEL_MESSAGE_SIZE + 1024);
+
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<(Option<String>, bool)>();
+        tokio::spawn(async move {
+            let (stream, _) = ws_listener.accept().await.unwrap();
+            let ws_cfg = WebSocketConfig {
+                max_message_size: Some(MAX_TUNNEL_MESSAGE_SIZE),
+                max_frame_size: Some(MAX_TUNNEL_FRAME_SIZE),
+                ..Default::default()
+            };
+            let mut ws = tokio_tungstenite::accept_async_with_config(stream, Some(ws_cfg))
+                .await
+                .unwrap();
+            let _ = ws.next().await; // register
+
+            ws.send(Message::Text(
+                serde_json::json!({ "v": 1, "seq": 88, "payload": { "type": "rpc", "rpc": "screenshot" } })
+                    .to_string(),
+            ))
+            .await
+            .unwrap();
+
+            let mut error_code = None;
+            let pong_seen;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+            loop {
+                match tokio::time::timeout_at(deadline, ws.next()).await {
+                    Ok(Some(Ok(Message::Text(txt)))) => {
+                        if txt.trim() == "tunnel.pong" {
+                            pong_seen = true;
+                            break;
+                        }
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
+                            if v["seq"] == 88 {
+                                error_code =
+                                    v["payload"]["error"]["code"].as_str().map(str::to_string);
+                                ws.send(Message::Text("tunnel.ping".to_string()))
+                                    .await
+                                    .unwrap();
+                            }
+                        }
+                    }
+                    Ok(Some(Ok(Message::Ping(_)))) | Ok(Some(Ok(Message::Pong(_)))) => {}
+                    other => panic!("unexpected ws.next() in oversized reply test: {other:?}"),
+                }
+            }
+            let _ = done_tx.send((error_code, pong_seen));
+        });
+
+        let tunnel = ReverseTunnel::new(TunnelConfig {
+            url: format!("ws://127.0.0.1:{ws_port}/tunnel"),
+            token: "tok".to_string(),
+            heartbeat_interval_secs: 10,
+            backoff_delays_secs: vec![1],
+        })
+        .with_message_handler(move |_req| {
+            Some(
+                serde_json::json!({
+                    "v": 1,
+                    "seq": 88,
+                    "payload": { "image": oversized }
+                })
+                .to_string(),
+            )
+        });
+        let handle = tunnel.start();
+
+        let (error_code, pong_seen) = done_rx.await.expect("oversized reply test result");
+        handle.stop().await;
+
+        assert_eq!(error_code.as_deref(), Some("CAPTURE_FAILED"));
+        assert!(
+            pong_seen,
+            "tunnel session must stay alive on >16MiB reply error"
         );
     }
 }

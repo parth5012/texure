@@ -1244,14 +1244,23 @@ async fn run_url_token_probe(
     let cfg_body = format!(
         "url = \"{target_url}\"\ntoken = \"{token}\"\ntimeout_secs = 2\n\n[network]\ntransport_order = [\"lan_direct\"]\n"
     );
-    std::fs::write(&cfg_path, cfg_body)
-        .map_err(|e| format!("failed to write url probe config: {e}"))?;
+    std::fs::write(&cfg_path, cfg_body).map_err(|e| {
+        canary_task.abort();
+        if let Some(t) = redirect_task.take() {
+            t.abort();
+        }
+        format!("failed to write url probe config: {e}")
+    })?;
     let cfg_str = cfg_path.to_string_lossy().to_string();
 
     let mut client =
         McpStdioClient::spawn_filtered(server_bin, &["--config", &cfg_str], &TEXURE_ENV_KEYS)
             .map_err(|e| {
                 let _ = std::fs::remove_file(&cfg_path);
+                canary_task.abort();
+                if let Some(t) = redirect_task.take() {
+                    t.abort();
+                }
                 format!("failed to spawn texure-server for url_token_probe: {e}")
             })?;
 
