@@ -578,7 +578,7 @@ pub fn get_all_tests() -> Vec<TestDef> {
             scenario_file: "battery_warning.json".to_string(),
             target: "mcp-tunnel".to_string(),
             is_device: false,
-            write_first: true,
+            write_first: false,
         },
         // Group N: in-app network mocking & inspection (map 14 #69)
         TestDef {
