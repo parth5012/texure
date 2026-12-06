@@ -369,6 +369,7 @@ impl ReverseTunnel {
                         let (mut write, mut read) = ws_stream.split();
                         let (outbound_tx, mut outbound_rx) =
                             tokio::sync::mpsc::channel::<Message>(64);
+                        let (busy_tx, mut busy_rx) = tokio::sync::mpsc::channel::<Message>(128);
                         let (control_tx, mut control_rx) =
                             tokio::sync::mpsc::channel::<Message>(16);
 
@@ -419,6 +420,12 @@ impl ReverseTunnel {
                                     Some(ctrl_msg) = control_rx.recv() => {
                                         if let Err(e) = write.send(ctrl_msg).await {
                                             warn!(error = %e, "Failed to write heartbeat WebSocket message");
+                                            session_active = false;
+                                        }
+                                    }
+                                    Some(busy_msg) = busy_rx.recv() => {
+                                        if let Err(e) = write.send(busy_msg).await {
+                                            warn!(error = %e, "Failed to write BUSY backpressure message");
                                             session_active = false;
                                         }
                                     }
@@ -491,7 +498,9 @@ impl ReverseTunnel {
                                                         Err(_) => {
                                                             warn!("Tunnel RPC concurrency bound ({MAX_IN_FLIGHT_RPC}) saturated; sending BUSY backpressure");
                                                             let busy = busy_backpressure_reply(&txt);
-                                                            let _ = outbound_tx.try_send(Message::Text(busy));
+                                                            if busy_tx.try_send(Message::Text(busy)).is_err() {
+                                                                warn!("BUSY backpressure queue saturated; dropping excess BUSY reply");
+                                                            }
                                                         }
                                                     }
                                                 }

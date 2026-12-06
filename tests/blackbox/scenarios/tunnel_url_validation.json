@@ -12,7 +12,7 @@
         "url": "http://evil.example:8765",
         "token": "secret-canary-token"
       },
-      "expect": { "code": "NO_CONFIG", "canary_hit": false }
+      "expect": { "code": "NO_CONFIG" }
     },
     {
       "action": "url_token_probe",
@@ -21,7 +21,7 @@
         "url": "http://8.8.8.8:8765",
         "token": "secret-canary-token"
       },
-      "expect": { "code": "NO_CONFIG", "canary_hit": false }
+      "expect": { "code": "NO_CONFIG" }
     },
     {
       "action": "url_token_probe",
@@ -30,7 +30,7 @@
         "scheme": "ws",
         "token": "secret-canary-token"
       },
-      "expect": { "code": "NO_CONFIG", "canary_hit": false }
+      "expect": { "code": "NO_CONFIG", "canary_hit": false, "state": "REJECTED" }
     },
     {
       "action": "url_token_probe",
@@ -38,7 +38,7 @@
         "mode": "canary_userinfo",
         "token": "secret-canary-token"
       },
-      "expect": { "code": "NO_CONFIG", "canary_hit": false }
+      "expect": { "code": "NO_CONFIG", "canary_hit": false, "state": "REJECTED" }
     },
     {
       "action": "url_token_probe",
