@@ -572,6 +572,14 @@ pub fn get_all_tests() -> Vec<TestDef> {
             is_device: false,
             write_first: true,
         },
+        TestDef {
+            id: "BB-R17".to_string(),
+            name: "MIUI battery-killer warning: device_state surfaces battery_warning when FGS/bridge is stopped".to_string(),
+            scenario_file: "battery_warning.json".to_string(),
+            target: "mcp-tunnel".to_string(),
+            is_device: false,
+            write_first: true,
+        },
         // Group N: in-app network mocking & inspection (map 14 #69)
         TestDef {
             id: "BB-N1".to_string(),
