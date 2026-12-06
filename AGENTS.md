@@ -34,3 +34,4 @@ Agent-controllable Android bridge (one Gradle line into debug builds) + Rust MCP
 - Each behavior-spec row maps to a blackbox test ID; a missing mapping is a suite bug — fix the suite first
 - Device-only tests tagged `device`; skipped cleanly without a phone (never a build failure)
 - Every red run writes an evidence bundle to `tmp/evidence/`
+- **Verify every surface you build (no silent skips or proxy swaps):** Always verify web/UI surfaces (`inspect.html`, `companion/`) in real Chromium/Playwright as well as HTTP/WS checks; never treat a `[SKIP]` (e.g., missing `playwright` in the active venv) or an alternate viewer (e.g., offline trace HTML) as verification of the live UI. If a lightweight browser runtime (e.g., Obscura) fails to populate WebSocket-driven DOM, re-run against real Chromium (`chromium_headless_shell`) before reporting done.
