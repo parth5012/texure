@@ -217,6 +217,22 @@ impl ProxyRouter {
 
     /// Dispatch tool call to local HTTP bridge.
     async fn dispatch_tool_call(&self, rpc: &str, args: Value) -> Result<Value, Value> {
+        if rpc == "device_state" || rpc == "/device_state" {
+            let responsive = self.check_target_status().await;
+            return if responsive {
+                Ok(json!({
+                    "state": "ONLINE",
+                    "battery_warning": false,
+                }))
+            } else {
+                Ok(json!({
+                    "state": "STOPPED",
+                    "battery_warning": true,
+                    "battery_warning_reason": "fgs_stopped",
+                }))
+            };
+        }
+
         let (endpoint, is_post) = match rpc {
             "device_tree" | "ui_tree" | "/ui-tree" => ("/ui-tree".to_string(), false),
             "tap" | "/tap" => ("/tap".to_string(), true),
@@ -494,5 +510,98 @@ mod tests {
 
         // 3. Empty string returns None
         assert!(proxy.handle_message("   ").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_proxy_device_state_online_and_stopped() {
+        // 1. Live bridge responds to /ui-tree -> ONLINE with battery_warning: false
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let live_url = format!("http://127.0.0.1:{}", port);
+
+        let server_task = tokio::spawn(async move {
+            use bytes::Bytes;
+            use http_body_util::Full;
+            use hyper::service::service_fn;
+            use hyper::{Request, Response, StatusCode};
+            use hyper_util::rt::TokioIo;
+
+            while let Ok((stream, _)) = listener.accept().await {
+                let io = TokioIo::new(stream);
+                tokio::spawn(async move {
+                    let service = service_fn(|req: Request<hyper::body::Incoming>| async move {
+                        if req.uri().path() == "/ui-tree" {
+                            let body = json!({ "rev": 1, "nodes": [] });
+                            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(
+                                serde_json::to_vec(&body).unwrap(),
+                            ))))
+                        } else {
+                            let mut not_found = Response::new(Full::new(Bytes::from("not found")));
+                            *not_found.status_mut() = StatusCode::NOT_FOUND;
+                            Ok::<_, Infallible>(not_found)
+                        }
+                    });
+                    let _ = hyper_util::server::conn::auto::Builder::new(
+                        hyper_util::rt::TokioExecutor::new(),
+                    )
+                    .serve_connection(io, service)
+                    .await;
+                });
+            }
+        });
+
+        let online_proxy = ProxyRouter::new(&live_url);
+        let req = json!({
+            "v": 1,
+            "seq": 401,
+            "payload": {
+                "type": "rpc",
+                "rpc": "device_state",
+                "args": {}
+            }
+        });
+        let online_res = online_proxy
+            .handle_message(&req.to_string())
+            .await
+            .expect("online response");
+        let online_val: Value = serde_json::from_str(&online_res).unwrap();
+        assert_eq!(online_val["v"], 1);
+        assert_eq!(online_val["seq"], 401);
+        assert_eq!(online_val["payload"]["state"], "ONLINE");
+        assert_eq!(online_val["payload"]["battery_warning"], false);
+        assert!(online_val["payload"]
+            .get("battery_warning_reason")
+            .is_none());
+
+        server_task.abort();
+
+        // 2. Unreachable bridge -> STOPPED with battery_warning: true and reason
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+        let offline_proxy = ProxyRouter::new(format!("http://127.0.0.1:{}", closed_port));
+
+        let stopped_req = json!({
+            "v": 1,
+            "seq": 402,
+            "payload": {
+                "type": "rpc",
+                "rpc": "device_state",
+                "args": {}
+            }
+        });
+        let stopped_res = offline_proxy
+            .handle_message(&stopped_req.to_string())
+            .await
+            .expect("stopped response");
+        let stopped_val: Value = serde_json::from_str(&stopped_res).unwrap();
+        assert_eq!(stopped_val["v"], 1);
+        assert_eq!(stopped_val["seq"], 402);
+        assert_eq!(stopped_val["payload"]["state"], "STOPPED");
+        assert_eq!(stopped_val["payload"]["battery_warning"], true);
+        assert_eq!(
+            stopped_val["payload"]["battery_warning_reason"],
+            "fgs_stopped"
+        );
     }
 }

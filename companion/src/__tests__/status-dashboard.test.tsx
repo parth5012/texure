@@ -98,4 +98,40 @@ describe('StatusDashboard Component', () => {
       expect(writeTextMock).toHaveBeenCalledWith('wss://desktop.lan/tunnel');
     });
   });
+
+  it('toggles the manual MIUI battery checklist when online and triggers on batteryWarning', async () => {
+    mockBackend.reset();
+    render(
+      <CompanionProvider>
+        <StatusDashboard />
+      </CompanionProvider>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('app-badge-foreground')).toBeInTheDocument();
+    });
+
+    const checklistBtn = screen.getByTestId('battery-checklist-btn');
+    fireEvent.click(checklistBtn);
+
+    const manualBanner = await screen.findByTestId('miui-battery-warning-banner');
+    expect(manualBanner).toHaveTextContent('MIUI / HyperOS Battery & Autostart Checklist');
+
+    fireEvent.click(checklistBtn);
+    await waitFor(() => {
+      expect(screen.queryByTestId('miui-battery-warning-banner')).not.toBeInTheDocument();
+    });
+
+    await mockBackend.invoke('set_mock_state', {
+      patch: {
+        appStatus: 'BACKGROUND',
+        batteryWarning: true,
+        batteryWarningReason: 'bridge_offline',
+      },
+    });
+
+    const incidentBanner = await screen.findByTestId('miui-battery-warning-banner');
+    expect(incidentBanner).toHaveTextContent('MIUI / HyperOS Battery Warning — Foreground Service Stopped');
+    expect(incidentBanner).toHaveTextContent('bridge_offline');
+  });
 });

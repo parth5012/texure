@@ -21,8 +21,10 @@ import {
   Cpu,
   Lock,
   ArrowRight,
+  ShieldAlert,
 } from 'lucide-react';
 import { ShizukuStatus, TunnelState, AppStatus, NetworkType } from '../types';
+import { MiuiBatteryWarningBanner } from './MiuiBatteryWarningBanner';
 
 const BATTERY_LOW_THRESHOLD = 20;
 const BATTERY_MEDIUM_THRESHOLD = 50;
@@ -178,11 +180,40 @@ const NetworkIcon: React.FC<{ type: NetworkType }> = ({ type }) => {
 };
 
 export const StatusDashboard: React.FC = () => {
-  const { state, refreshState, reconnectTunnel } = useCompanion();
+  const {
+    state,
+    refreshState,
+    reconnectTunnel,
+    batteryWarningActive,
+    batteryWarningDismissed,
+    dismissBatteryWarning,
+  } = useCompanion();
   const [refreshing, setRefreshing] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
+  const [manualOpen, setManualOpen] = useState(false);
   const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const copyTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const warningActive = batteryWarningActive;
+  const showBanner = (warningActive && !batteryWarningDismissed) || manualOpen;
+
+  const handleDismissBanner = () => {
+    if (warningActive) {
+      dismissBatteryWarning();
+    }
+    setManualOpen(false);
+  };
+
+  const handleToggleChecklist = () => {
+    if (showBanner) {
+      if (warningActive) {
+        dismissBatteryWarning();
+      }
+      setManualOpen(false);
+    } else {
+      setManualOpen(true);
+    }
+  };
 
   useEffect(() => {
     return () => {
@@ -245,16 +276,38 @@ export const StatusDashboard: React.FC = () => {
           </p>
         </div>
 
-        <button
-          onClick={handleRefresh}
-          disabled={refreshing}
-          data-testid="dashboard-refresh-btn"
-          className="inline-flex items-center space-x-2 px-3.5 py-1.5 rounded-xl bg-white dark:bg-zinc-900 hover:bg-slate-50 dark:hover:bg-zinc-800 border border-slate-300 dark:border-zinc-700 text-slate-800 dark:text-zinc-200 text-xs font-medium transition shadow-xs self-start sm:self-auto active:scale-[0.98]"
-        >
-          <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin text-indigo-500' : 'text-slate-400'}`} />
-          <span>Refresh</span>
-        </button>
+        <div className="flex items-center space-x-2 self-start sm:self-auto">
+          <button
+            type="button"
+            onClick={handleToggleChecklist}
+            data-testid="battery-checklist-btn"
+            aria-expanded={showBanner}
+            aria-controls="miui-battery-warning-banner"
+            className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-white dark:bg-zinc-900 hover:bg-slate-50 dark:hover:bg-zinc-800 border border-slate-300 dark:border-zinc-700 text-slate-700 dark:text-zinc-300 text-xs font-medium transition shadow-xs active:scale-[0.98]"
+          >
+            <ShieldAlert className="w-3.5 h-3.5 text-amber-500" />
+            <span>Battery checklist</span>
+          </button>
+
+          <button
+            onClick={handleRefresh}
+            disabled={refreshing}
+            data-testid="dashboard-refresh-btn"
+            className="inline-flex items-center space-x-2 px-3.5 py-1.5 rounded-xl bg-white dark:bg-zinc-900 hover:bg-slate-50 dark:hover:bg-zinc-800 border border-slate-300 dark:border-zinc-700 text-slate-800 dark:text-zinc-200 text-xs font-medium transition shadow-xs active:scale-[0.98]"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin text-indigo-500' : 'text-slate-400'}`} />
+            <span>Refresh</span>
+          </button>
+        </div>
       </div>
+
+      {showBanner && (
+        <MiuiBatteryWarningBanner
+          isIncident={warningActive}
+          batteryWarningReason={state.batteryWarningReason}
+          onDismiss={handleDismissBanner}
+        />
+      )}
 
       {/* Grid of Status Cards with perfectly aligned headers and domain color encoding */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">

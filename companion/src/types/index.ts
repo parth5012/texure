@@ -37,4 +37,6 @@ export interface DeviceState {
   vitals: DeviceVitals;
   pairing: PairingConfig | null;
   paired: boolean;
+  batteryWarning?: boolean;
+  batteryWarningReason?: string;
 }

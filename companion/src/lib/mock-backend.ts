@@ -22,6 +22,7 @@ class MockBackend {
       app: 'texure',
     },
     paired: true,
+    batteryWarning: false,
   };
 
   private logs: LogEntry[] = [
@@ -143,6 +144,8 @@ class MockBackend {
       case 'cold_start_app': {
         const pkg = (args?.package as string) || 'com.example.target';
         this.state.appStatus = 'FOREGROUND';
+        this.state.batteryWarning = false;
+        this.state.batteryWarningReason = undefined;
         this.addLog('INFO', `am start -n ${pkg}/.MainActivity launched`, 'lifecycle');
         this.emit('device_state_changed', { ...this.state });
         return { ok: true, bridge: 'online' } as unknown as T;
@@ -150,6 +153,8 @@ class MockBackend {
       case 'force_stop_app': {
         const pkg = (args?.package as string) || 'com.example.target';
         this.state.appStatus = 'STOPPED';
+        this.state.batteryWarning = true;
+        this.state.batteryWarningReason = 'fgs_stopped';
         this.addLog('WARN', `am force-stop ${pkg} executed`, 'lifecycle');
         this.emit('device_state_changed', { ...this.state });
         return { ok: true } as unknown as T;
@@ -185,7 +190,19 @@ class MockBackend {
         const patch = args?.patch as Partial<DeviceState>;
         if (patch) {
           const newVitals = patch.vitals ? { ...this.state.vitals, ...patch.vitals } : this.state.vitals;
-          this.state = { ...this.state, ...patch, vitals: newVitals };
+          const nextState: DeviceState = { ...this.state, ...patch, vitals: newVitals };
+          if (patch.batteryWarning === undefined && patch.appStatus !== undefined) {
+            if (patch.appStatus === 'STOPPED') {
+              nextState.batteryWarning = true;
+              nextState.batteryWarningReason = patch.batteryWarningReason ?? 'fgs_stopped';
+            } else {
+              nextState.batteryWarning = false;
+              nextState.batteryWarningReason = undefined;
+            }
+          } else if (patch.batteryWarning === false && patch.batteryWarningReason === undefined) {
+            nextState.batteryWarningReason = undefined;
+          }
+          this.state = nextState;
           this.emit('device_state_changed', { ...this.state });
         }
         return { ...this.state } as unknown as T;
@@ -215,6 +232,7 @@ class MockBackend {
       },
       pairing: null,
       paired: false,
+      batteryWarning: false,
     };
     this.logs = [];
     this.emit('device_state_changed', { ...this.state });

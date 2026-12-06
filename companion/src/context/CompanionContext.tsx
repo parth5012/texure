@@ -19,6 +19,9 @@ interface CompanionContextType {
   exportLogs: () => Promise<string>;
   updateMockState: (patch: Partial<DeviceState>) => void;
   addLog: (level: LogLevel, message: string, source?: string) => void;
+  batteryWarningActive: boolean;
+  batteryWarningDismissed: boolean;
+  dismissBatteryWarning: () => void;
 }
 
 const normalizeState = (s: DeviceState): DeviceState => ({
@@ -29,6 +32,8 @@ const normalizeState = (s: DeviceState): DeviceState => ({
     networkType: s?.vitals?.networkType ?? 'WIFI',
     latencyMs: s?.vitals?.latencyMs ?? 0,
   },
+  batteryWarning: s?.batteryWarning ?? false,
+  batteryWarningReason: s?.batteryWarningReason,
 });
 
 const defaultState: DeviceState = {
@@ -43,6 +48,7 @@ const defaultState: DeviceState = {
   },
   pairing: null,
   paired: false,
+  batteryWarning: false,
 };
 
 const CompanionContext = createContext<CompanionContextType | null>(null);
@@ -50,7 +56,20 @@ const CompanionContext = createContext<CompanionContextType | null>(null);
 export const CompanionProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [state, setState] = useState<DeviceState>(defaultState);
   const [logs, setLogs] = useState<LogEntry[]>([]);
+  const [batteryWarningDismissed, setBatteryWarningDismissed] = useState<boolean>(false);
   const isBrowserMock = !isTauri();
+
+  const batteryWarningActive = state.appStatus === 'STOPPED' || state.batteryWarning === true;
+
+  useEffect(() => {
+    if (!batteryWarningActive) {
+      setBatteryWarningDismissed(false);
+    }
+  }, [batteryWarningActive]);
+
+  const dismissBatteryWarning = useCallback(() => {
+    setBatteryWarningDismissed(true);
+  }, []);
 
   const refreshState = useCallback(async () => {
     try {
@@ -163,6 +182,9 @@ export const CompanionProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       exportLogs,
       updateMockState,
       addLog,
+      batteryWarningActive,
+      batteryWarningDismissed,
+      dismissBatteryWarning,
     }),
     [
       state,
@@ -179,6 +201,9 @@ export const CompanionProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       exportLogs,
       updateMockState,
       addLog,
+      batteryWarningActive,
+      batteryWarningDismissed,
+      dismissBatteryWarning,
     ]
   );
 
