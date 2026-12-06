@@ -56,19 +56,22 @@ impl WsSupervisor {
         let config = self.config.clone();
 
         tokio::spawn(async move {
-            if let Err(reason) = texure_contract::config::validate_bridge_url(&config.url) {
-                error!(error = %reason, "Refusing to dial invalid bridge WebSocket URL");
-                return;
-            }
-            let mut backoff = Duration::from_secs(1);
-            let normalized = config.normalized_url();
-            let ws_base = if let Some(rest) = normalized.strip_prefix("https://") {
-                format!("wss://{rest}")
-            } else if let Some(rest) = normalized.strip_prefix("http://") {
-                format!("ws://{rest}")
-            } else {
-                return;
+            let mut parsed =
+                match texure_contract::config::validate_bridge_url(config.normalized_url()) {
+                    Ok(url) => url,
+                    Err(reason) => {
+                        error!(error = %reason, "Refusing to dial invalid bridge WebSocket URL");
+                        return;
+                    }
+                };
+            let ws_scheme = match parsed.scheme() {
+                "https" => "wss",
+                "http" => "ws",
+                _ => return,
             };
+            let _ = parsed.set_scheme(ws_scheme);
+            let mut backoff = Duration::from_secs(1);
+            let ws_base = parsed.as_str().trim_end_matches('/');
             let ws_url = format!("{ws_base}/ws");
 
             loop {

@@ -9,7 +9,7 @@
 //!
 //! Guardrail G11: in production the endpoint is TLS-encrypted (`wss://`) with
 //! bearer auth — TLS is terminated externally (e.g. ngrok). This module uses a
-//! raw `TcpListener` + `tokio_tungstenite::accept_async` (no axum/hyper) so it
+//! raw `TcpListener` + `tokio_tungstenite::accept_hdr_async_with_config` (no axum/hyper) so it
 //! can run plain `ws://` on localhost for in-process tests and local dev.
 
 use std::collections::HashMap;
@@ -27,6 +27,8 @@ use tokio::task::JoinHandle;
 use tokio_tungstenite::accept_hdr_async_with_config;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode};
+use tokio_tungstenite::tungstenite::protocol::frame::coding::{Data, OpCode};
+use tokio_tungstenite::tungstenite::protocol::frame::Frame;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, warn};
@@ -143,11 +145,53 @@ struct TunnelShared {
     expected_token: String,
     config: TunnelConfig,
     connection_permits: Arc<Semaphore>,
+    auth_bypass_permits: Arc<Semaphore>,
     connected: AtomicBool,
     active: Mutex<Option<ActiveConnection>>,
     pending: Mutex<HashMap<String, oneshot::Sender<String>>>,
     next_id: AtomicU64,
     shutdown: broadcast::Sender<()>,
+}
+
+/// Send an outbound tunnel message, fragmenting oversized text payloads into
+/// `<= max_frame_size` WebSocket continuation frames so neither peer's frame cap
+/// is tripped by valid `<= max_message_size` envelopes.
+async fn send_tunnel_message<S>(
+    write: &mut S,
+    msg: Message,
+    max_frame_size: usize,
+    max_message_size: usize,
+) -> Result<(), tokio_tungstenite::tungstenite::Error>
+where
+    S: futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    let frame_cap = max_frame_size.max(1);
+    match msg {
+        Message::Text(txt) if txt.len() > frame_cap => {
+            if txt.len() > max_message_size {
+                return Err(tokio_tungstenite::tungstenite::Error::Capacity(
+                    tokio_tungstenite::tungstenite::error::CapacityError::MessageTooLong {
+                        size: txt.len(),
+                        max_size: max_message_size,
+                    },
+                ));
+            }
+            let bytes = txt.into_bytes();
+            let total_chunks = bytes.len().div_ceil(frame_cap);
+            for (idx, chunk) in bytes.chunks(frame_cap).enumerate() {
+                let opcode = if idx == 0 {
+                    OpCode::Data(Data::Text)
+                } else {
+                    OpCode::Data(Data::Continue)
+                };
+                let is_final = idx + 1 == total_chunks;
+                let frame = Frame::message(chunk.to_vec(), opcode, is_final);
+                write.send(Message::Frame(frame)).await?;
+            }
+            Ok(())
+        }
+        other => write.send(other).await,
+    }
 }
 
 /// Constant-time bearer token equality check (avoids prefix timing leaks).
@@ -252,6 +296,13 @@ impl TunnelHandle {
     /// arbitrary JSON text; #61 builds the gateway envelope on top of this
     /// primitive and #63 starts the listener in the blackbox harness.
     pub async fn request(&self, envelope: &str) -> Result<String, TunnelError> {
+        if envelope.len() > self.shared.config.max_message_size {
+            return Err(TunnelError::InvalidMessage(format!(
+                "tunnel request size ({} bytes) exceeds max_message_size ({} bytes)",
+                envelope.len(),
+                self.shared.config.max_message_size
+            )));
+        }
         let outbound = {
             let active = lock(&self.shared.active);
             active
@@ -325,10 +376,12 @@ impl TunnelServer {
 
         let (shutdown, _) = broadcast::channel::<()>(4);
         let max_conns = config.max_concurrent_connections.max(1);
+        let auth_bypass_slots = max_conns.clamp(1, 4);
         let shared = Arc::new(TunnelShared {
             expected_token: expected_token.into(),
             config,
             connection_permits: Arc::new(Semaphore::new(max_conns)),
+            auth_bypass_permits: Arc::new(Semaphore::new(auth_bypass_slots)),
             connected: AtomicBool::new(false),
             active: Mutex::new(None),
             pending: Mutex::new(HashMap::new()),
@@ -344,14 +397,19 @@ impl TunnelServer {
                     accepted = listener.accept() => {
                         match accepted {
                             Ok((stream, peer)) => {
-                                let Ok(permit) = Arc::clone(&accept_shared.connection_permits).try_acquire_owned() else {
-                                    warn!(peer = %peer, "tunnel connection concurrency limit reached; dropping connection");
-                                    drop(stream);
-                                    continue;
-                                };
+                                let (permit, require_http_bearer_auth) =
+                                    if let Ok(permit) = Arc::clone(&accept_shared.connection_permits).try_acquire_owned() {
+                                        (permit, false)
+                                    } else if let Ok(permit) = Arc::clone(&accept_shared.auth_bypass_permits).try_acquire_owned() {
+                                        (permit, true)
+                                    } else {
+                                        warn!(peer = %peer, "tunnel connection concurrency limit reached; dropping connection");
+                                        drop(stream);
+                                        continue;
+                                    };
                                 let state = Arc::clone(&accept_shared);
                                 tokio::spawn(async move {
-                                    serve_connection(stream, peer, state, permit).await;
+                                    serve_connection(stream, peer, state, permit, require_http_bearer_auth).await;
                                 });
                             }
                             Err(error) => {
@@ -429,14 +487,16 @@ async fn serve_connection(
     stream: TcpStream,
     peer: SocketAddr,
     shared: Arc<TunnelShared>,
-    _permit: OwnedSemaphorePermit,
+    permit: OwnedSemaphorePermit,
+    require_http_bearer_auth: bool,
 ) {
+    let mut permit_slot = Some(permit);
     let expected_token = shared.expected_token.clone();
     let path = shared.config.path.clone();
     let allowed_origins = shared.config.allowed_origins.clone();
 
     // Header check during the HTTP upgrade gives a real 403 on disallowed Origin
-    // and 401 on bearer mismatch.
+    // and 401 on bearer mismatch (or missing header on the authenticated overflow lane).
     let callback = |request: &Request, response: Response| -> Result<Response, ErrorResponse> {
         if request.uri().path() != path {
             return Err(http_error(
@@ -460,14 +520,24 @@ async fn serve_connection(
                 ));
             }
         }
-        if let Some(value) = request.headers().get("Authorization") {
-            let valid = value
-                .to_str()
-                .ok()
-                .and_then(|raw| raw.strip_prefix("Bearer "))
-                .is_some_and(|token| {
-                    constant_time_eq(token.trim().as_bytes(), expected_token.as_bytes())
-                });
+        let auth_headers: Vec<_> = request.headers().get_all("Authorization").iter().collect();
+        if auth_headers.is_empty() {
+            if require_http_bearer_auth {
+                return Err(http_error(
+                    StatusCode::UNAUTHORIZED,
+                    "AUTH_FAILED",
+                    "AUTH_FAILED: Authorization header required",
+                ));
+            }
+        } else {
+            let valid = auth_headers.len() == 1
+                && auth_headers[0]
+                    .to_str()
+                    .ok()
+                    .and_then(|raw| raw.strip_prefix("Bearer "))
+                    .is_some_and(|token| {
+                        constant_time_eq(token.trim().as_bytes(), expected_token.as_bytes())
+                    });
             if !valid {
                 return Err(http_error(
                     StatusCode::UNAUTHORIZED,
@@ -485,8 +555,17 @@ async fn serve_connection(
         ..Default::default()
     };
 
+    let upgrade_timeout = if require_http_bearer_auth {
+        shared
+            .config
+            .handshake_timeout
+            .min(Duration::from_millis(250))
+    } else {
+        shared.config.handshake_timeout
+    };
+
     let websocket = match tokio::time::timeout(
-        shared.config.handshake_timeout,
+        upgrade_timeout,
         accept_hdr_async_with_config(stream, callback, Some(ws_config)),
     )
     .await
@@ -585,6 +664,12 @@ async fn serve_connection(
         return;
     }
 
+    // Release the authenticated overflow permit once single-flight registration
+    // succeeds so future legitimate reconnects are never blocked by this session.
+    if require_http_bearer_auth {
+        drop(permit_slot.take());
+    }
+
     let mut shutdown_rx = shared.shutdown.subscribe();
     let last_pong = Arc::new(Mutex::new(Instant::now()));
     let mut heartbeat = tokio::time::interval(shared.config.heartbeat_interval);
@@ -621,7 +706,14 @@ async fn serve_connection(
             outgoing = outbound_rx.recv() => {
                 match outgoing {
                     Some(message) => {
-                        if let Err(error) = write.send(message).await {
+                        if let Err(error) = send_tunnel_message(
+                            &mut write,
+                            message,
+                            shared.config.max_frame_size,
+                            shared.config.max_message_size,
+                        )
+                        .await
+                        {
                             break Some(error.to_string());
                         }
                     }
@@ -775,6 +867,7 @@ mod tests {
             expected_token: "good-token".to_string(),
             config: TunnelConfig::default(),
             connection_permits: Arc::new(Semaphore::new(16)),
+            auth_bypass_permits: Arc::new(Semaphore::new(4)),
             connected: AtomicBool::new(true),
             active: Mutex::new(Some(ActiveConnection {
                 id: 2,
@@ -1183,5 +1276,153 @@ mod tests {
             pong_seen,
             "tunnel.pong must not be starved under continuous outbound load"
         );
+    }
+
+    #[tokio::test]
+    async fn authenticated_companion_connects_immediately_despite_saturated_preauth_sockets() {
+        let mut cfg = fast_config();
+        cfg.handshake_timeout = Duration::from_secs(5);
+        cfg.max_concurrent_connections = 2;
+        let server = TunnelServer::bind_with_config(0, cfg, "good-token")
+            .await
+            .expect("bind");
+
+        // Saturate both pre-auth connection permits with silent raw TCP sockets.
+        let _raw1 = TcpStream::connect(server.connect_addr())
+            .await
+            .expect("raw1");
+        let _raw2 = TcpStream::connect(server.connect_addr())
+            .await
+            .expect("raw2");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Valid companion carrying Authorization: Bearer must succeed immediately.
+        let _client = tokio::time::timeout(
+            Duration::from_millis(500),
+            connect_companion(server.local_addr(), "good-token", Some("good-token")),
+        )
+        .await
+        .expect("authenticated companion must not wait on idle pre-auth permits")
+        .expect("authenticated companion connects");
+        assert!(wait_until(|| server.is_connected(), Duration::from_secs(1)).await);
+    }
+
+    #[tokio::test]
+    async fn assembled_message_cap_rejects_multi_fragment_payload() {
+        let mut cfg = fast_config();
+        cfg.max_frame_size = 64 * 1024;
+        cfg.max_message_size = 1024;
+        let server = TunnelServer::bind_with_config(0, cfg, "good-token")
+            .await
+            .expect("bind");
+
+        let mut c1 = connect_companion(server.local_addr(), "good-token", Some("good-token"))
+            .await
+            .expect("c1 connects");
+        assert!(wait_until(|| server.is_connected(), Duration::from_secs(2)).await);
+
+        // Four 512-byte fragments each fit max_frame_size (64 KiB) but total 2048 > max_message_size (1024).
+        let chunk = vec![b'x'; 512];
+        for idx in 0..4 {
+            let opcode = if idx == 0 {
+                OpCode::Data(Data::Text)
+            } else {
+                OpCode::Data(Data::Continue)
+            };
+            let fin = idx == 3;
+            let _ = c1
+                .send(Message::Frame(Frame::message(chunk.clone(), opcode, fin)))
+                .await;
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut rejected = false;
+        while Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match tokio::time::timeout(remaining, c1.next()).await {
+                Ok(Some(Ok(Message::Ping(_)))) | Ok(Some(Ok(Message::Pong(_)))) => continue,
+                Ok(Some(Ok(Message::Text(ref txt))))
+                    if txt.trim() == "tunnel.ping" || txt.trim() == "tunnel.pong" =>
+                {
+                    continue;
+                }
+                Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Ok(Some(Err(_))) => {
+                    rejected = true;
+                    break;
+                }
+                Ok(Some(Ok(other))) => {
+                    panic!("oversized assembled message must reject session, got {other:?}");
+                }
+                Err(_) => panic!("timed out waiting for assembled-message rejection"),
+            }
+        }
+        assert!(
+            rejected,
+            "multi-fragment >max_message_size must be rejected"
+        );
+        assert!(
+            wait_until(|| !server.is_connected(), Duration::from_secs(2)).await,
+            "server must release active session after assembled-message overflow"
+        );
+    }
+
+    #[tokio::test]
+    async fn outbound_oversized_request_is_fragmented_within_frame_cap() {
+        let mut cfg = fast_config();
+        cfg.max_frame_size = 1024;
+        cfg.max_message_size = 16 * 1024;
+        let server = TunnelServer::bind_with_config(0, cfg, "good-token")
+            .await
+            .expect("bind");
+
+        let url = format!("ws://{}/tunnel", server.connect_addr());
+        let mut req = url.into_client_request().expect("req");
+        req.headers_mut().insert(
+            "Authorization",
+            HeaderValue::from_static("Bearer good-token"),
+        );
+        let client_cfg = WebSocketConfig {
+            max_frame_size: Some(1024),
+            max_message_size: Some(16 * 1024),
+            ..Default::default()
+        };
+        let (mut c1, _) =
+            tokio_tungstenite::connect_async_with_config(req, Some(client_cfg), false)
+                .await
+                .expect("connect");
+        c1.send(Message::Text(
+            json!({"action": "register", "token": "good-token"}).to_string(),
+        ))
+        .await
+        .expect("register");
+        assert!(wait_until(|| server.is_connected(), Duration::from_secs(2)).await);
+
+        let big_text = "y".repeat(3000);
+        let envelope = json!({
+            "v": 1,
+            "seq": 505,
+            "payload": { "type": "rpc", "rpc": "type", "args": { "text": big_text } }
+        })
+        .to_string();
+        assert!(envelope.len() > 1024 && envelope.len() <= 16 * 1024);
+
+        let handle = server.handle();
+        let req_task = tokio::spawn(async move { handle.request(&envelope).await });
+
+        let received = next_text(&mut c1).await.expect("reassembled request");
+        let parsed: Value = serde_json::from_str(&received).expect("valid json");
+        assert_eq!(parsed["seq"], 505);
+        assert_eq!(
+            parsed["payload"]["args"]["text"].as_str().map(str::len),
+            Some(3000)
+        );
+
+        c1.send(Message::Text(
+            json!({"v": 1, "seq": 505, "payload": {"ok": true}}).to_string(),
+        ))
+        .await
+        .expect("reply");
+        let reply = req_task.await.expect("join").expect("ok reply");
+        assert!(reply.contains("\"ok\":true"));
     }
 }
