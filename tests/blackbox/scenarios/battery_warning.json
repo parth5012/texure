@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "name": "battery_warning",
+  "kind": "scenario",
+  "description": "BB-R17 (spec 3R): when target bridge/FGS is killed or offline, device_state RPC over the companion tunnel reports state STOPPED with battery_warning: true and battery_warning_reason; when online, battery_warning is false",
+  "tags": ["remote", "tunnel", "write-first"],
+  "steps": [
+    {
+      "action": "device_state_probe",
+      "args": {
+        "mode": "online"
+      },
+      "expect": {
+        "state": "ONLINE",
+        "battery_warning": false
+      }
+    },
+    {
+      "action": "device_state_probe",
+      "args": {
+        "mode": "stopped"
+      },
+      "expect": {
+        "state": "STOPPED",
+        "battery_warning": true
+      }
+    }
+  ],
+  "assertions": [
+    { "pred": "state", "target": "device_state_probe", "value": "STOPPED" },
+    { "pred": "exists", "target": "battery_warning" },
+    { "pred": "exists", "target": "battery_warning_reason" }
+  ]
+}

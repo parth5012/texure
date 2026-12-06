@@ -53,7 +53,8 @@ pub fn check_docs_gate(root_dir: &Path) -> Vec<Finding> {
         "BB-R11", "BB-R12", "BB-R13",
         // Group R tunnel hardening (map 25 #152/#153/#154, write-first)
         "BB-R14", "BB-R15", "BB-R16",
-        // Group N: in-app network mocking & inspection (map 14 #69)
+        // Group R MIUI battery-killer warning (map 26 #157, write-first)
+        "BB-R17", // Group N: in-app network mocking & inspection (map 14 #69)
         "BB-N1", "BB-N2", "BB-N3",
         // Group S: application state seeding & snapshots (map 15 #74)
         "BB-S1", "BB-S2", "BB-S3",

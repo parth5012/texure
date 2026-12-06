@@ -670,8 +670,8 @@ const TEXURE_ENV_KEYS: [&str; 5] = [
 /// Scenarios that resolve NO_CONFIG before any bridge dial; no FakeBridge needed.
 const NO_CONFIG_SCENARIOS: [&str; 2] = ["no_config", "verbose_errors"];
 
-fn locate_server_bin() -> Result<String, String> {
-    if let Ok(path) = env::var("TEXURE_SERVER_BIN") {
+fn locate_sibling_bin(env_var: &str, bin_stem: &str) -> Result<String, String> {
+    if let Ok(path) = env::var(env_var) {
         if Path::new(&path).exists() {
             return Ok(path);
         }
@@ -681,23 +681,30 @@ fn locate_server_bin() -> Result<String, String> {
     let exe_dir = exe
         .parent()
         .ok_or_else(|| "Current executable has no parent directory".to_string())?;
-    let server_name = format!("texure-server{}", std::env::consts::EXE_SUFFIX);
+    let bin_name = format!("{bin_stem}{}", std::env::consts::EXE_SUFFIX);
 
     let mut candidates = vec![exe_dir.to_path_buf()];
     if let Some(parent) = exe_dir.parent() {
         candidates.push(parent.to_path_buf());
     }
     for dir in candidates {
-        let candidate = dir.join(&server_name);
+        let candidate = dir.join(&bin_name);
         if candidate.exists() {
             return Ok(candidate.to_string_lossy().to_string());
         }
     }
 
-    Err(
-        "texure-server binary not found next to the blackbox runner; build it first with: cargo build -p texure-server"
-            .to_string(),
-    )
+    Err(format!(
+        "{bin_stem} binary not found next to the blackbox runner; build it first with: cargo build -p {bin_stem}"
+    ))
+}
+
+fn locate_server_bin() -> Result<String, String> {
+    locate_sibling_bin("TEXURE_SERVER_BIN", "texure-server")
+}
+
+fn locate_companion_bin() -> Result<String, String> {
+    locate_sibling_bin("TEXURE_COMPANION_BIN", "companion")
 }
 
 /// Run a scenario against the REAL texure-server binary over stdio JSON-RPC,
@@ -747,6 +754,14 @@ async fn run_mcp_real_test(_test: &TestDef, scenario: &Scenario, root_dir: &Path
             "SKIP: tag, recording_*, network_*, state_*, logs_*, intent*, notification_*, and config_stress* actions are bridge-HTTP routes, not MCP tools; covered by http/mcp-fake targets"
                 .to_string(),
         ));
+    }
+
+    if scenario
+        .steps
+        .iter()
+        .all(|s| s.action == "device_state_probe")
+    {
+        return walk_device_state_probe_steps(scenario, root_dir).await;
     }
 
     let server_bin = match locate_server_bin() {
@@ -1391,6 +1406,7 @@ async fn run_mcp_tunnel_test(scenario: &Scenario, root_dir: &Path) -> WalkOutcom
         "shizuku_cmd",
         "pairing_qr",
         "transport_resolve",
+        "device_state_probe",
     ];
     if scenario
         .steps
@@ -1401,6 +1417,14 @@ async fn run_mcp_tunnel_test(scenario: &Scenario, root_dir: &Path) -> WalkOutcom
             steps,
             "SKIP: --target mcp-tunnel only runs Group R tunnel scenarios".to_string(),
         ));
+    }
+
+    if scenario
+        .steps
+        .iter()
+        .all(|s| s.action == "device_state_probe")
+    {
+        return walk_device_state_probe_steps(scenario, root_dir).await;
     }
 
     let server_bin = match locate_server_bin() {
@@ -1470,8 +1494,15 @@ async fn run_mcp_tunnel_test(scenario: &Scenario, root_dir: &Path) -> WalkOutcom
     }
 
     let mut companion = FakeCompanion::new(SocketAddr::from(([127, 0, 0, 1], tunnel_port)));
-    let outcome =
-        walk_mcp_tunnel_steps(scenario, &mut client, &mut companion, &server_bin, &cfg_str).await;
+    let outcome = walk_mcp_tunnel_steps(
+        scenario,
+        &mut client,
+        &mut companion,
+        &server_bin,
+        &cfg_str,
+        root_dir,
+    )
+    .await;
 
     drop(client);
     companion.disconnect().await;
@@ -1487,6 +1518,7 @@ async fn walk_mcp_tunnel_steps(
     companion: &mut FakeCompanion,
     server_bin: &str,
     config_path: &str,
+    root_dir: &Path,
 ) -> WalkOutcome {
     let start_time = Instant::now();
     let mut steps: Vec<StepTrace> = Vec::new();
@@ -1730,6 +1762,20 @@ async fn walk_mcp_tunnel_steps(
                     })
                 }
             }
+            "device_state_probe" => match run_device_state_probe(&step.args, root_dir).await {
+                Ok(v) => v,
+                Err(msg) => {
+                    push_error_step(
+                        &mut steps,
+                        idx,
+                        &step.action,
+                        Some(&step.args),
+                        &msg,
+                        offset_ms,
+                    );
+                    return Err((steps, msg));
+                }
+            },
             other => {
                 let msg = format!("Unsupported action in mcp-tunnel test: {other}");
                 push_error_step(
@@ -1777,6 +1823,250 @@ async fn walk_mcp_tunnel_steps(
     }
 
     Ok((steps, ()))
+}
+
+/// Drive scenarios composed solely of `device_state_probe` steps over the
+/// real companion headless WebSocket tunnel without spawning unused servers.
+async fn walk_device_state_probe_steps(scenario: &Scenario, root_dir: &Path) -> WalkOutcome {
+    let start_time = Instant::now();
+    let mut steps: Vec<StepTrace> = Vec::new();
+    let mut context: HashMap<String, Value> = HashMap::new();
+    let mut last_response = json!({});
+
+    for (idx, step) in scenario.steps.iter().enumerate() {
+        let offset_ms = start_time.elapsed().as_millis() as u64;
+        let response = match run_device_state_probe(&step.args, root_dir).await {
+            Ok(v) => v,
+            Err(msg) => {
+                push_error_step(
+                    &mut steps,
+                    idx,
+                    &step.action,
+                    Some(&step.args),
+                    &msg,
+                    offset_ms,
+                );
+                return Err((steps, msg));
+            }
+        };
+
+        record_step_context(&mut context, &step.action, Some(&step.args), &response);
+        push_step(
+            &mut steps,
+            idx,
+            &step.action,
+            Some(&step.args),
+            &response,
+            None,
+            None,
+            offset_ms,
+        );
+
+        if let Some(expect) = &step.expect {
+            if let Err(e) = verify_expect(&response, expect) {
+                mark_expect_failure(&mut steps, &response, &e);
+                return Err((steps, e));
+            }
+        }
+        last_response = response;
+    }
+
+    for assertion in &scenario.assertions {
+        if let Err(e) = evaluate_assertion(
+            assertion,
+            &last_response,
+            context.get("tree"),
+            Some(&context),
+        ) {
+            return Err((steps, e));
+        }
+    }
+
+    Ok((steps, ()))
+}
+
+/// BB-R17: spawn the real `companion` binary in `--headless-tunnel` mode
+/// against a local WebSocket tunnel listener, pointing it at either a live
+/// `FakeBridgeServer` (mode = "online") or an unreachable bridge port simulating
+/// FGS killed (mode = "stopped"), then send a `device_state` RPC frame over the
+/// WebSocket wire and inspect the returned payload.
+async fn run_device_state_probe(args: &Value, root_dir: &Path) -> Result<Value, String> {
+    let mode = args
+        .get("mode")
+        .and_then(|m| m.as_str())
+        .unwrap_or("online");
+    let companion_bin = locate_companion_bin()?;
+
+    let (bridge_url, mut live_bridge) = match mode {
+        "online" => {
+            let server = FakeBridgeServer::start(FakeBridgeConfig {
+                scenario_name: "static_screen".to_string(),
+                root_dir: root_dir.to_string_lossy().to_string(),
+                port: 0,
+                token: VALID_TUNNEL_TOKEN.to_string(),
+            })
+            .await
+            .map_err(|e| format!("Failed to start FakeBridge for device_state_probe: {e}"))?;
+            let url = format!("http://127.0.0.1:{}", server.addr.port());
+            (url, Some(server))
+        }
+        "stopped" => {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .map_err(|e| format!("Failed to bind ephemeral port for stopped probe: {e}"))?;
+            let closed_port = listener
+                .local_addr()
+                .map_err(|e| format!("Failed to read closed port addr: {e}"))?
+                .port();
+            drop(listener);
+            (format!("http://127.0.0.1:{closed_port}"), None)
+        }
+        other => return Err(format!("Unsupported device_state_probe mode: {other}")),
+    };
+
+    let outcome = query_companion_device_state(&companion_bin, &bridge_url, mode).await;
+    if let Some(ref mut bridge) = live_bridge {
+        bridge.stop();
+    }
+    outcome
+}
+
+async fn query_companion_device_state(
+    companion_bin: &str,
+    bridge_url: &str,
+    mode: &str,
+) -> Result<Value, String> {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let ws_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("Failed to bind device_state_probe WS listener: {e}"))?;
+    let ws_port = ws_listener
+        .local_addr()
+        .map_err(|e| format!("Failed to read WS listener addr: {e}"))?
+        .port();
+    let tunnel_url = format!("ws://127.0.0.1:{ws_port}/tunnel");
+
+    let mut child = tokio::process::Command::new(companion_bin)
+        .args([
+            "--headless-tunnel",
+            "--tunnel-url",
+            &tunnel_url,
+            "--token",
+            VALID_TUNNEL_TOKEN,
+            "--bridge-url",
+            bridge_url,
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("Failed to spawn companion binary ({companion_bin}): {e}"))?;
+
+    let probe_result = async {
+        let stream = tokio::select! {
+            accepted = tokio::time::timeout(Duration::from_secs(3), ws_listener.accept()) => {
+                match accepted {
+                    Ok(Ok((s, _))) => s,
+                    Ok(Err(e)) => return Err(format!("WS accept error in device_state_probe: {e}")),
+                    Err(_) => {
+                        return Err(
+                            "FEATURE_ABSENT: companion headless tunnel did not connect within timeout"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+            status = child.wait() => {
+                let code_desc = match status {
+                    Ok(s) => s.to_string(),
+                    Err(e) => format!("wait error: {e}"),
+                };
+                return Err(format!(
+                    "FEATURE_ABSENT: companion headless tunnel exited before connecting ({code_desc})"
+                ));
+            }
+        };
+
+        let mut ws = tokio_tungstenite::accept_async(stream)
+            .await
+            .map_err(|e| format!("WS handshake failed in device_state_probe: {e}"))?;
+
+        let registered = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(msg_res) = ws.next().await {
+                if let Ok(Message::Text(txt)) = msg_res {
+                    if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                        if v.get("action").and_then(|a| a.as_str()) == Some("register") {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            Err("companion closed WS before sending register frame".to_string())
+        })
+        .await;
+
+        if !matches!(registered, Ok(Ok(()))) {
+            let _ = ws.close(None).await;
+            return Err(
+                "FEATURE_ABSENT: companion did not complete tunnel register handshake".to_string(),
+            );
+        }
+
+        let rpc_envelope = json!({
+            "v": 1,
+            "seq": 1,
+            "payload": {
+                "type": "rpc",
+                "rpc": "device_state",
+                "args": {}
+            }
+        });
+        ws.send(Message::Text(rpc_envelope.to_string()))
+            .await
+            .map_err(|e| format!("Failed to send device_state RPC over WS: {e}"))?;
+
+        let reply_json = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(msg_res) = ws.next().await {
+                match msg_res {
+                    Ok(Message::Text(txt)) => {
+                        if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                            if v.get("seq").and_then(|s| s.as_u64()) == Some(1) {
+                                return Ok(v);
+                            }
+                        }
+                    }
+                    Ok(Message::Close(_)) | Err(_) => break,
+                    _ => {}
+                }
+            }
+            Err("FEATURE_ABSENT: companion closed WS before replying to device_state RPC".to_string())
+        })
+        .await
+        .map_err(|_| {
+            "FEATURE_ABSENT: timed out waiting for device_state RPC reply over WS".to_string()
+        })??;
+
+        let _ = ws.close(None).await;
+
+        let payload = reply_json.get("payload").cloned().unwrap_or(Value::Null);
+        let has_bool_warning = payload
+            .get("battery_warning")
+            .is_some_and(Value::is_boolean);
+        if payload.get("error").is_some() || !has_bool_warning {
+            return Err(format!(
+                "FEATURE_ABSENT: device_state RPC missing boolean battery_warning or returned error (mode={mode}): {payload}"
+            ));
+        }
+
+        Ok(payload)
+    }
+    .await;
+
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    probe_result
 }
 
 fn record_step_context(
