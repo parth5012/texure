@@ -58,11 +58,29 @@ pub struct TunnelStatusResponse {
     pub connected: bool,
 }
 
-/// Status payload returned by `get_target_status`.
+/// Device vitals payload matching frontend `DeviceVitals` camelCase shape.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct TargetStatusResponse {
-    pub responsive: bool,
-    pub url: String,
+#[serde(rename_all = "camelCase")]
+pub struct DeviceVitalsPayload {
+    pub battery_percent: u8,
+    pub screen_on: bool,
+    pub network_type: String,
+    pub latency_ms: u32,
+}
+
+/// Full companion device state matching frontend `DeviceState` camelCase shape.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceStateResponse {
+    pub shizuku_status: String,
+    pub tunnel_state: TunnelState,
+    pub app_status: String,
+    pub vitals: DeviceVitalsPayload,
+    pub pairing: Option<PairingConfig>,
+    pub paired: bool,
+    pub battery_warning: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub battery_warning_reason: Option<String>,
 }
 
 /// Streaming event forwarded to frontend.
@@ -265,12 +283,52 @@ pub async fn get_tunnel_status_impl(state: &AppState) -> Result<TunnelStatusResp
     })
 }
 
+/// Status payload returned by `get_target_status`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TargetStatusResponse {
+    pub responsive: bool,
+    pub url: String,
+}
+
 /// Command: check target bridge status at configured bridge URL.
 pub async fn get_target_status_impl(state: &AppState) -> Result<TargetStatusResponse, String> {
     let router = state.proxy_router.lock().await.clone();
     let responsive = router.check_target_status().await;
     let url = router.target_base_url().to_string();
     Ok(TargetStatusResponse { responsive, url })
+}
+
+/// Command: assemble full frontend `DeviceState` including `batteryWarning`.
+pub async fn get_device_state_impl(state: &AppState) -> Result<DeviceStateResponse, String> {
+    let tunnel_status = get_tunnel_status_impl(state).await?;
+    let router = state.proxy_router.lock().await.clone();
+    let responsive = router.check_target_status().await;
+    let pairing = state.last_pairing.lock().await.clone();
+    let paired = pairing.is_some();
+
+    Ok(DeviceStateResponse {
+        shizuku_status: "AUTHORIZED".to_string(),
+        tunnel_state: tunnel_status.state,
+        app_status: if responsive {
+            "FOREGROUND".to_string()
+        } else {
+            "STOPPED".to_string()
+        },
+        vitals: DeviceVitalsPayload {
+            battery_percent: 100,
+            screen_on: true,
+            network_type: "WIFI".to_string(),
+            latency_ms: tunnel_status.latency_ms,
+        },
+        pairing,
+        paired,
+        battery_warning: !responsive,
+        battery_warning_reason: if responsive {
+            None
+        } else {
+            Some("fgs_stopped".to_string())
+        },
+    })
 }
 
 // -----------------------------------------------------------------------------
@@ -308,6 +366,14 @@ pub async fn get_target_status(
     state: tauri::State<'_, AppState>,
 ) -> Result<TargetStatusResponse, String> {
     get_target_status_impl(&state).await
+}
+
+#[cfg(feature = "tauri-app")]
+#[tauri::command]
+pub async fn get_device_state(
+    state: tauri::State<'_, AppState>,
+) -> Result<DeviceStateResponse, String> {
+    get_device_state_impl(&state).await
 }
 
 #[cfg(test)]
@@ -381,12 +447,19 @@ mod tests {
         assert_eq!(status.state, TunnelState::Connected);
         assert!(status.connected);
 
-        // 3. get_target_status
+        // 3. get_target_status & get_device_state (closed port -> STOPPED + batteryWarning)
         let target_status = get_target_status_impl(&state).await.expect("target status");
         assert!(!target_status.responsive);
         assert_eq!(
             target_status.url,
             format!("http://127.0.0.1:{}", closed_port)
+        );
+        let dev_state = get_device_state_impl(&state).await.expect("device state");
+        assert_eq!(dev_state.app_status, "STOPPED");
+        assert!(dev_state.battery_warning);
+        assert_eq!(
+            dev_state.battery_warning_reason.as_deref(),
+            Some("fgs_stopped")
         );
 
         // 4. stop_tunnel

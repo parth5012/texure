@@ -90,12 +90,7 @@ impl ProxyRouter {
         if let Some(ref tok) = self.auth_token {
             req = req.bearer_auth(tok);
         }
-        match req.send().await {
-            Ok(resp) => {
-                resp.status().is_success() || resp.status() == reqwest::StatusCode::UNAUTHORIZED
-            }
-            Err(_) => false,
-        }
+        req.send().await.is_ok()
     }
 
     /// Route incoming message string (from reverse tunnel) and return response string.
@@ -575,7 +570,43 @@ mod tests {
 
         server_task.abort();
 
-        // 2. Unreachable bridge -> STOPPED with battery_warning: true and reason
+        // 2. Locked device (HTTP 400 DEVICE_LOCKED) still proves bridge is alive -> ONLINE
+        let locked_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let locked_port = locked_listener.local_addr().unwrap().port();
+        let locked_task = tokio::spawn(async move {
+            use bytes::Bytes;
+            use http_body_util::Full;
+            use hyper::service::service_fn;
+            use hyper::{Request, Response, StatusCode};
+            use hyper_util::rt::TokioIo;
+
+            if let Ok((stream, _)) = locked_listener.accept().await {
+                let io = TokioIo::new(stream);
+                let service = service_fn(|_req: Request<hyper::body::Incoming>| async move {
+                    let body = json!({ "error": { "code": "DEVICE_LOCKED" } });
+                    let mut resp =
+                        Response::new(Full::new(Bytes::from(serde_json::to_vec(&body).unwrap())));
+                    *resp.status_mut() = StatusCode::BAD_REQUEST;
+                    Ok::<_, Infallible>(resp)
+                });
+                let _ = hyper_util::server::conn::auto::Builder::new(
+                    hyper_util::rt::TokioExecutor::new(),
+                )
+                .serve_connection(io, service)
+                .await;
+            }
+        });
+        let locked_proxy = ProxyRouter::new(format!("http://127.0.0.1:{}", locked_port));
+        let locked_res = locked_proxy
+            .handle_message(&req.to_string())
+            .await
+            .expect("locked response");
+        let locked_val: Value = serde_json::from_str(&locked_res).unwrap();
+        assert_eq!(locked_val["payload"]["state"], "ONLINE");
+        assert_eq!(locked_val["payload"]["battery_warning"], false);
+        locked_task.abort();
+
+        // 3. Unreachable bridge -> STOPPED with battery_warning: true and reason
         let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let closed_port = closed_listener.local_addr().unwrap().port();
         drop(closed_listener);

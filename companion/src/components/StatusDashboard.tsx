@@ -301,6 +301,12 @@ export const StatusDashboard: React.FC = () => {
         </div>
       </div>
 
+      <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+        {warningActive
+          ? 'MIUI / HyperOS Battery Warning — Foreground Service Stopped. Review the battery optimization and autostart checklist.'
+          : ''}
+      </div>
+
       {showBanner && (
         <MiuiBatteryWarningBanner
           isIncident={warningActive}

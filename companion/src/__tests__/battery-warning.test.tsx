@@ -110,4 +110,40 @@ describe('StatusDashboard MIUI Battery Warning Banner', () => {
       ).toBeInTheDocument();
     });
   });
+
+  it('clears dismissal on batched recovery+stop updates and announces incidents in a polite live region', async () => {
+    await renderAndSettle();
+
+    const liveRegion = screen.getByRole('status');
+    expect(liveRegion).toHaveTextContent('');
+
+    // Manual checklist open does not emit an incident live-region announcement
+    fireEvent.click(screen.getByTestId('battery-checklist-btn'));
+    expect(screen.getByTestId('miui-battery-warning-banner')).toBeInTheDocument();
+    expect(liveRegion).toHaveTextContent('');
+    fireEvent.click(within(screen.getByTestId('miui-battery-warning-banner')).getByRole('button', { name: /dismiss/i }));
+
+    await act(async () => {
+      await mockBackend.invoke('set_mock_state', {
+        patch: { appStatus: 'STOPPED' },
+      });
+    });
+    expect(liveRegion).toHaveTextContent(/MIUI \/ HyperOS Battery Warning/i);
+    fireEvent.click(within(screen.getByTestId('miui-battery-warning-banner')).getByRole('button', { name: /dismiss/i }));
+    expect(screen.queryByTestId('miui-battery-warning-banner')).not.toBeInTheDocument();
+
+    // Batched recovery + subsequent STOPPED within a single act() must still resurface banner
+    await act(async () => {
+      await mockBackend.invoke('set_mock_state', {
+        patch: { appStatus: 'FOREGROUND' },
+      });
+      await mockBackend.invoke('set_mock_state', {
+        patch: { appStatus: 'STOPPED' },
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('miui-battery-warning-banner')).toBeInTheDocument();
+    });
+  });
 });

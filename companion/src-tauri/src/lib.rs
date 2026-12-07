@@ -36,6 +36,7 @@ pub fn run() {
             commands::stop_tunnel,
             commands::get_tunnel_status,
             commands::get_target_status,
+            commands::get_device_state,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -104,7 +105,8 @@ where
     let token = token
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| "--token is required with --headless-tunnel".to_string())?;
-    let validated_bridge_url = texure_contract::config::validate_bridge_url(&bridge_url)?;
+    let normalized_bridge_url = bridge_url.trim_end_matches('/');
+    let validated_bridge_url = texure_contract::config::validate_bridge_url(normalized_bridge_url)?;
 
     Ok(Some(HeadlessTunnelArgs {
         tunnel_url: validated_tunnel_url.to_string(),
@@ -248,6 +250,24 @@ mod tests {
         ])
         .unwrap_err();
         assert!(bad_tunnel.contains("Guardrail G11"));
+
+        let missing_host = parse_headless_tunnel_args([
+            "companion".to_string(),
+            "--headless-tunnel".to_string(),
+            "--tunnel-url=file:///tmp/tunnel".to_string(),
+            "--token=secret-tok".to_string(),
+        ])
+        .unwrap_err();
+        assert!(missing_host.contains("missing a valid host"));
+
+        let bad_scheme = parse_headless_tunnel_args([
+            "companion".to_string(),
+            "--headless-tunnel".to_string(),
+            "--tunnel-url=http://127.0.0.1:9000/tunnel".to_string(),
+            "--token=secret-tok".to_string(),
+        ])
+        .unwrap_err();
+        assert!(bad_scheme.contains("unsupported tunnel scheme"));
 
         let unknown_before = parse_headless_tunnel_args([
             "companion".to_string(),
