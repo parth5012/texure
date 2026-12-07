@@ -756,10 +756,11 @@ async fn run_mcp_real_test(_test: &TestDef, scenario: &Scenario, root_dir: &Path
         ));
     }
 
-    if scenario
-        .steps
-        .iter()
-        .all(|s| s.action == "device_state_probe")
+    if !scenario.steps.is_empty()
+        && scenario
+            .steps
+            .iter()
+            .all(|s| s.action == "device_state_probe")
     {
         return walk_device_state_probe_steps(scenario, root_dir).await;
     }
@@ -1419,10 +1420,11 @@ async fn run_mcp_tunnel_test(scenario: &Scenario, root_dir: &Path) -> WalkOutcom
         ));
     }
 
-    if scenario
-        .steps
-        .iter()
-        .all(|s| s.action == "device_state_probe")
+    if !scenario.steps.is_empty()
+        && scenario
+            .steps
+            .iter()
+            .all(|s| s.action == "device_state_probe")
     {
         return walk_device_state_probe_steps(scenario, root_dir).await;
     }

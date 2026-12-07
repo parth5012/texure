@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useState, useCallback } from 'react';
+import React, { createContext, useContext, useEffect, useState, useCallback, useRef } from 'react';
 import { DeviceState, LogEntry, PairingConfig, LogLevel } from '../types';
 import { invokeCommand, listenEvent, isTauri } from '../lib/tauri-bridge';
 import { mockBackend } from '../lib/mock-backend';
@@ -65,6 +65,8 @@ export const CompanionProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [state, setState] = useState<DeviceState>(defaultState);
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [batteryWarningDismissed, setBatteryWarningDismissed] = useState<boolean>(false);
+  const stateGenerationRef = useRef(0);
+  const mountedRef = useRef(true);
   const isBrowserMock = !isTauri();
 
   const batteryWarningActive = isBatteryWarningActive(state);
@@ -82,11 +84,17 @@ export const CompanionProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   }, []);
 
   const refreshState = useCallback(async () => {
+    const reqGen = ++stateGenerationRef.current;
     try {
       const devState = await invokeCommand<RawDeviceState>('get_device_state');
+      if (!mountedRef.current || reqGen !== stateGenerationRef.current) {
+        return;
+      }
       applyDeviceState(devState);
     } catch (err) {
-      console.error('Failed to get device state:', err);
+      if (mountedRef.current) {
+        console.error('Failed to get device state:', err);
+      }
     }
   }, [applyDeviceState]);
 
@@ -100,10 +108,12 @@ export const CompanionProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
     refreshState();
     refreshLogs();
 
     const unlistenState = listenEvent<RawDeviceState>('device_state_changed', (updatedState) => {
+      stateGenerationRef.current += 1;
       applyDeviceState(updatedState);
     });
 
@@ -124,6 +134,7 @@ export const CompanionProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     });
 
     return () => {
+      mountedRef.current = false;
       unlistenState();
       unlistenTunnelState();
       if (pollId !== null) clearInterval(pollId);

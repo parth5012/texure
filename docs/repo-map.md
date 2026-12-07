@@ -67,12 +67,12 @@ texure/
 | Blackbox full run | `cargo run -p texure-blackbox -- --target all --report out.json` | live (#3, #17, #19) |
 | Blackbox, CI only (L2) | `cargo run -p texure-blackbox -- --target mcp-fake` | live (#3, #17) |
 | Blackbox real server (L2) | `cargo build -p texure-server` then `cargo run -p texure-blackbox -- --target mcp-real` | live (#19) |
-| Blackbox full tunnel round-trip (L2) | `cargo build -p texure-server -p companion` then `cargo run -p texure-blackbox -- --target mcp-tunnel` | live (#63, #159) — real server + companion headless tunnel / fake companion over reverse tunnel; BB-R1..R17 green (keep `companion` headless without `tauri-app`) |
+| Blackbox full tunnel round-trip (L2) | `cargo build -p texure-server -p companion` then `cargo run -p texure-blackbox -- --target mcp-tunnel` | live (#63, #159) — BB-R1..R16 via real server + fake companion over reverse tunnel; BB-R17 directly probes headless `companion --headless-tunnel` over local WS (companion protocol only; server relay not exercised; keep `companion` headless without `tauri-app`) |
 | Standalone MCP probe (L2) | `python3 tools/test_mcp_client.py --no-build` | live (#94) |
 | Blackbox vs device (L3) | `cargo run -p texure-blackbox -- --target http --url <phone-ip>:<port>` | planned (#1) |
 | Server unit tests | `cargo test -p texure-server` | live (#19) |
 | Pairing QR command | `cargo run -p texure-server -- pair [--tunnel-url <wss://host[:port]/path\|domain>]` | live (#59) |
-| Reverse tunnel listener | `cargo run -p texure-server -- --enable-tunnel [--tunnel-port <port>] [--lifecycle-probe]` | live (#60/#61) — opt-in, default port 8766; lifecycle probe needs companion `device_state` RPC (#121) |
+| Reverse tunnel listener | `cargo run -p texure-server -- --enable-tunnel [--tunnel-port <port>] [--lifecycle-probe]` | live (#60/#61) — opt-in, default port 8766; companion `device_state` RPC shipped in #159 (#121 tracks flipping default) |
 | Tunnel tool routing (tunnel vs direct per call) | `cargo test -p texure-server router::tests` | live (#61) — 13 router tests, connected companion → gateway RPC |
 | Configurable transport resolution (`transport.rs`) | `cargo test -p texure-server transport::tests` | live (#62) — ordered fallback, invalid-name config error, tailscale-only-when-configured |
 | Contract fixture check | `cargo test -p texure-contract` | live (#18) |
