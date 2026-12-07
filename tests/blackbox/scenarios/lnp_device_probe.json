@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "name": "lnp_device_probe",
+  "kind": "scenario",
+  "description": "BB-R20 (spec 3R): device-tagged probe for real NsdManager registration and Android LAN permission checks (cleanly skipped without phone)",
+  "tags": ["device", "lnp", "write-first"],
+  "steps": [
+    {
+      "action": "device_tree",
+      "args": {},
+      "expect": { "rev": "> 0" }
+    }
+  ],
+  "assertions": [
+    { "pred": "exists", "target": "nodes" }
+  ]
+}

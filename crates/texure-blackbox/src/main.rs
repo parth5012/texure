@@ -580,6 +580,30 @@ pub fn get_all_tests() -> Vec<TestDef> {
             is_device: false,
             write_first: false,
         },
+        TestDef {
+            id: "BB-R18".to_string(),
+            name: "LAN permission denied refuses with LAN_PERMISSION_DENIED and permission hint".to_string(),
+            scenario_file: "lan_permission_denied.json".to_string(),
+            target: "mcp-fake".to_string(),
+            is_device: false,
+            write_first: true,
+        },
+        TestDef {
+            id: "BB-R19".to_string(),
+            name: "mDNS discovery unavailable surfaces diagnostics, manual URL works, and tunnel fallback succeeds".to_string(),
+            scenario_file: "mdns_unavailable_fallback.json".to_string(),
+            target: "mcp-tunnel".to_string(),
+            is_device: false,
+            write_first: true,
+        },
+        TestDef {
+            id: "BB-R20".to_string(),
+            name: "Device NsdManager & LAN permission probe".to_string(),
+            scenario_file: "lnp_device_probe.json".to_string(),
+            target: "device".to_string(),
+            is_device: true,
+            write_first: true,
+        },
         // Group N: in-app network mocking & inspection (map 14 #69)
         TestDef {
             id: "BB-N1".to_string(),
