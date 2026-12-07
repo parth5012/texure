@@ -1731,37 +1731,54 @@ async fn walk_mcp_tunnel_steps(
                 }
             },
             "transport_resolve" => {
-                // reverse_ws absent => the server must fall back to lan_direct
-                // against FakeBridge. A successful tree proves the fallback ran.
-                companion.disconnect().await;
-                let call_res = match client
-                    .call_tool("device_tree", json!({ "verbose": true }))
-                    .await
-                {
-                    Ok(r) => r,
-                    Err(e) => {
-                        let msg = format!("transport_resolve probe failed: {e}");
-                        push_error_step(
-                            &mut steps,
-                            idx,
-                            &step.action,
-                            Some(&step.args),
-                            &msg,
-                            offset_ms,
-                        );
-                        return Err((steps, msg));
+                if let Some(mode) = step.args.get("mode").and_then(|m| m.as_str()) {
+                    match run_transport_resolve_probe(server_bin, mode, idx, root_dir).await {
+                        Ok(v) => v,
+                        Err(msg) => {
+                            push_error_step(
+                                &mut steps,
+                                idx,
+                                &step.action,
+                                Some(&step.args),
+                                &msg,
+                                offset_ms,
+                            );
+                            return Err((steps, msg));
+                        }
                     }
-                };
-                let probe = mcp_content_to_response(&call_res);
-                let rev = probe.get("rev").and_then(|r| r.as_u64()).unwrap_or(0);
-                if rev > 0 {
-                    json!({ "selected": "lan_direct", "state": "FALLBACK" })
                 } else {
-                    json!({
-                        "selected": Value::Null,
-                        "state": "OFFLINE",
-                        "error": probe,
-                    })
+                    // reverse_ws absent => the server must fall back to lan_direct
+                    // against FakeBridge. A successful tree proves the fallback ran.
+                    companion.disconnect().await;
+                    let call_res = match client
+                        .call_tool("device_tree", json!({ "verbose": true }))
+                        .await
+                    {
+                        Ok(r) => r,
+                        Err(e) => {
+                            let msg = format!("transport_resolve probe failed: {e}");
+                            push_error_step(
+                                &mut steps,
+                                idx,
+                                &step.action,
+                                Some(&step.args),
+                                &msg,
+                                offset_ms,
+                            );
+                            return Err((steps, msg));
+                        }
+                    };
+                    let probe = mcp_content_to_response(&call_res);
+                    let rev = probe.get("rev").and_then(|r| r.as_u64()).unwrap_or(0);
+                    if rev > 0 {
+                        json!({ "selected": "lan_direct", "state": "FALLBACK" })
+                    } else {
+                        json!({
+                            "selected": Value::Null,
+                            "state": "OFFLINE",
+                            "error": probe,
+                        })
+                    }
                 }
             }
             "device_state_probe" => match run_device_state_probe(&step.args, root_dir).await {
@@ -1825,6 +1842,271 @@ async fn walk_mcp_tunnel_steps(
     }
 
     Ok((steps, ()))
+}
+
+/// BB-R19: isolate each Android 16 LNP discovery/fallback probe with a fresh
+/// `texure-server` instance configured in `[network] transport_order = ["lan_direct", "reverse_ws"]`.
+async fn run_transport_resolve_probe(
+    server_bin: &str,
+    mode: &str,
+    step_idx: usize,
+    root_dir: &Path,
+) -> Result<Value, String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let cfg_path = env::temp_dir().join(format!(
+        "texure-bb-lnp-probe-{}-{}.toml",
+        std::process::id(),
+        step_idx
+    ));
+    let cfg_str = cfg_path.to_string_lossy().to_string();
+
+    match mode {
+        "mdns_unavailable_diagnostic" => {
+            let cfg_body = format!(
+                "url = \"auto\"\ntoken = \"{VALID_TUNNEL_TOKEN}\"\ntimeout_secs = 5\n\n[network]\ntransport_order = [\"lan_direct\", \"reverse_ws\"]\n"
+            );
+            std::fs::write(&cfg_path, cfg_body)
+                .map_err(|e| format!("failed to write lnp probe config: {e}"))?;
+
+            let mut client = McpStdioClient::spawn_filtered(
+                server_bin,
+                &["--config", &cfg_str],
+                &TEXURE_ENV_KEYS,
+            )
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&cfg_path);
+                format!("failed to spawn texure-server for mdns_unavailable_diagnostic: {e}")
+            })?;
+
+            let call_res = client
+                .call_tool("device_tree", json!({ "verbose": true }))
+                .await;
+            drop(client);
+            let _ = std::fs::remove_file(&cfg_path);
+
+            let res = call_res.map_err(|e| format!("device_tree call failed: {e}"))?;
+            let probe = mcp_content_to_response(&res);
+            let err = probe.get("error").unwrap_or(&Value::Null);
+            let code = err.get("code").and_then(|c| c.as_str()).unwrap_or("");
+            let message = err.get("message").and_then(|m| m.as_str()).unwrap_or("");
+            let hint = err.get("hint").and_then(|h| h.as_str()).unwrap_or("");
+            let combined = format!("{message} {hint}").to_ascii_lowercase();
+
+            Ok(json!({
+                "code": code,
+                "message": message,
+                "hint": hint,
+                "has_mdns_hint": combined.contains("mdns"),
+                "has_manual_url_hint": combined.contains("texure_url") || combined.contains("manual"),
+                "has_tunnel_hint": combined.contains("reverse_ws") || combined.contains("tunnel"),
+                "state": "OFFLINE",
+            }))
+        }
+        "manual_url_reachable" => {
+            let mut bridge = FakeBridgeServer::start(FakeBridgeConfig {
+                scenario_name: "static_screen".to_string(),
+                root_dir: root_dir.to_string_lossy().to_string(),
+                port: 0,
+                token: VALID_TUNNEL_TOKEN.to_string(),
+            })
+            .await
+            .map_err(|e| format!("Failed to start FakeBridge for manual_url_reachable: {e}"))?;
+            let bridge_port = bridge.addr.port();
+
+            let cfg_body = format!(
+                "url = \"http://127.0.0.1:{bridge_port}\"\ntoken = \"{VALID_TUNNEL_TOKEN}\"\ntimeout_secs = 5\n\n[network]\ntransport_order = [\"lan_direct\", \"reverse_ws\"]\n"
+            );
+            if let Err(e) = std::fs::write(&cfg_path, cfg_body) {
+                bridge.stop();
+                return Err(format!("failed to write manual_url_reachable config: {e}"));
+            }
+
+            let mut client = McpStdioClient::spawn_filtered(
+                server_bin,
+                &["--config", &cfg_str],
+                &TEXURE_ENV_KEYS,
+            )
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&cfg_path);
+                bridge.stop();
+                format!("failed to spawn texure-server for manual_url_reachable: {e}")
+            })?;
+
+            let call_res = client
+                .call_tool("device_tree", json!({ "verbose": true }))
+                .await;
+            drop(client);
+            let _ = std::fs::remove_file(&cfg_path);
+            bridge.stop();
+
+            let res = call_res.map_err(|e| format!("device_tree call failed: {e}"))?;
+            let probe = mcp_content_to_response(&res);
+            let rev = probe.get("rev").and_then(|r| r.as_u64()).unwrap_or(0);
+            Ok(json!({
+                "selected": if rev > 0 { json!("lan_direct") } else { Value::Null },
+                "state": if rev > 0 { "MANUAL_URL" } else { "OFFLINE" },
+                "rev": rev,
+                "raw": probe,
+            }))
+        }
+        "mdns_auto_tunnel_fallback" => {
+            let tunnel_port = free_tunnel_port()?;
+            let cfg_body = format!(
+                "url = \"auto\"\ntoken = \"{VALID_TUNNEL_TOKEN}\"\ntimeout_secs = 5\n\n[network]\ntransport_order = [\"lan_direct\", \"reverse_ws\"]\n"
+            );
+            std::fs::write(&cfg_path, cfg_body)
+                .map_err(|e| format!("failed to write mdns_auto_tunnel_fallback config: {e}"))?;
+
+            let port_str = tunnel_port.to_string();
+            let mut client = McpStdioClient::spawn_filtered(
+                server_bin,
+                &[
+                    "--config",
+                    &cfg_str,
+                    "--enable-tunnel",
+                    "--tunnel-port",
+                    &port_str,
+                ],
+                &TEXURE_ENV_KEYS,
+            )
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&cfg_path);
+                format!("failed to spawn texure-server for mdns_auto_tunnel_fallback: {e}")
+            })?;
+
+            if let Err(e) = wait_for_tunnel_listener(tunnel_port).await {
+                drop(client);
+                let _ = std::fs::remove_file(&cfg_path);
+                return Err(e);
+            }
+
+            let mut companion =
+                FakeCompanion::new(SocketAddr::from(([127, 0, 0, 1], tunnel_port)));
+            let conn_res = companion.connect(VALID_TUNNEL_TOKEN, "companion").await;
+            if let Err(e) = conn_res {
+                drop(client);
+                let _ = std::fs::remove_file(&cfg_path);
+                return Err(format!("FakeCompanion connect failed: {e}"));
+            }
+
+            let call_res = client
+                .call_tool("device_tree", json!({ "verbose": true }))
+                .await;
+            companion.disconnect().await;
+            drop(client);
+            let _ = std::fs::remove_file(&cfg_path);
+
+            let res = call_res.map_err(|e| format!("device_tree call failed: {e}"))?;
+            let probe = mcp_content_to_response(&res);
+            let rev = probe.get("rev").and_then(|r| r.as_u64()).unwrap_or(0);
+            Ok(json!({
+                "selected": if rev > 0 { json!("reverse_ws") } else { Value::Null },
+                "state": if rev > 0 { "FALLBACK" } else { "OFFLINE" },
+                "rev": rev,
+                "raw": probe,
+            }))
+        }
+        "lan_denied_tunnel_fallback" => {
+            // Raw HTTP 403 LAN_PERMISSION_DENIED listener simulates an Android 16
+            // LNP-blocked direct bridge without needing production edits in #161.
+            let denied_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .map_err(|e| format!("failed to bind denied bridge listener: {e}"))?;
+            let denied_port = denied_listener
+                .local_addr()
+                .map_err(|e| format!("denied listener addr error: {e}"))?
+                .port();
+            let denied_task = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = denied_listener.accept().await {
+                    let mut buf = [0u8; 2048];
+                    let _ = tokio::time::timeout(Duration::from_millis(100), stream.read(&mut buf))
+                        .await;
+                    let body = r#"{"error":{"code":"LAN_PERMISSION_DENIED","message":"local network permission denied (ACCESS_LOCAL_NETWORK / NEARBY_WIFI_DEVICES)","hint":"grant ACCESS_LOCAL_NETWORK (Android 16+) or NEARBY_WIFI_DEVICES (Android 13-15) in Settings, or use companion tunnel"}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            });
+
+            let tunnel_port = match free_tunnel_port() {
+                Ok(p) => p,
+                Err(e) => {
+                    denied_task.abort();
+                    return Err(e);
+                }
+            };
+            let cfg_body = format!(
+                "url = \"http://127.0.0.1:{denied_port}\"\ntoken = \"{VALID_TUNNEL_TOKEN}\"\ntimeout_secs = 5\n\n[network]\ntransport_order = [\"lan_direct\", \"reverse_ws\"]\n"
+            );
+            if let Err(e) = std::fs::write(&cfg_path, cfg_body) {
+                denied_task.abort();
+                return Err(format!(
+                    "failed to write lan_denied_tunnel_fallback config: {e}"
+                ));
+            }
+
+            let port_str = tunnel_port.to_string();
+            let mut client = match McpStdioClient::spawn_filtered(
+                server_bin,
+                &[
+                    "--config",
+                    &cfg_str,
+                    "--enable-tunnel",
+                    "--tunnel-port",
+                    &port_str,
+                ],
+                &TEXURE_ENV_KEYS,
+            ) {
+                Ok(c) => c,
+                Err(e) => {
+                    denied_task.abort();
+                    let _ = std::fs::remove_file(&cfg_path);
+                    return Err(format!(
+                        "failed to spawn texure-server for lan_denied_tunnel_fallback: {e}"
+                    ));
+                }
+            };
+
+            if let Err(e) = wait_for_tunnel_listener(tunnel_port).await {
+                denied_task.abort();
+                drop(client);
+                let _ = std::fs::remove_file(&cfg_path);
+                return Err(e);
+            }
+
+            let mut companion =
+                FakeCompanion::new(SocketAddr::from(([127, 0, 0, 1], tunnel_port)));
+            if let Err(e) = companion.connect(VALID_TUNNEL_TOKEN, "companion").await {
+                denied_task.abort();
+                drop(client);
+                let _ = std::fs::remove_file(&cfg_path);
+                return Err(format!("FakeCompanion connect failed: {e}"));
+            }
+
+            let call_res = client
+                .call_tool("device_tree", json!({ "verbose": true }))
+                .await;
+            companion.disconnect().await;
+            drop(client);
+            denied_task.abort();
+            let _ = std::fs::remove_file(&cfg_path);
+
+            let res = call_res.map_err(|e| format!("device_tree call failed: {e}"))?;
+            let probe = mcp_content_to_response(&res);
+            let rev = probe.get("rev").and_then(|r| r.as_u64()).unwrap_or(0);
+            Ok(json!({
+                "selected": if rev > 0 { json!("reverse_ws") } else { Value::Null },
+                "state": if rev > 0 { "FALLBACK" } else { "OFFLINE" },
+                "rev": rev,
+                "raw": probe,
+            }))
+        }
+        other => Err(format!("Unknown transport_resolve mode: {other}")),
+    }
 }
 
 /// Drive scenarios composed solely of `device_state_probe` steps over the

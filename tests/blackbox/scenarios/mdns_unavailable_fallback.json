@@ -1,0 +1,57 @@
+{
+  "schema_version": 1,
+  "name": "mdns_unavailable_fallback",
+  "kind": "scenario",
+  "description": "BB-R19 (spec 3R): when url=\"auto\" mDNS discovery is unavailable, server preserves explicit diagnostic naming mDNS, manual URL, and companion tunnel; manual URL works; connected reverse_ws tunnel succeeds on url=\"auto\" timeout and call-time LAN_PERMISSION_DENIED",
+  "tags": ["remote", "transport", "lnp", "write-first"],
+  "steps": [
+    {
+      "action": "transport_resolve",
+      "args": {
+        "mode": "mdns_unavailable_diagnostic"
+      },
+      "expect": {
+        "code": "OFFLINE",
+        "has_mdns_hint": true,
+        "has_manual_url_hint": true,
+        "has_tunnel_hint": true
+      }
+    },
+    {
+      "action": "transport_resolve",
+      "args": {
+        "mode": "manual_url_reachable"
+      },
+      "expect": {
+        "selected": "lan_direct",
+        "state": "MANUAL_URL",
+        "rev": "> 0"
+      }
+    },
+    {
+      "action": "transport_resolve",
+      "args": {
+        "mode": "mdns_auto_tunnel_fallback"
+      },
+      "expect": {
+        "selected": "reverse_ws",
+        "state": "FALLBACK",
+        "rev": "> 0"
+      }
+    },
+    {
+      "action": "transport_resolve",
+      "args": {
+        "mode": "lan_denied_tunnel_fallback"
+      },
+      "expect": {
+        "selected": "reverse_ws",
+        "state": "FALLBACK",
+        "rev": "> 0"
+      }
+    }
+  ],
+  "assertions": [
+    { "pred": "state", "target": "transport", "value": "FALLBACK" }
+  ]
+}

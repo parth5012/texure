@@ -51,8 +51,8 @@ pub fn check_docs_gate(root_dir: &Path) -> Vec<Finding> {
         // Group R: remote tunnel/gateway/Shizuku/pairing (map 9 #41, write-first)
         "BB-R1", "BB-R2", "BB-R3", "BB-R4", "BB-R5", "BB-R6", "BB-R7", "BB-R8", "BB-R9", "BB-R10",
         "BB-R11", "BB-R12", "BB-R13",
-        // Group R tunnel hardening (map 25 #152/#153/#154) & MIUI warning (map 26 #157, write-first)
-        "BB-R14", "BB-R15", "BB-R16", "BB-R17",
+        // Group R tunnel hardening (map 25 #152/#153/#154), MIUI warning (map 26 #157), & Android 16 LNP (map 27 #161, write-first)
+        "BB-R14", "BB-R15", "BB-R16", "BB-R17", "BB-R18", "BB-R19", "BB-R20",
         // Group N: in-app network mocking & inspection (map 14 #69)
         "BB-N1", "BB-N2", "BB-N3",
         // Group S: application state seeding & snapshots (map 15 #74)
