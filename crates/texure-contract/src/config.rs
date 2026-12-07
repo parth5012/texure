@@ -14,6 +14,10 @@ pub fn default_transport_order() -> Vec<String> {
     ]
 }
 
+fn default_mdns_enabled() -> bool {
+    true
+}
+
 /// `[network]` table: configurable transport resolution and Tailscale target.
 /// Every field is optional so configs written before this table was added keep
 /// parsing unchanged.
@@ -26,6 +30,10 @@ pub struct NetworkConfig {
     /// by resolution when this is absent; no new error code is needed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tailscale_ip: Option<String>,
+
+    /// Whether `url = "auto"` performs LAN mDNS discovery (default `true`).
+    #[serde(default = "default_mdns_enabled")]
+    pub mdns_enabled: bool,
 }
 
 impl Default for NetworkConfig {
@@ -33,6 +41,7 @@ impl Default for NetworkConfig {
         Self {
             transport_order: default_transport_order(),
             tailscale_ip: None,
+            mdns_enabled: true,
         }
     }
 }

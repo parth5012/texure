@@ -1864,7 +1864,7 @@ async fn run_transport_resolve_probe(
     match mode {
         "mdns_unavailable_diagnostic" => {
             let cfg_body = format!(
-                "url = \"auto\"\ntoken = \"{VALID_TUNNEL_TOKEN}\"\ntimeout_secs = 5\n\n[network]\ntransport_order = [\"lan_direct\", \"reverse_ws\"]\n"
+                "url = \"auto\"\ntoken = \"{VALID_TUNNEL_TOKEN}\"\ntimeout_secs = 5\n\n[network]\ntransport_order = [\"lan_direct\", \"reverse_ws\"]\nmdns_enabled = false\n"
             );
             std::fs::write(&cfg_path, cfg_body)
                 .map_err(|e| format!("failed to write lnp probe config: {e}"))?;
@@ -1953,7 +1953,7 @@ async fn run_transport_resolve_probe(
         "mdns_auto_tunnel_fallback" => {
             let tunnel_port = free_tunnel_port()?;
             let cfg_body = format!(
-                "url = \"auto\"\ntoken = \"{VALID_TUNNEL_TOKEN}\"\ntimeout_secs = 5\n\n[network]\ntransport_order = [\"lan_direct\", \"reverse_ws\"]\n"
+                "url = \"auto\"\ntoken = \"{VALID_TUNNEL_TOKEN}\"\ntimeout_secs = 5\n\n[network]\ntransport_order = [\"lan_direct\", \"reverse_ws\"]\nmdns_enabled = false\n"
             );
             std::fs::write(&cfg_path, cfg_body)
                 .map_err(|e| format!("failed to write mdns_auto_tunnel_fallback config: {e}"))?;
@@ -1992,6 +1992,7 @@ async fn run_transport_resolve_probe(
             let call_res = client
                 .call_tool("device_tree", json!({ "verbose": true }))
                 .await;
+            let companion_rpc_count = companion.seen_count();
             companion.disconnect().await;
             drop(client);
             let _ = std::fs::remove_file(&cfg_path);
@@ -1999,10 +2000,12 @@ async fn run_transport_resolve_probe(
             let res = call_res.map_err(|e| format!("device_tree call failed: {e}"))?;
             let probe = mcp_content_to_response(&res);
             let rev = probe.get("rev").and_then(|r| r.as_u64()).unwrap_or(0);
+            let used_tunnel = rev > 0 && companion_rpc_count > 0;
             Ok(json!({
-                "selected": if rev > 0 { json!("reverse_ws") } else { Value::Null },
-                "state": if rev > 0 { "FALLBACK" } else { "OFFLINE" },
+                "selected": if used_tunnel { json!("reverse_ws") } else { Value::Null },
+                "state": if used_tunnel { "FALLBACK" } else { "OFFLINE" },
                 "rev": rev,
+                "companion_rpc_count": companion_rpc_count,
                 "raw": probe,
             }))
         }
@@ -2021,7 +2024,7 @@ async fn run_transport_resolve_probe(
                     let mut buf = [0u8; 2048];
                     let _ = tokio::time::timeout(Duration::from_millis(100), stream.read(&mut buf))
                         .await;
-                    let body = r#"{"error":{"code":"LAN_PERMISSION_DENIED","message":"local network permission denied (ACCESS_LOCAL_NETWORK / NEARBY_WIFI_DEVICES)","hint":"grant ACCESS_LOCAL_NETWORK (Android 16+) or NEARBY_WIFI_DEVICES (Android 13-15) in Settings, or use companion tunnel"}}"#;
+                    let body = r#"{"error":{"code":"LAN_PERMISSION_DENIED","message":"local network permission denied (ACCESS_LOCAL_NETWORK / NEARBY_WIFI_DEVICES)","hint":"grant ACCESS_LOCAL_NETWORK (Android 17+) or NEARBY_WIFI_DEVICES (Android 13-16) in Settings, or use companion tunnel"}}"#;
                     let resp = format!(
                         "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         body.len(),
@@ -2088,6 +2091,7 @@ async fn run_transport_resolve_probe(
             let call_res = client
                 .call_tool("device_tree", json!({ "verbose": true }))
                 .await;
+            let companion_rpc_count = companion.seen_count();
             companion.disconnect().await;
             drop(client);
             denied_task.abort();
@@ -2096,10 +2100,12 @@ async fn run_transport_resolve_probe(
             let res = call_res.map_err(|e| format!("device_tree call failed: {e}"))?;
             let probe = mcp_content_to_response(&res);
             let rev = probe.get("rev").and_then(|r| r.as_u64()).unwrap_or(0);
+            let used_tunnel = rev > 0 && companion_rpc_count > 0;
             Ok(json!({
-                "selected": if rev > 0 { json!("reverse_ws") } else { Value::Null },
-                "state": if rev > 0 { "FALLBACK" } else { "OFFLINE" },
+                "selected": if used_tunnel { json!("reverse_ws") } else { Value::Null },
+                "state": if used_tunnel { "FALLBACK" } else { "OFFLINE" },
                 "rev": rev,
+                "companion_rpc_count": companion_rpc_count,
                 "raw": probe,
             }))
         }

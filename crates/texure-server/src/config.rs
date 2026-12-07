@@ -69,7 +69,12 @@ pub async fn load_resolved_config_async(
     let mut resolved =
         config.resolve_with_profile(profile_override, |key| std::env::var(key).ok())?;
     if crate::mdns::is_auto_url(&resolved.url) {
-        match crate::mdns::discover().await {
+        let discovered = if config.network.mdns_enabled {
+            crate::mdns::discover().await
+        } else {
+            None
+        };
+        match discovered {
             Some(service) => {
                 resolved.url = service.resolved_url();
             }
@@ -77,7 +82,7 @@ pub async fn load_resolved_config_async(
                 return Err((
                     ErrorCode::Offline,
                     Some(
-                        "mDNS discovery unavailable (Android 16 LNP or multicast blocked); set manual URL via TEXURE_URL=http://<phone-ip>:8765 or use the reverse_ws companion tunnel (--enable-tunnel)".to_string(),
+                        "mDNS discovery unavailable (Android 16/17 LNP or multicast blocked); set manual URL via TEXURE_URL=http://<phone-ip>:8765 or use the reverse_ws companion tunnel (--enable-tunnel)".to_string(),
                     ),
                 ));
             }

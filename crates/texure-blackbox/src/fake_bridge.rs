@@ -485,7 +485,9 @@ async fn handle_connection(
 
     let auth_header = headers.get("authorization").cloned().unwrap_or_default();
     let client_ip = headers
-        .get("remote-addr")
+        .get("x-texure-client-id")
+        .filter(|id| !id.trim().is_empty())
+        .or_else(|| headers.get("remote-addr"))
         .cloned()
         .unwrap_or_else(|| client_addr.ip().to_string());
 

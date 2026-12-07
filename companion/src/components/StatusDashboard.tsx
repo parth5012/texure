@@ -326,7 +326,7 @@ export const StatusDashboard: React.FC = () => {
             </div>
             <p className="text-rose-800 dark:text-rose-200">
               {state.lanPermissionHint ||
-                'grant ACCESS_LOCAL_NETWORK (Android 16+) or NEARBY_WIFI_DEVICES (Android 13-15) in Settings, or use companion tunnel'}
+                'grant ACCESS_LOCAL_NETWORK (Android 17+) or NEARBY_WIFI_DEVICES (Android 13-16) in Settings, or use companion tunnel'}
             </p>
           </div>
         </div>

@@ -205,8 +205,12 @@ fn resolve_tailscale_base(
         })
 }
 
-fn client_for(config: ResolvedDeviceConfig) -> Result<BridgeClient, ResolutionFailure> {
-    BridgeClient::new(config).map_err(|e| ResolutionFailure::new(e.code, e.message))
+fn client_for(
+    config: ResolvedDeviceConfig,
+    client_id: Option<&str>,
+) -> Result<BridgeClient, ResolutionFailure> {
+    BridgeClient::with_client_id(config, client_id)
+        .map_err(|e| ResolutionFailure::new(e.code, e.message))
 }
 
 /// Resolve the configured order against live availability. Called lazily on
@@ -216,9 +220,15 @@ pub async fn resolve_transport(
     custom_config_path: Option<&Path>,
     profile_override: Option<&str>,
 ) -> Result<SelectedTransport, ResolutionFailure> {
-    resolve_transport_excluding_with_kind(tunnel, custom_config_path, profile_override, None)
-        .await
-        .map(|(selected, _)| selected)
+    resolve_transport_excluding_any_with_kind(
+        tunnel,
+        custom_config_path,
+        profile_override,
+        &[],
+        None,
+    )
+    .await
+    .map(|(selected, _)| selected)
 }
 
 /// Same as [`resolve_transport`], but skips one transport. Used after a tunnel
@@ -229,26 +239,42 @@ pub async fn resolve_transport_excluding(
     profile_override: Option<&str>,
     exclude: Option<Transport>,
 ) -> Result<SelectedTransport, ResolutionFailure> {
-    resolve_transport_excluding_with_kind(tunnel, custom_config_path, profile_override, exclude)
-        .await
-        .map(|(selected, _)| selected)
+    let excluded: Vec<Transport> = exclude.into_iter().collect();
+    resolve_transport_excluding_any_with_kind(
+        tunnel,
+        custom_config_path,
+        profile_override,
+        &excluded,
+        None,
+    )
+    .await
+    .map(|(selected, _)| selected)
 }
 
 /// Internal variant returning both the selected transport resource and its
-/// [`Transport`] kind so call-time failover excludes the exact failing candidate.
+/// [`Transport`] kind so call-time failover excludes every already-failed candidate.
 pub(crate) async fn resolve_transport_with_kind(
     tunnel: Option<&TunnelHandle>,
     custom_config_path: Option<&Path>,
     profile_override: Option<&str>,
+    client_id: Option<&str>,
 ) -> Result<(SelectedTransport, Transport), ResolutionFailure> {
-    resolve_transport_excluding_with_kind(tunnel, custom_config_path, profile_override, None).await
+    resolve_transport_excluding_any_with_kind(
+        tunnel,
+        custom_config_path,
+        profile_override,
+        &[],
+        client_id,
+    )
+    .await
 }
 
-async fn resolve_transport_excluding_with_kind(
+pub(crate) async fn resolve_transport_excluding_any_with_kind(
     tunnel: Option<&TunnelHandle>,
     custom_config_path: Option<&Path>,
     profile_override: Option<&str>,
-    exclude: Option<Transport>,
+    excluded: &[Transport],
+    client_id: Option<&str>,
 ) -> Result<(SelectedTransport, Transport), ResolutionFailure> {
     let config = crate::config::read_config(custom_config_path);
     let order = parse_transport_order(&config.network.transport_order)?;
@@ -266,7 +292,7 @@ async fn resolve_transport_excluding_with_kind(
         let config = config_ref;
         let tailscale_ip = tailscale_ip.clone();
         async move {
-            if exclude == Some(transport) {
+            if excluded.contains(&transport) {
                 return Err(ResolutionFailure::new(
                     ErrorCode::Offline,
                     "transport excluded after failure",
@@ -282,7 +308,10 @@ async fn resolve_transport_excluding_with_kind(
                 },
                 Transport::LanDirect => {
                     let resolved = resolve_lan(path, profile).await?;
-                    Ok((SelectedTransport::Direct(client_for(resolved)?), transport))
+                    Ok((
+                        SelectedTransport::Direct(client_for(resolved, client_id)?),
+                        transport,
+                    ))
                 }
                 Transport::Tailscale => {
                     let host = tailscale_ip
@@ -303,7 +332,10 @@ async fn resolve_transport_excluding_with_kind(
                             ),
                         )
                     })?;
-                    Ok((SelectedTransport::Direct(client_for(target)?), transport))
+                    Ok((
+                        SelectedTransport::Direct(client_for(target, client_id)?),
+                        transport,
+                    ))
                 }
             }
         }

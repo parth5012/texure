@@ -432,6 +432,10 @@ impl FakeCompanion {
         }
     }
 
+    pub fn seen_count(&self) -> usize {
+        lock(&self.seen).len()
+    }
+
     pub async fn disconnect(&mut self) {
         self.teardown().await;
     }
