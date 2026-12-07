@@ -42,9 +42,9 @@ export const MiuiBatteryWarningBanner: React.FC<MiuiBatteryWarningBannerProps> =
             }`}
           >
             {isIncident ? (
-              <AlertTriangle className="w-4 h-4" />
+              <AlertTriangle className="w-4 h-4" aria-hidden="true" />
             ) : (
-              <ShieldAlert className="w-4 h-4" />
+              <ShieldAlert className="w-4 h-4" aria-hidden="true" />
             )}
           </div>
 
@@ -84,7 +84,7 @@ export const MiuiBatteryWarningBanner: React.FC<MiuiBatteryWarningBannerProps> =
                 className="inline-flex items-center space-x-1.5 text-xs font-semibold text-indigo-700 dark:text-indigo-400 hover:underline"
               >
                 <span>Full MIUI checklist (docs/runbook-device.md)</span>
-                <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                <ExternalLink className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
               </a>
             </div>
           </div>
@@ -95,7 +95,7 @@ export const MiuiBatteryWarningBanner: React.FC<MiuiBatteryWarningBannerProps> =
           onClick={onDismiss}
           className="inline-flex items-center space-x-1 px-2.5 py-1.5 rounded-lg bg-white/80 dark:bg-zinc-900/80 hover:bg-white dark:hover:bg-zinc-800 border border-slate-300 dark:border-zinc-700 text-slate-700 dark:text-zinc-200 text-xs font-medium transition shadow-xs shrink-0"
         >
-          <X className="w-3.5 h-3.5" />
+          <X className="w-3.5 h-3.5" aria-hidden="true" />
           <span>Dismiss</span>
         </button>
       </div>

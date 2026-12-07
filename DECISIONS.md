@@ -338,7 +338,7 @@ Full LLD for Gradle plugin: [docs/lld-plugin.md](docs/lld-plugin.md).
    - *What:* `texure-server --lifecycle-probe` enables a best-effort STOPPED-state probe followed by `shizuku_start_app` before tunneled tool calls. It is OFF by default because the frozen gateway contract (`companion/src-tauri/src/proxy.rs`) does not yet publish a `device_state` RPC; until that lands, the probe times out harmlessly and no trigger fires. The Rust path and its test exist now so the feature is reachable the moment the companion ships the RPC.
    - *Why:* Ticket #61 asks for an *optional* lifecycle trigger, but inventing a state-reporting wire shape would change the frozen gateway contract without companion consensus. Keeping the probe behind a flag preserves the 6-tool freeze (G7) and avoids a 750 ms penalty on every call for companions that cannot answer it.
    - *Alternatives rejected:* enabling the probe by default (adds latency and sends unsupported RPCs); implementing `device_state` in the companion as part of this server-scoped ticket (out of scope).
-   - *Follow-up:* [#121](https://github.com/parth5012/texure/issues/121) tracks adding `device_state` to the companion gateway and flipping the probe on by default.
+   - *Follow-up:* [#121](https://github.com/parth5012/texure/issues/121) tracks adding `device_state` to the companion gateway and flipping the probe on by default. *(Update 2026-12-06: companion `device_state` RPC shipped in Map #159; see Map #159 entry below. `--lifecycle-probe` stays opt-in.)*
 
 ---
 
@@ -518,3 +518,22 @@ Full LLD for Gradle plugin: [docs/lld-plugin.md](docs/lld-plugin.md).
   - Allowing loopback `Origin` (`http://localhost:*`) by default on `/tunnel`: Rejected because `/tunnel` has no browser client (Tauri UI uses IPC) and blocking all `Origin`-bearing upgrades by default eliminates local-tab CSWSH.
   - Allowing single-label non-`.local` DNS names in `BridgeClient` or returning `AUTH_FAILED` instead of `NO_CONFIG`: Rejected to prevent DNS search-suffix leakage and keep config/G11 errors distinct from server auth rejections.
   - Blocking `semaphore.acquire().await` in the WS read loop: Rejected because stalling `read.next()` starves `tunnel.ping`/`tunnel.pong` heartbeats during a flood.
+
+---
+
+## 2026-12-06 (Wayfinder Map 26, Issue #156 / #159: MIUI battery-killer warning & companion `device_state` RPC)
+
+**Surface the non-blocking, guidance-only MIUI/HyperOS battery-killer checklist in Companion, publish additive `device_state` / `battery_warning` state from `ProxyRouter` and Tauri IPC, and keep `--lifecycle-probe` opt-in.**
+- **Context:** MIUI/HyperOS kills background foreground services silently unless developers enable "No restrictions" battery saver and Autostart exemptions, yet Companion's dashboard only rendered a battery percentage gauge (`StatusDashboard.tsx`).
+- **Decision (HITL #156, Guardrails G3/G4/G7/G11/G12 preserved):**
+  1. **Placement & copy (`BB-R17`):** Surface the checklist solely as a non-blocking, guidance-only Companion dashboard banner (`MiuiBatteryWarningBanner.tsx`, plus a manual "Battery checklist" toggle in `StatusDashboard.tsx` and a link to `docs/runbook-device.md#a2-battery-hardening-miui-kills-non-exempt-background-services`). Leave `BridgeOverlay.kt` untouched; perform zero device-settings mutation and zero runtime ADB calls (G3/G4).
+  2. **Trigger & additive `device_state` wire shape (`schema_version` stays `1`, MCP tool count stays `6`):**
+     - `ProxyRouter::dispatch_tool_call` (`companion/src-tauri/src/proxy.rs`) now handles `device_state` (and `/device_state`) locally in Companion without forwarding to the Android bridge: returns `{"state": "ONLINE", "battery_warning": false}` when `check_target_status()` receives an HTTP reply, or `{"state": "STOPPED", "battery_warning": true, "battery_warning_reason": "fgs_stopped"}` on HTTP transport failure.
+     - Tauri IPC (`get_device_state` in `companion/src-tauri/src/commands.rs`) returns camelCase `batteryWarning` / `batteryWarningReason` alongside `appStatus`, normalized in `CompanionContext.tsx`.
+  3. **Deliberate `check_target_status()` semantics:** Treat any HTTP response from the local bridge (`Ok(_) => true`, including `400 DEVICE_LOCKED` and `401 AUTH_FAILED`) as alive/responsive, and map only HTTP transport failures (`Err(_) => false`) to `STOPPED` / `fgs_stopped`, preventing false MIUI warnings when the keyguard is locked.
+  4. **Per-incident dismissal:** Dismissing the banner hides it for the current `STOPPED`/offline episode (persisting across dashboard tab switches) and automatically clears dismissal when `CompanionContext` observes a non-active state (`FOREGROUND`/`ONLINE` recovery) or fresh session reload.
+  5. **Relationship to `#121` & `--lifecycle-probe`:** Companion now satisfies `#121`'s `device_state` prerequisite (`docs/bridge-contract.md` Group R §2). `texure-server --lifecycle-probe` remains opt-in because auto-triggering `shizuku_start_app` is outside Map #159's guidance-only scope.
+- **Alternatives rejected:**
+  - Duplicating the checklist in Android `BridgeOverlay.kt` or mutating MIUI settings / invoking ADB at runtime: Rejected to preserve G3/G4 and keep Companion as the non-blocking control plane.
+  - Treating non-2xx/401 bridge responses (such as `400 DEVICE_LOCKED`) as `STOPPED`: Rejected because a locked keyguard does not mean MIUI killed the foreground service.
+  - -Timed snooze (`localStorage` TTL) or permanent dismiss: Rejected so a subsequent FGS death after recovery is never silently hidden.

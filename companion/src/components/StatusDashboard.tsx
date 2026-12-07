@@ -206,10 +206,7 @@ export const StatusDashboard: React.FC = () => {
 
   const handleToggleChecklist = () => {
     if (showBanner) {
-      if (warningActive) {
-        dismissBatteryWarning();
-      }
-      setManualOpen(false);
+      handleDismissBanner();
     } else {
       setManualOpen(true);
     }
@@ -282,7 +279,7 @@ export const StatusDashboard: React.FC = () => {
             onClick={handleToggleChecklist}
             data-testid="battery-checklist-btn"
             aria-expanded={showBanner}
-            aria-controls="miui-battery-warning-banner"
+            aria-controls={showBanner ? 'miui-battery-warning-banner' : undefined}
             className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-white dark:bg-zinc-900 hover:bg-slate-50 dark:hover:bg-zinc-800 border border-slate-300 dark:border-zinc-700 text-slate-700 dark:text-zinc-300 text-xs font-medium transition shadow-xs active:scale-[0.98]"
           >
             <ShieldAlert className="w-3.5 h-3.5 text-amber-500" />
@@ -302,7 +299,7 @@ export const StatusDashboard: React.FC = () => {
       </div>
 
       <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
-        {warningActive
+        {warningActive && !batteryWarningDismissed
           ? 'MIUI / HyperOS Battery Warning — Foreground Service Stopped. Review the battery optimization and autostart checklist.'
           : ''}
       </div>
