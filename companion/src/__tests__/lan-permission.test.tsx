@@ -50,7 +50,7 @@ describe('StatusDashboard LAN Permission Denied Banner', () => {
           battery_warning: false,
           lan_permission_denied: true,
           lan_permission_hint:
-            'grant ACCESS_LOCAL_NETWORK (Android 16+) or NEARBY_WIFI_DEVICES (Android 13-15) in Settings, or use companion tunnel',
+            'grant ACCESS_LOCAL_NETWORK (Android 17+) or NEARBY_WIFI_DEVICES (Android 13-16) in Settings, or use companion tunnel',
         }
       );
     });

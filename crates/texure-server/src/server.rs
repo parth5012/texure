@@ -1,7 +1,8 @@
 use crate::bridge_client::{BridgeCallError, BridgeClient};
 use crate::router::{RouteError, TunnelRouter};
 use crate::transport::{
-    resolve_transport_excluding, resolve_transport_with_kind, SelectedTransport, Transport,
+    resolve_transport_excluding_any_with_kind, resolve_transport_with_kind, SelectedTransport,
+    Transport,
 };
 use crate::tunnel_server::TunnelHandle;
 use crate::wait_for::execute_wait_for;
@@ -10,6 +11,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use serde_json::Value;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use texure_contract::bridge::{KeyPressRequest, TapRequest, TypeRequest};
 use texure_contract::error::ErrorCode;
@@ -27,10 +29,15 @@ use tracing::{debug, info};
 /// the resolved target changes.
 type CachedBridge = (BridgeClient, WsSupervisor, JoinHandle<()>);
 
+static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Stdio MCP server state.
 pub struct McpServer {
     pub custom_config_path: Option<PathBuf>,
     pub profile_override: Option<String>,
+    /// Stable client identity shared across direct HTTP and Companion tunnel
+    /// requests so transport failover preserves bridge single-flight ownership.
+    client_id: String,
     /// Cached direct bridge, keyed by resolved config. The client itself is
     /// built by the resolver (so config errors fall over to the next
     /// transport); the cache keeps one WS supervisor task alive per target and
@@ -45,9 +52,11 @@ pub struct McpServer {
 
 impl McpServer {
     pub fn new(custom_config_path: Option<PathBuf>, profile_override: Option<String>) -> Self {
+        let seq = NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
         Self {
             custom_config_path,
             profile_override,
+            client_id: format!("texure-mcp-{}-{seq}", std::process::id()),
             bridge: Arc::new(Mutex::new(None)),
             tunnel: None,
             lifecycle_probe: false,
@@ -333,6 +342,7 @@ impl McpServer {
             self.tunnel.as_ref(),
             self.custom_config_path.as_deref(),
             self.profile_override.as_deref(),
+            Some(&self.client_id),
         )
         .await
         {
@@ -347,9 +357,10 @@ impl McpServer {
             }
         };
 
+        let mut excluded: Vec<Transport> = Vec::new();
         let ((bridge, ws), direct_kind) = match selected {
             SelectedTransport::ReverseWs(handle) => {
-                let mut router = TunnelRouter::new(handle);
+                let mut router = TunnelRouter::new(handle).with_client_id(&self.client_id);
                 if self.lifecycle_probe {
                     router = router.with_lifecycle_probe();
                 }
@@ -374,16 +385,18 @@ impl McpServer {
                         // heartbeat lapse). transport_order.json declares
                         // fallback_on these failures, so re-resolve without the
                         // dead tunnel instead of returning OFFLINE prematurely.
-                        let fallback = resolve_transport_excluding(
+                        excluded.push(Transport::ReverseWs);
+                        let fallback = resolve_transport_excluding_any_with_kind(
                             self.tunnel.as_ref(),
                             self.custom_config_path.as_deref(),
                             self.profile_override.as_deref(),
-                            Some(Transport::ReverseWs),
+                            &excluded,
+                            Some(&self.client_id),
                         )
                         .await;
                         match fallback {
-                            Ok(SelectedTransport::Direct(client)) => {
-                                (self.get_or_init_bridge(client).await, Transport::LanDirect)
+                            Ok((SelectedTransport::Direct(client), fb_kind)) => {
+                                (self.get_or_init_bridge(client).await, fb_kind)
                             }
                             _ => {
                                 return Ok(CallToolResult::error(
@@ -405,7 +418,7 @@ impl McpServer {
         match execute_direct_call(&parsed, &bridge, &ws, verbose).await {
             Ok(res) => Ok(res),
             Err(err) => {
-                // Symmetric Direct -> ReverseWs (or Tailscale) failover on
+                // Symmetric Direct -> next configured transport failover on
                 // OFFLINE or LAN_PERMISSION_DENIED for reads / rev-guarded calls.
                 // Never retry `keypress` (no rev guard).
                 if name != "keypress"
@@ -418,19 +431,23 @@ impl McpServer {
                         tool = name,
                         code = %err.code,
                         transport = ?direct_kind,
-                        "Direct transport call failed; attempting failover to next configured transport"
+                        "Direct transport call failed; attempting failover to remaining configured transports"
                     );
-                    if let Ok(fallback) = resolve_transport_excluding(
+                    excluded.push(direct_kind);
+                    while let Ok((fallback, fb_kind)) = resolve_transport_excluding_any_with_kind(
                         self.tunnel.as_ref(),
                         self.custom_config_path.as_deref(),
                         self.profile_override.as_deref(),
-                        Some(direct_kind),
+                        &excluded,
+                        Some(&self.client_id),
                     )
                     .await
                     {
+                        excluded.push(fb_kind);
                         match fallback {
                             SelectedTransport::ReverseWs(handle) => {
-                                let mut router = TunnelRouter::new(handle);
+                                let mut router =
+                                    TunnelRouter::new(handle).with_client_id(&self.client_id);
                                 if self.lifecycle_probe {
                                     router = router.with_lifecycle_probe();
                                 }
@@ -438,23 +455,31 @@ impl McpServer {
                                     Ok(result) | Err(RouteError::Tool(result)) => {
                                         return Ok(result);
                                     }
-                                    Err(RouteError::Transport(_)) => {}
+                                    Err(RouteError::Transport(_)) => continue,
                                 }
                             }
                             SelectedTransport::Direct(fb_client) => {
                                 let (fb_bridge, fb_ws) = self.get_or_init_bridge(fb_client).await;
-                                return match execute_direct_call(
-                                    &parsed, &fb_bridge, &fb_ws, verbose,
-                                )
-                                .await
+                                match execute_direct_call(&parsed, &fb_bridge, &fb_ws, verbose)
+                                    .await
                                 {
-                                    Ok(res) => Ok(res),
-                                    Err(fb_err) => Ok(fb_err.to_mcp_result(
-                                        verbose,
-                                        &fb_bridge.config.url,
-                                        fb_ws.is_connected(),
-                                    )),
-                                };
+                                    Ok(res) => return Ok(res),
+                                    Err(fb_err)
+                                        if matches!(
+                                            fb_err.code,
+                                            ErrorCode::Offline | ErrorCode::LanPermissionDenied
+                                        ) =>
+                                    {
+                                        continue;
+                                    }
+                                    Err(fb_err) => {
+                                        return Ok(fb_err.to_mcp_result(
+                                            verbose,
+                                            &fb_bridge.config.url,
+                                            fb_ws.is_connected(),
+                                        ));
+                                    }
+                                }
                             }
                         }
                     }
@@ -907,6 +932,156 @@ mod tests {
             companion_task.abort();
             denied_task.abort();
             let _ = std::fs::remove_file(cfg_path);
+        });
+    }
+
+    #[test]
+    fn test_multi_hop_direct_failover_preserves_original_error_and_client_id() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let _env = crate::test_env_lock::lock();
+        std::env::remove_var("TEXURE_URL");
+        std::env::remove_var("TEXURE_TOKEN");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+
+        rt.block_on(async {
+            // 1. Direct LAN endpoint returns 403 LAN_PERMISSION_DENIED and records client_id.
+            let lan_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind lan");
+            let lan_port = lan_listener.local_addr().expect("addr").port();
+            let seen_lan_cid = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+            let seen_lan_cid_srv = std::sync::Arc::clone(&seen_lan_cid);
+            let lan_task = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = lan_listener.accept().await {
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req_txt = String::from_utf8_lossy(&buf[..n]);
+                    for line in req_txt.lines() {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.eq_ignore_ascii_case("x-texure-client-id") {
+                                *seen_lan_cid_srv.lock().unwrap() = v.trim().to_string();
+                            }
+                        }
+                    }
+                    let body = r#"{"error":{"code":"LAN_PERMISSION_DENIED","message":"local network permission denied","hint":"grant ACCESS_LOCAL_NETWORK"}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            });
+
+            // 2. Closed port simulates unreachable Tailscale hop.
+            let dead_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind dead");
+            let dead_port = dead_listener.local_addr().expect("addr").port();
+            drop(dead_listener);
+
+            // 3. When all fallbacks fail (no tunnel, dead Tailscale), original LAN_PERMISSION_DENIED is preserved.
+            let cfg_path_fail = std::env::temp_dir().join(format!(
+                "texure-server-multihop-fail-{}.toml",
+                std::process::id()
+            ));
+            let cfg_fail = format!(
+                "url = \"http://127.0.0.1:{lan_port}\"\ntoken = \"tok\"\ntimeout_secs = 1\n\n[network]\ntransport_order = [\"lan_direct\", \"tailscale\", \"reverse_ws\"]\ntailscale_ip = \"127.0.0.1\"\n"
+            );
+            // Note: Tailscale targets port 8765, which is also unreachable without a local bridge;
+            // verify original LAN_PERMISSION_DENIED wins over fallback OFFLINE.
+            let _ = dead_port;
+            std::fs::write(&cfg_path_fail, cfg_fail).expect("write fail cfg");
+
+            let server_no_tunnel = McpServer::new(Some(cfg_path_fail.clone()), None);
+            let fail_resp = server_no_tunnel
+                .handle_request(
+                    Some(Value::from(1)),
+                    "tools/call",
+                    Some(serde_json::json!({
+                        "name": "device_tree",
+                        "arguments": { "verbose": true }
+                    })),
+                )
+                .await
+                .expect("fail resp");
+            let fail_result = fail_resp.result.expect("fail result");
+            assert_eq!(fail_result["isError"], true);
+            assert_eq!(
+                fail_result["structuredContent"]["error"]["code"],
+                "LAN_PERMISSION_DENIED"
+            );
+
+            // 4. With connected tunnel, lan_direct -> tailscale (fails) -> reverse_ws succeeds with matching client_id!
+            let tunnel = crate::tunnel_server::TunnelServer::bind(0, "tok")
+                .await
+                .expect("bind tunnel");
+            let tunnel_addr = tunnel.connect_addr();
+            let tunnel_handle = tunnel.handle();
+            let ws_url = format!("ws://{tunnel_addr}/tunnel");
+            let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url)
+                .await
+                .expect("connect tunnel ws");
+            ws.send(Message::Text(
+                r#"{"action":"register","token":"tok","client":"test-companion"}"#.to_string(),
+            ))
+            .await
+            .expect("send register");
+            let _ = ws.next().await;
+
+            let seen_tunnel_cid = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+            let seen_tunnel_cid_srv = std::sync::Arc::clone(&seen_tunnel_cid);
+            let companion_task = tokio::spawn(async move {
+                while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                    if let Ok(req) = serde_json::from_str::<Value>(&txt) {
+                        if req.get("payload").is_some() {
+                            if let Some(cid) = req.get("client_id").and_then(|c| c.as_str()) {
+                                *seen_tunnel_cid_srv.lock().unwrap() = cid.to_string();
+                            }
+                            let seq = req.get("seq").and_then(|s| s.as_u64()).unwrap_or(0);
+                            let reply = serde_json::json!({
+                                "v": 1,
+                                "seq": seq,
+                                "payload": {
+                                    "rev": 15,
+                                    "window": "com.texure.sample/.MainActivity",
+                                    "nodes": []
+                                }
+                            });
+                            let _ = ws.send(Message::Text(reply.to_string())).await;
+                        }
+                    }
+                }
+            });
+
+            let server_with_tunnel =
+                McpServer::new(Some(cfg_path_fail.clone()), None).with_tunnel(tunnel_handle);
+            let ok_resp = server_with_tunnel
+                .handle_request(
+                    Some(Value::from(2)),
+                    "tools/call",
+                    Some(serde_json::json!({
+                        "name": "device_tree",
+                        "arguments": {}
+                    })),
+                )
+                .await
+                .expect("ok resp");
+            let ok_result = ok_resp.result.expect("ok result");
+            assert_ne!(ok_result["isError"], true);
+            assert_eq!(ok_result["structuredContent"]["rev"], 15);
+            let cid_lan = seen_lan_cid.lock().unwrap().clone();
+            let cid_tun = seen_tunnel_cid.lock().unwrap().clone();
+            assert!(!cid_lan.is_empty());
+            assert_eq!(cid_lan, cid_tun);
+
+            companion_task.abort();
+            lan_task.abort();
+            let _ = std::fs::remove_file(cfg_path_fail);
         });
     }
 }

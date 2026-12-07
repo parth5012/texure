@@ -142,15 +142,22 @@ class BridgeServer(
             return jsonResponse(Response.Status.UNAUTHORIZED, BridgeError.AUTH_FAILED.toJson())
         }
 
-        // 1b. Android 16+ Local Network Protection refusal on loopback-bound bridge
-        if (lanPermissionCheck() is LanPermissionChecker.LanPermissionStatus.LanBlocked) {
+        // 1b. Local Network Protection refusal on loopback-bound bridge; preserve
+        // authenticated loopback path for Companion tunnel forwarder while
+        // keeping plain loopback (`device_state` probe) and direct calls refused.
+        if (lanPermissionCheck() is LanPermissionChecker.LanPermissionStatus.LanBlocked &&
+            !isCompanionLoopbackBypass(session)
+        ) {
             return jsonResponse(Response.Status.FORBIDDEN, BridgeError.LAN_PERMISSION_DENIED.toJson())
         }
 
         // 2. Concurrency: single-flight lock. Workflow recording control routes are
         //    control-plane and exempt (BB-B12): the CLI `record` session drives the
         //    bridge while tool traffic stays locked by its own owner.
-        val clientHandle = session.headers["remote-addr"] ?: session.remoteIpAddress ?: "client"
+        val clientHandle = session.headers["x-texure-client-id"]?.takeIf { it.isNotBlank() }
+            ?: session.headers["remote-addr"]
+            ?: session.remoteIpAddress
+            ?: "client"
         if (isRecordingRoute(uri)) {
             return try {
                 when {
@@ -1175,6 +1182,12 @@ class BridgeServer(
         return null
     }
 
+    private fun isCompanionLoopbackBypass(session: IHTTPSession): Boolean {
+        val remote = session.remoteIpAddress?.trim()
+        val isLoopback = remote == "127.0.0.1" || remote == "::1" || remote == "0:0:0:0:0:0:0:1"
+        return isLoopback && session.headers["x-texure-transport"] == "companion-tunnel"
+    }
+
     @Synchronized
     private fun checkSingleFlightLock(clientHandle: String): Response? {
         val now = System.currentTimeMillis()
@@ -1319,8 +1332,14 @@ class BridgeServer(
     }
 
     override fun stop() {
+        stop(preserveRecording = false)
+    }
+
+    fun stop(preserveRecording: Boolean) {
         try { logcatReader.stop() } catch (_: Exception) {}
-        try { recordingController.stop() } catch (_: Exception) {}
+        if (!preserveRecording) {
+            try { recordingController.stop() } catch (_: Exception) {}
+        }
         try { com.texure.bridge.network.TexureNetworkInterceptor.reset() } catch (_: Throwable) {}
         worker.shutdown()
         for (ws in activeWebSockets) {

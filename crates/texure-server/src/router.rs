@@ -42,6 +42,7 @@ pub struct TunnelRouter {
     handle: TunnelHandle,
     next_seq: AtomicU64,
     lifecycle_probe: bool,
+    client_id: Option<String>,
 }
 
 impl TunnelRouter {
@@ -56,7 +57,16 @@ impl TunnelRouter {
             handle,
             next_seq: AtomicU64::new(seed.max(1)),
             lifecycle_probe: false,
+            client_id: None,
         }
+    }
+
+    pub fn with_client_id(mut self, client_id: impl Into<String>) -> Self {
+        let cid = client_id.into();
+        if !cid.trim().is_empty() {
+            self.client_id = Some(cid);
+        }
+        self
     }
 
     /// Opt in to a best-effort device-state probe + `shizuku_start_app` trigger
@@ -365,7 +375,7 @@ impl TunnelRouter {
     }
 
     fn envelope(&self, rpc: &str, args: Value, verify_at_execute: bool) -> String {
-        json!({
+        let mut msg = json!({
             "v": 1,
             "seq": self.next_seq(),
             "payload": {
@@ -374,8 +384,11 @@ impl TunnelRouter {
                 "args": args,
                 "verify_at_execute": verify_at_execute,
             }
-        })
-        .to_string()
+        });
+        if let Some(ref cid) = self.client_id {
+            msg["client_id"] = json!(cid);
+        }
+        msg.to_string()
     }
 
     async fn request(&self, envelope: &str) -> Result<String, TunnelError> {

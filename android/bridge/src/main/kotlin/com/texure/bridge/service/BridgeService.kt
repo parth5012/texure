@@ -18,6 +18,8 @@ import com.texure.bridge.model.BridgeState
 import com.texure.bridge.recording.RecordingController
 import com.texure.bridge.server.BridgeServer
 import com.texure.bridge.storage.BridgeTokenManager
+import com.texure.bridge.tree.BridgeTreeExtractor
+import com.texure.bridge.worker.BridgeWorker
 import fi.iki.elonen.NanoHTTPD
 import java.io.IOException
 import java.net.InetAddress
@@ -34,6 +36,8 @@ class BridgeService : Service() {
     private var currentPort = DEFAULT_PORT
     private var isPortInUse = false
     private var mdnsRegistration: MdnsAdvertiser.Registration? = null
+    private val treeExtractor = BridgeTreeExtractor()
+    private val recordingController = RecordingController({ activeActivity }, treeExtractor)
     @Volatile
     private var lanPermissionStatus: LanPermissionChecker.LanPermissionStatus =
         LanPermissionChecker.LanPermissionStatus.Granted
@@ -87,6 +91,9 @@ class BridgeService : Service() {
             tokenManager = tm,
             activityProvider = { activeActivity },
             crashHandler = ch,
+            treeExtractor = treeExtractor,
+            worker = BridgeWorker({ activeActivity }, treeExtractor),
+            recordingController = recordingController,
             logcatReader = lr,
             hostname = bindHost
         )
@@ -106,13 +113,18 @@ class BridgeService : Service() {
                     )
                 }
                 is LanPermissionChecker.LanPermissionStatus.MdnsDenied -> {
-                    android.util.Log.w(
-                        "TexureBridge",
-                        "${permStatus.permission} denied; skipping mDNS registration (static IP LAN remains active)"
-                    )
-                    updateNotification(
-                        "Bridge on port $currentPort (mDNS disabled: grant ${permStatus.permission})"
-                    )
+                    registerMdns()
+                    if (mdnsRegistration != null) {
+                        updateNotification("Bridge running on port $currentPort (@IDLE)")
+                    } else {
+                        android.util.Log.w(
+                            "TexureBridge",
+                            "${permStatus.permission} denied and mDNS registration unavailable (static IP LAN remains active)"
+                        )
+                        updateNotification(
+                            "Bridge on port $currentPort (mDNS disabled: grant ${permStatus.permission})"
+                        )
+                    }
                 }
                 is LanPermissionChecker.LanPermissionStatus.Granted -> {
                     registerMdns()
@@ -130,18 +142,18 @@ class BridgeService : Service() {
         }
     }
 
-    fun stopBridge() {
+    fun stopBridge(preserveRecording: Boolean = false) {
         unregisterMdns()
         logcatReader?.stop()
         logcatReader = null
-        server?.stop()
+        server?.stop(preserveRecording)
         server = null
     }
 
     fun restartForPermissionChange(activity: Activity? = null) {
         val currentStatus = LanPermissionChecker.check(this)
-        if (currentStatus != lanPermissionStatus || server == null) {
-            stopBridge()
+        if (server != null && currentStatus != lanPermissionStatus) {
+            stopBridge(preserveRecording = true)
             startBridgeServer(activity ?: activeActivity)
         }
     }

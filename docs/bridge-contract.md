@@ -595,7 +595,7 @@ MCP server exposes **6 tools**: `device_tree`, `tap`, `type`, `keypress`, `scree
 | `CROSS_PACKAGE_FORBIDDEN` | bridge | 400 | target package is foreign / cross-package | intents must target own package (Guardrail G6) |
 | `ACTIVITY_NOT_FOUND` | bridge | 400 | intent could not resolve to any activity in target package | verify activity filter or URI scheme |
 | `NOTIFICATIONS_DISABLED` | bridge | 403 | app notification permission denied or disabled | grant POST_NOTIFICATIONS runtime permission |
-| `LAN_PERMISSION_DENIED` | bridge | 403 | Android LAN permission denied (`ACCESS_LOCAL_NETWORK` on API 36+ / `NEARBY_WIFI_DEVICES` on API 33–35) | grant ACCESS_LOCAL_NETWORK (Android 16+) or NEARBY_WIFI_DEVICES (Android 13-15) in Settings, or use companion tunnel |
+| `LAN_PERMISSION_DENIED` | bridge | 403 | Android LAN permission denied (`ACCESS_LOCAL_NETWORK` on API 37+ / `NEARBY_WIFI_DEVICES` on API 33–36) | grant ACCESS_LOCAL_NETWORK (Android 17+) or NEARBY_WIFI_DEVICES (Android 13-16) in Settings, or use companion tunnel |
 
 **Non-error row (separate so lint's code sweep doesn't false-positive):** `WAIT_TIMEOUT` — `wait_for` expiry returns `{ "ok": false, "last_rev": N }` plus the re-plan hint, NOT the error envelope. Removed: `APP_BUSY` (was the draft alias of the single-flight refusal; `BUSY` is the one name).
 

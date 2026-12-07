@@ -23,6 +23,8 @@ pub struct GatewayRequest {
     pub method: Option<String>,
     #[serde(default)]
     pub params: Option<Value>,
+    #[serde(default)]
+    pub client_id: Option<String>,
 }
 
 fn default_version() -> u32 {
@@ -185,7 +187,9 @@ impl ProxyRouter {
             }
             let seq = req.seq.unwrap_or(0);
 
-            let result = self.dispatch_tool_call(rpc, args).await;
+            let result = self
+                .dispatch_tool_call(rpc, args, req.client_id.as_deref())
+                .await;
             let reply = match result {
                 Ok(val) => json!({
                     "v": req.v,
@@ -207,7 +211,9 @@ impl ProxyRouter {
             let id = req.id.clone().unwrap_or(json!(null));
             let params = req.params.clone().unwrap_or_else(|| json!({}));
 
-            let result = self.dispatch_tool_call(method, params).await;
+            let result = self
+                .dispatch_tool_call(method, params, req.client_id.as_deref())
+                .await;
             let reply = match result {
                 Ok(val) => json!({
                     "jsonrpc": "2.0",
@@ -252,7 +258,12 @@ impl ProxyRouter {
     }
 
     /// Dispatch tool call to local HTTP bridge.
-    async fn dispatch_tool_call(&self, rpc: &str, args: Value) -> Result<Value, Value> {
+    async fn dispatch_tool_call(
+        &self,
+        rpc: &str,
+        args: Value,
+        client_id: Option<&str>,
+    ) -> Result<Value, Value> {
         if rpc == "device_state" || rpc == "/device_state" {
             return match self.probe_target_status().await {
                 TargetProbe::Online => Ok(json!({
@@ -309,6 +320,11 @@ impl ProxyRouter {
         } else {
             self.client.get(&target_url)
         };
+
+        request_builder = request_builder.header("X-Texure-Transport", "companion-tunnel");
+        if let Some(cid) = client_id.filter(|id| !id.trim().is_empty()) {
+            request_builder = request_builder.header("X-Texure-Client-Id", cid);
+        }
 
         if let Some(ref token) = self.auth_token {
             request_builder = request_builder.bearer_auth(token);
@@ -738,6 +754,98 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("ACCESS_LOCAL_NETWORK"));
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_proxy_forwards_companion_transport_and_client_id_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            use bytes::Bytes;
+            use http_body_util::Full;
+            use hyper::service::service_fn;
+            use hyper::{Request, Response, StatusCode};
+            use hyper_util::rt::TokioIo;
+
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let io = TokioIo::new(stream);
+                let service = service_fn(|req: Request<hyper::body::Incoming>| async move {
+                    let via_companion = req
+                        .headers()
+                        .get("x-texure-transport")
+                        .and_then(|v| v.to_str().ok())
+                        == Some("companion-tunnel");
+                    let client_id = req
+                        .headers()
+                        .get("x-texure-client-id")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if via_companion {
+                        let body = json!({
+                            "rev": 7,
+                            "window": client_id,
+                            "nodes": []
+                        });
+                        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(
+                            serde_json::to_vec(&body).unwrap(),
+                        ))))
+                    } else {
+                        let body = json!({
+                            "error": {
+                                "code": "LAN_PERMISSION_DENIED",
+                                "message": ErrorCode::LanPermissionDenied.default_message(),
+                                "hint": ErrorCode::LanPermissionDenied.agent_hint(),
+                            }
+                        });
+                        let mut resp = Response::new(Full::new(Bytes::from(
+                            serde_json::to_vec(&body).unwrap(),
+                        )));
+                        *resp.status_mut() = StatusCode::FORBIDDEN;
+                        Ok::<_, Infallible>(resp)
+                    }
+                });
+                let _ = hyper_util::server::conn::auto::Builder::new(
+                    hyper_util::rt::TokioExecutor::new(),
+                )
+                .serve_connection(io, service)
+                .await;
+            }
+        });
+
+        let proxy = ProxyRouter::new(format!("http://127.0.0.1:{port}"));
+        let state_req = json!({
+            "v": 1,
+            "seq": 1,
+            "payload": { "type": "rpc", "rpc": "device_state", "args": {} }
+        });
+        let state_res: Value = serde_json::from_str(
+            &proxy
+                .handle_message(&state_req.to_string())
+                .await
+                .expect("device_state reply"),
+        )
+        .unwrap();
+        assert_eq!(state_res["payload"]["state"], "LAN_PERMISSION_DENIED");
+
+        let tree_req = json!({
+            "v": 1,
+            "seq": 2,
+            "client_id": "mcp-owner-42",
+            "payload": { "type": "rpc", "rpc": "device_tree", "args": {} }
+        });
+        let tree_res: Value = serde_json::from_str(
+            &proxy
+                .handle_message(&tree_req.to_string())
+                .await
+                .expect("device_tree reply"),
+        )
+        .unwrap();
+        assert_eq!(tree_res["payload"]["rev"], 7);
+        assert_eq!(tree_res["payload"]["window"], "mcp-owner-42");
         task.abort();
     }
 }

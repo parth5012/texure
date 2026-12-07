@@ -129,7 +129,7 @@ impl ErrorCode {
             Self::CrossPackageForbidden => "intents must target own package (Guardrail G6)",
             Self::ActivityNotFound => "verify activity filter or URI scheme",
             Self::NotificationsDisabled => "grant POST_NOTIFICATIONS runtime permission",
-            Self::LanPermissionDenied => "grant ACCESS_LOCAL_NETWORK (Android 16+) or NEARBY_WIFI_DEVICES (Android 13-15) in Settings, or use companion tunnel",
+            Self::LanPermissionDenied => "grant ACCESS_LOCAL_NETWORK (Android 17+) or NEARBY_WIFI_DEVICES (Android 13-16) in Settings, or use companion tunnel",
         }
     }
 

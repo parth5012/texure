@@ -84,6 +84,13 @@ pub struct BridgeClient {
 
 impl BridgeClient {
     pub fn new(config: ResolvedDeviceConfig) -> Result<Self, BridgeCallError> {
+        Self::with_client_id(config, None)
+    }
+
+    pub fn with_client_id(
+        config: ResolvedDeviceConfig,
+        client_id: Option<&str>,
+    ) -> Result<Self, BridgeCallError> {
         texure_contract::config::validate_bridge_url(&config.url)
             .map_err(|msg| BridgeCallError::new(ErrorCode::NoConfig, msg))?;
 
@@ -97,6 +104,11 @@ impl BridgeClient {
             )
         })?;
         headers.insert(AUTHORIZATION, header_val);
+        if let Some(cid) = client_id.map(str::trim).filter(|id| !id.is_empty()) {
+            if let Ok(cid_val) = HeaderValue::from_str(cid) {
+                headers.insert("x-texure-client-id", cid_val);
+            }
+        }
 
         let client = Client::builder()
             .default_headers(headers)

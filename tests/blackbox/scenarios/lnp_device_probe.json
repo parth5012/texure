@@ -2,7 +2,7 @@
   "schema_version": 1,
   "name": "lnp_device_probe",
   "kind": "scenario",
-  "description": "BB-R20 (spec 3R): device-tagged probe for real NsdManager registration and Android LAN permission checks (cleanly skipped without phone)",
+  "description": "BB-R20 (spec 3R): device-tagged HTTP connectivity and tree reachability probe on hardware (cleanly skipped without phone; permission/NsdManager checks run in LanPermissionCheckerTest and L3 runbook)",
   "tags": ["device", "lnp", "write-first"],
   "steps": [
     {

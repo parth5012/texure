@@ -13,8 +13,10 @@ import fi.iki.elonen.NanoHTTPD
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -33,6 +35,7 @@ class LanPermissionCheckerTest {
 
     private lateinit var app: Application
     private var server: BridgeServer? = null
+    private var bridgeService: BridgeService? = null
 
     @Before
     fun setUp() {
@@ -43,6 +46,9 @@ class LanPermissionCheckerTest {
     fun tearDown() {
         server?.stop()
         server = null
+        bridgeService?.stopBridge()
+        bridgeService = null
+        BridgeService.activeActivity = null
     }
 
     @Test
@@ -54,10 +60,6 @@ class LanPermissionCheckerTest {
         )
         assertEquals(
             LanPermissionChecker.PERMISSION_NEARBY_WIFI_DEVICES,
-            LanPermissionChecker.requiredPermissionForSdk(35)
-        )
-        assertEquals(
-            LanPermissionChecker.PERMISSION_ACCESS_LOCAL_NETWORK,
             LanPermissionChecker.requiredPermissionForSdk(36)
         )
         assertEquals(
@@ -74,31 +76,31 @@ class LanPermissionCheckerTest {
             LanPermissionChecker.PERMISSION_ACCESS_LOCAL_NETWORK
         )
 
-        val api34Denied = LanPermissionChecker.check(app, 34)
+        val api36Denied = LanPermissionChecker.check(app, 36)
         assertEquals(
             LanPermissionChecker.LanPermissionStatus.MdnsDenied(
                 LanPermissionChecker.PERMISSION_NEARBY_WIFI_DEVICES
             ),
-            api34Denied
+            api36Denied
         )
 
-        val api36Denied = LanPermissionChecker.check(app, 36)
+        val api37Denied = LanPermissionChecker.check(app, 37)
         assertEquals(
             LanPermissionChecker.LanPermissionStatus.LanBlocked(
                 LanPermissionChecker.PERMISSION_ACCESS_LOCAL_NETWORK
             ),
-            api36Denied
+            api37Denied
         )
 
         shadowApp.grantPermissions(LanPermissionChecker.PERMISSION_ACCESS_LOCAL_NETWORK)
         assertEquals(
             LanPermissionChecker.LanPermissionStatus.Granted,
-            LanPermissionChecker.check(app, 36)
+            LanPermissionChecker.check(app, 37)
         )
     }
 
     @Test
-    fun bridgeServer_returns403LanPermissionDeniedWhenLanBlocked() {
+    fun bridgeServer_returns403LanPermissionDenied_andPreservesCompanionLoopbackAndClientIdLock() {
         val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
         val tokenManager = BridgeTokenManager(activity)
         tokenManager.saveToken("test-token-lnp")
@@ -118,22 +120,75 @@ class LanPermissionCheckerTest {
         server = blockedServer
         blockedServer.start(NanoHTTPD.SOCKET_READ_TIMEOUT, false)
 
-        // Unauthenticated still gets 401 AUTH_FAILED before 403 LAN_PERMISSION_DENIED.
+        // Unauthenticated still gets 401 AUTH_FAILED even with companion-tunnel header.
         val unauthConn = (URL("http://127.0.0.1:18765/ui-tree").openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
+            setRequestProperty("X-Texure-Transport", "companion-tunnel")
         }
         assertEquals(401, unauthConn.responseCode)
 
-        // Authenticated gets 403 LAN_PERMISSION_DENIED naming ACCESS_LOCAL_NETWORK.
+        // Plain authenticated loopback (e.g. Companion device_state probe or direct client) gets 403 LAN_PERMISSION_DENIED.
         val conn = (URL("http://127.0.0.1:18765/ui-tree").openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             setRequestProperty("Authorization", "Bearer test-token-lnp")
+            setRequestProperty("X-Texure-Client-Id", "mcp-client-1")
         }
         assertEquals(403, conn.responseCode)
         val body = conn.errorStream.bufferedReader().readText()
         val err = JSONObject(body).getJSONObject("error")
         assertEquals(BridgeError.LAN_PERMISSION_DENIED.name, err.getString("code"))
         assertTrue(err.getString("hint").contains("ACCESS_LOCAL_NETWORK"))
+
+        // Authenticated Companion loopback call succeeds and keeps single-flight ownership by X-Texure-Client-Id.
+        val companionConn = (URL("http://127.0.0.1:18765/ui-tree").openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            setRequestProperty("Authorization", "Bearer test-token-lnp")
+            setRequestProperty("X-Texure-Transport", "companion-tunnel")
+            setRequestProperty("X-Texure-Client-Id", "mcp-client-1")
+        }
+        assertEquals(200, companionConn.responseCode)
+
+        // Second independent client id is still rejected with 409 BUSY.
+        val contenderConn = (URL("http://127.0.0.1:18765/ui-tree").openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            setRequestProperty("Authorization", "Bearer test-token-lnp")
+            setRequestProperty("X-Texure-Transport", "companion-tunnel")
+            setRequestProperty("X-Texure-Client-Id", "mcp-client-2")
+        }
+        assertEquals(409, contenderConn.responseCode)
+    }
+
+    @Test
+    fun bridgeService_restartForPermissionChange_keepsStoppedStoppedAndPreservesRecording() {
+        val shadowApp = Shadows.shadowOf(app)
+        shadowApp.denyPermissions(LanPermissionChecker.PERMISSION_NEARBY_WIFI_DEVICES)
+
+        val controller = Robolectric.buildService(BridgeService::class.java).create().get()
+        bridgeService = controller
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+
+        controller.startBridgeServer(activity)
+        assertTrue(controller.isRunning())
+        val rcBefore = controller.getRecordingController()
+        assertNotNull(rcBefore)
+        rcBefore!!.start()
+        assertTrue(rcBefore.isRecording())
+
+        // Grant permission while running -> restarts server cleanly while preserving RecordingController.
+        shadowApp.grantPermissions(LanPermissionChecker.PERMISSION_NEARBY_WIFI_DEVICES)
+        controller.restartForPermissionChange(activity)
+        assertTrue(controller.isRunning())
+        val rcAfter = controller.getRecordingController()
+        assertSame(rcBefore, rcAfter)
+        assertTrue(rcAfter!!.isRecording())
+        rcAfter.stop()
+
+        // Explicit Stop Service -> permission refresh must NOT auto-start a stopped bridge.
+        controller.stopBridge()
+        assertFalse(controller.isRunning())
+        shadowApp.denyPermissions(LanPermissionChecker.PERMISSION_NEARBY_WIFI_DEVICES)
+        controller.restartForPermissionChange(activity)
+        assertFalse(controller.isRunning())
     }
 
     @Test

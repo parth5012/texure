@@ -598,7 +598,7 @@ pub fn get_all_tests() -> Vec<TestDef> {
         },
         TestDef {
             id: "BB-R20".to_string(),
-            name: "Device NsdManager & LAN permission probe".to_string(),
+            name: "Device LAN HTTP connectivity & tree reachability probe".to_string(),
             scenario_file: "lnp_device_probe.json".to_string(),
             target: "device".to_string(),
             is_device: true,
