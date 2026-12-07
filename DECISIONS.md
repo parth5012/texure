@@ -536,4 +536,4 @@ Full LLD for Gradle plugin: [docs/lld-plugin.md](docs/lld-plugin.md).
 - **Alternatives rejected:**
   - Duplicating the checklist in Android `BridgeOverlay.kt` or mutating MIUI settings / invoking ADB at runtime: Rejected to preserve G3/G4 and keep Companion as the non-blocking control plane.
   - Treating non-2xx/401 bridge responses (such as `400 DEVICE_LOCKED`) as `STOPPED`: Rejected because a locked keyguard does not mean MIUI killed the foreground service.
-  - -Timed snooze (`localStorage` TTL) or permanent dismiss: Rejected so a subsequent FGS death after recovery is never silently hidden.
+  - Timed snooze (`localStorage` TTL) or permanent dismiss: Rejected so a subsequent FGS death after recovery is never silently hidden.
