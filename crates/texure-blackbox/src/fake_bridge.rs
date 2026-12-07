@@ -807,6 +807,10 @@ async fn route_request(
         }
     }
 
+    if state.scenario_name == "lan_permission_denied" {
+        return contract_error_response("403 Forbidden", ErrorCode::LanPermissionDenied, None);
+    }
+
     match (method, path) {
         ("GET", "/ui-tree") => {
             if state.device_locked.load(Ordering::SeqCst) {
@@ -3273,6 +3277,33 @@ mod tests {
         assert_eq!(notif_err_json["error"]["code"], "NOTIFICATIONS_DISABLED");
 
         notif_server.stop();
+
+        // 4. lan_permission_denied scenario: LAN_PERMISSION_DENIED -> 403.
+        let mut lnp_server = FakeBridgeServer::start(FakeBridgeConfig {
+            scenario_name: "lan_permission_denied".to_string(),
+            root_dir: ".".to_string(),
+            port: 0,
+            token: "test-token".to_string(),
+        })
+        .await
+        .expect("start lan_permission_denied bridge");
+        let lnp_url = format!("http://127.0.0.1:{}", lnp_server.addr.port());
+
+        let lnp_err = client
+            .get(format!("{lnp_url}/ui-tree"))
+            .header("Authorization", "Bearer test-token")
+            .send()
+            .await
+            .expect("lan permission denied");
+        assert_eq!(lnp_err.status(), 403);
+        let lnp_err_json: Value = lnp_err.json().await.expect("json");
+        assert_eq!(lnp_err_json["error"]["code"], "LAN_PERMISSION_DENIED");
+        assert!(lnp_err_json["error"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("ACCESS_LOCAL_NETWORK"));
+
+        lnp_server.stop();
     }
 
     #[tokio::test]

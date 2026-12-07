@@ -39,4 +39,6 @@ export interface DeviceState {
   paired: boolean;
   batteryWarning?: boolean;
   batteryWarningReason?: string;
+  lanPermissionDenied?: boolean;
+  lanPermissionHint?: string;
 }

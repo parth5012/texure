@@ -285,16 +285,25 @@ impl BridgeClient {
         }
 
         // Fallback mapping based on HTTP status code
+        let msg = String::from_utf8_lossy(&bytes).to_string();
+        let msg_lower = msg.to_ascii_lowercase();
         let code = match status {
             401 => ErrorCode::AuthFailed,
-            // Only 403 code in docs/bridge-contract.md §Error shape.
-            403 => ErrorCode::NotificationsDisabled,
+            403 => {
+                if msg_lower.contains("lan_permission_denied")
+                    || msg_lower.contains("access_local_network")
+                    || msg_lower.contains("nearby_wifi_devices")
+                {
+                    ErrorCode::LanPermissionDenied
+                } else {
+                    ErrorCode::NotificationsDisabled
+                }
+            }
             409 => ErrorCode::Busy,
             s if (500..600).contains(&s) => ErrorCode::BridgeStopped,
             _ => ErrorCode::InjectFailed,
         };
 
-        let msg = String::from_utf8_lossy(&bytes).to_string();
         let message = if msg.trim().is_empty() {
             code.default_message().to_string()
         } else {
@@ -338,11 +347,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_map_http_error_preserves_all_26_codes() {
+    async fn test_map_http_error_preserves_all_27_codes() {
         for code in &ErrorCode::ALL {
             let (expected_status, status_line) = match code {
                 ErrorCode::AuthFailed => (401, "401 Unauthorized"),
-                ErrorCode::NotificationsDisabled => (403, "403 Forbidden"),
+                ErrorCode::NotificationsDisabled | ErrorCode::LanPermissionDenied => {
+                    (403, "403 Forbidden")
+                }
                 ErrorCode::DbNotFound | ErrorCode::SnapshotNotFound => (404, "404 Not Found"),
                 ErrorCode::Busy | ErrorCode::HumanSteering => (409, "409 Conflict"),
                 ErrorCode::CommitFailed => (500, "500 Internal Server Error"),
@@ -510,5 +521,34 @@ mod tests {
             .expect_err("302 must not be followed");
         assert!(!canary_hit.load(Ordering::SeqCst));
         assert!(err.http_status == Some(302));
+    }
+
+    #[tokio::test]
+    async fn test_http_403_lan_permission_denied_maps_distinct_from_notifications() {
+        let json_body = serde_json::to_string(&BridgeErrorEnvelope::from_code(
+            ErrorCode::LanPermissionDenied,
+        ))
+        .expect("serialize envelope");
+        let url_json = spawn_one_shot_response("403 Forbidden", &json_body).await;
+        let client_json = BridgeClient::new(ResolvedDeviceConfig {
+            url: url_json,
+            token: "tok".to_string(),
+            timeout_secs: 2,
+        })
+        .expect("client");
+        let err_json = client_json.get_ui_tree(None, None).await.expect_err("403");
+        assert_eq!(err_json.code, ErrorCode::LanPermissionDenied);
+        assert_eq!(err_json.http_status, Some(403));
+
+        let url_plain =
+            spawn_one_shot_response("403 Forbidden", "ACCESS_LOCAL_NETWORK denied").await;
+        let client_plain = BridgeClient::new(ResolvedDeviceConfig {
+            url: url_plain,
+            token: "tok".to_string(),
+            timeout_secs: 2,
+        })
+        .expect("client");
+        let err_plain = client_plain.get_ui_tree(None, None).await.expect_err("403");
+        assert_eq!(err_plain.code, ErrorCode::LanPermissionDenied);
     }
 }

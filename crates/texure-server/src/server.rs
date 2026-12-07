@@ -1,7 +1,7 @@
-use crate::bridge_client::BridgeClient;
+use crate::bridge_client::{BridgeCallError, BridgeClient};
 use crate::router::{RouteError, TunnelRouter};
 use crate::transport::{
-    resolve_transport, resolve_transport_excluding, SelectedTransport, Transport,
+    resolve_transport_excluding, resolve_transport_with_kind, SelectedTransport, Transport,
 };
 use crate::tunnel_server::TunnelHandle;
 use crate::wait_for::execute_wait_for;
@@ -12,6 +12,7 @@ use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Arc;
 use texure_contract::bridge::{KeyPressRequest, TapRequest, TypeRequest};
+use texure_contract::error::ErrorCode;
 use texure_contract::rpc::{JsonRpcError, JsonRpcRequest, JsonRpcResponse};
 use texure_contract::tools::{
     tool_annotations, tool_output_schema, CallToolResult, DeviceTreeParams, KeyPressParams,
@@ -328,7 +329,7 @@ impl McpServer {
         // Resolve transports in declared priority order (default:
         // reverse_ws -> lan_direct -> tailscale). A connected companion still
         // wins by default; config can reorder or skip candidates (BB-R12).
-        let selected = match resolve_transport(
+        let (selected, selected_kind) = match resolve_transport_with_kind(
             self.tunnel.as_ref(),
             self.custom_config_path.as_deref(),
             self.profile_override.as_deref(),
@@ -346,7 +347,7 @@ impl McpServer {
             }
         };
 
-        let (bridge, ws) = match selected {
+        let ((bridge, ws), direct_kind) = match selected {
             SelectedTransport::ReverseWs(handle) => {
                 let mut router = TunnelRouter::new(handle);
                 if self.lifecycle_probe {
@@ -382,7 +383,7 @@ impl McpServer {
                         .await;
                         match fallback {
                             Ok(SelectedTransport::Direct(client)) => {
-                                self.get_or_init_bridge(client).await
+                                (self.get_or_init_bridge(client).await, Transport::LanDirect)
                             }
                             _ => {
                                 return Ok(CallToolResult::error(
@@ -396,110 +397,69 @@ impl McpServer {
                     }
                 }
             }
-            SelectedTransport::Direct(client) => self.get_or_init_bridge(client).await,
+            SelectedTransport::Direct(client) => {
+                (self.get_or_init_bridge(client).await, selected_kind)
+            }
         };
 
-        match parsed {
-            ToolArgs::DeviceTree(dt_params) => {
-                match bridge
-                    .get_ui_tree(dt_params.max_depth, dt_params.subtree.as_deref())
-                    .await
+        match execute_direct_call(&parsed, &bridge, &ws, verbose).await {
+            Ok(res) => Ok(res),
+            Err(err) => {
+                // Symmetric Direct -> ReverseWs (or Tailscale) failover on
+                // OFFLINE or LAN_PERMISSION_DENIED for reads / rev-guarded calls.
+                // Never retry `keypress` (no rev guard).
+                if name != "keypress"
+                    && matches!(
+                        err.code,
+                        ErrorCode::Offline | ErrorCode::LanPermissionDenied
+                    )
                 {
-                    Ok(tree) => {
-                        let text = serde_json::to_string(&tree).unwrap_or_default();
-                        Ok(CallToolResult::success_text(text))
-                    }
-                    Err(err) => {
-                        Ok(err.to_mcp_result(verbose, &bridge.config.url, ws.is_connected()))
-                    }
-                }
-            }
-            ToolArgs::Tap(tap_params) => {
-                let mut req = TapRequest::new(tap_params.rev);
-                if let Some(n) = tap_params.node {
-                    req = req.with_node(n);
-                }
-                if let Some(i) = tap_params.index {
-                    req = req.with_index(i);
-                }
-                if let Some(h) = tap_params.hash {
-                    req = req.with_hash(h);
-                }
-
-                match bridge.tap(&req).await {
-                    Ok(resp) => {
-                        let text = serde_json::to_string(&resp).unwrap_or_default();
-                        Ok(CallToolResult::success_text(text))
-                    }
-                    Err(err) => {
-                        Ok(err.to_mcp_result(verbose, &bridge.config.url, ws.is_connected()))
-                    }
-                }
-            }
-            ToolArgs::TypeText(type_params) => {
-                let mut req = TypeRequest::new(type_params.text, type_params.rev);
-                if let Some(n) = type_params.node {
-                    req = req.with_node(n);
-                }
-                if let Some(i) = type_params.index {
-                    req = req.with_index(i);
-                }
-                if let Some(h) = type_params.hash {
-                    req = req.with_hash(h);
-                }
-
-                match bridge.type_text(&req).await {
-                    Ok(resp) => {
-                        let text = serde_json::to_string(&resp).unwrap_or_default();
-                        Ok(CallToolResult::success_text(text))
-                    }
-                    Err(err) => {
-                        Ok(err.to_mcp_result(verbose, &bridge.config.url, ws.is_connected()))
-                    }
-                }
-            }
-            ToolArgs::KeyPress(key_params) => {
-                let req = KeyPressRequest::new(key_params.key);
-                match bridge.keypress(&req).await {
-                    Ok(resp) => {
-                        let text = serde_json::to_string(&resp).unwrap_or_default();
-                        Ok(CallToolResult::success_text(text))
-                    }
-                    Err(err) => {
-                        Ok(err.to_mcp_result(verbose, &bridge.config.url, ws.is_connected()))
-                    }
-                }
-            }
-            ToolArgs::Screenshot(ss_params) => match bridge.screenshot(ss_params.scale).await {
-                Ok(bytes) => {
-                    let base64_png = BASE64.encode(&bytes);
-                    let scale = ss_params.scale.unwrap_or(0.5);
-                    let mut res = CallToolResult::success_image_with_meta(
-                        base64_png,
-                        "image/png",
-                        bytes.len(),
-                        scale,
+                    tracing::warn!(
+                        tool = name,
+                        code = %err.code,
+                        transport = ?direct_kind,
+                        "Direct transport call failed; attempting failover to next configured transport"
                     );
-                    if verbose {
-                        let meta = serde_json::json!({
-                            "bytes_length": bytes.len(),
-                            "scale": scale,
-                        });
-                        res.content.push(texure_contract::tools::McpContent::text(
-                            serde_json::to_string(&meta).unwrap_or_default(),
-                        ));
+                    if let Ok(fallback) = resolve_transport_excluding(
+                        self.tunnel.as_ref(),
+                        self.custom_config_path.as_deref(),
+                        self.profile_override.as_deref(),
+                        Some(direct_kind),
+                    )
+                    .await
+                    {
+                        match fallback {
+                            SelectedTransport::ReverseWs(handle) => {
+                                let mut router = TunnelRouter::new(handle);
+                                if self.lifecycle_probe {
+                                    router = router.with_lifecycle_probe();
+                                }
+                                match router.route_transport(name, &parsed, verbose).await {
+                                    Ok(result) | Err(RouteError::Tool(result)) => {
+                                        return Ok(result);
+                                    }
+                                    Err(RouteError::Transport(_)) => {}
+                                }
+                            }
+                            SelectedTransport::Direct(fb_client) => {
+                                let (fb_bridge, fb_ws) = self.get_or_init_bridge(fb_client).await;
+                                return match execute_direct_call(
+                                    &parsed, &fb_bridge, &fb_ws, verbose,
+                                )
+                                .await
+                                {
+                                    Ok(res) => Ok(res),
+                                    Err(fb_err) => Ok(fb_err.to_mcp_result(
+                                        verbose,
+                                        &fb_bridge.config.url,
+                                        fb_ws.is_connected(),
+                                    )),
+                                };
+                            }
+                        }
                     }
-                    Ok(res)
                 }
-                Err(err) => Ok(err.to_mcp_result(verbose, &bridge.config.url, ws.is_connected())),
-            },
-            ToolArgs::WaitFor(wf_params) => {
-                match execute_wait_for(&wf_params, &bridge, &ws).await {
-                    Ok(res) => Ok(res),
-                    Err(err) => {
-                        Ok(err.to_mcp_result(verbose, &bridge.config.url, ws.is_connected()))
-                    }
-                }
+                Ok(err.to_mcp_result(verbose, &bridge.config.url, ws.is_connected()))
             }
         }
     }
@@ -522,6 +482,81 @@ impl McpServer {
             old_task.abort();
         }
         (client, ws)
+    }
+}
+
+async fn execute_direct_call(
+    parsed: &ToolArgs,
+    bridge: &BridgeClient,
+    ws: &WsSupervisor,
+    verbose: bool,
+) -> Result<CallToolResult, BridgeCallError> {
+    match parsed {
+        ToolArgs::DeviceTree(dt_params) => {
+            let tree = bridge
+                .get_ui_tree(dt_params.max_depth, dt_params.subtree.as_deref())
+                .await?;
+            let text = serde_json::to_string(&tree).unwrap_or_default();
+            Ok(CallToolResult::success_text(text))
+        }
+        ToolArgs::Tap(tap_params) => {
+            let mut req = TapRequest::new(tap_params.rev);
+            if let Some(n) = tap_params.node {
+                req = req.with_node(n);
+            }
+            if let Some(i) = tap_params.index {
+                req = req.with_index(i);
+            }
+            if let Some(ref h) = tap_params.hash {
+                req = req.with_hash(h.clone());
+            }
+            let resp = bridge.tap(&req).await?;
+            let text = serde_json::to_string(&resp).unwrap_or_default();
+            Ok(CallToolResult::success_text(text))
+        }
+        ToolArgs::TypeText(type_params) => {
+            let mut req = TypeRequest::new(type_params.text.clone(), type_params.rev);
+            if let Some(n) = type_params.node {
+                req = req.with_node(n);
+            }
+            if let Some(i) = type_params.index {
+                req = req.with_index(i);
+            }
+            if let Some(ref h) = type_params.hash {
+                req = req.with_hash(h.clone());
+            }
+            let resp = bridge.type_text(&req).await?;
+            let text = serde_json::to_string(&resp).unwrap_or_default();
+            Ok(CallToolResult::success_text(text))
+        }
+        ToolArgs::KeyPress(key_params) => {
+            let req = KeyPressRequest::new(key_params.key);
+            let resp = bridge.keypress(&req).await?;
+            let text = serde_json::to_string(&resp).unwrap_or_default();
+            Ok(CallToolResult::success_text(text))
+        }
+        ToolArgs::Screenshot(ss_params) => {
+            let bytes = bridge.screenshot(ss_params.scale).await?;
+            let base64_png = BASE64.encode(&bytes);
+            let scale = ss_params.scale.unwrap_or(0.5);
+            let mut res = CallToolResult::success_image_with_meta(
+                base64_png,
+                "image/png",
+                bytes.len(),
+                scale,
+            );
+            if verbose {
+                let meta = serde_json::json!({
+                    "bytes_length": bytes.len(),
+                    "scale": scale,
+                });
+                res.content.push(texure_contract::tools::McpContent::text(
+                    serde_json::to_string(&meta).unwrap_or_default(),
+                ));
+            }
+            Ok(res)
+        }
+        ToolArgs::WaitFor(wf_params) => execute_wait_for(wf_params, bridge, ws).await,
     }
 }
 
@@ -745,6 +780,133 @@ mod tests {
                 .expect("ping after errors");
             assert!(ping_resp.error.is_none());
             assert_eq!(ping_resp.result, Some(serde_json::json!({})));
+        });
+    }
+
+    #[test]
+    fn test_direct_failover_routes_reads_but_never_retries_keypress() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let _env = crate::test_env_lock::lock();
+        std::env::remove_var("TEXURE_URL");
+        std::env::remove_var("TEXURE_TOKEN");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+
+        rt.block_on(async {
+            let denied_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let denied_port = denied_listener.local_addr().expect("addr").port();
+            let denied_task = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = denied_listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    let body = r#"{"error":{"code":"LAN_PERMISSION_DENIED","message":"local network permission denied","hint":"grant ACCESS_LOCAL_NETWORK"}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            });
+
+            let tunnel = crate::tunnel_server::TunnelServer::bind(0, "tok")
+                .await
+                .expect("bind tunnel");
+            let tunnel_addr = tunnel.connect_addr();
+            let tunnel_handle = tunnel.handle();
+            let tunnel_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let tunnel_calls_srv = std::sync::Arc::clone(&tunnel_calls);
+
+            let ws_url = format!("ws://{tunnel_addr}/tunnel");
+            let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url)
+                .await
+                .expect("connect tunnel ws");
+            ws.send(Message::Text(
+                r#"{"action":"register","token":"tok","client":"test-companion"}"#.to_string(),
+            ))
+            .await
+            .expect("send register");
+            let _ = ws.next().await;
+
+            let companion_task = tokio::spawn(async move {
+                while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                    if let Ok(req) = serde_json::from_str::<Value>(&txt) {
+                        if req.get("payload").is_some() {
+                            tunnel_calls_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            let seq = req.get("seq").and_then(|s| s.as_u64()).unwrap_or(0);
+                            let reply = serde_json::json!({
+                                "v": 1,
+                                "seq": seq,
+                                "payload": {
+                                    "rev": 9,
+                                    "window": "com.texure.sample/.MainActivity",
+                                    "nodes": []
+                                }
+                            });
+                            let _ = ws.send(Message::Text(reply.to_string())).await;
+                        }
+                    }
+                }
+            });
+
+            let cfg_path = std::env::temp_dir().join(format!(
+                "texure-server-failover-{}.toml",
+                std::process::id()
+            ));
+            let cfg_body = format!(
+                "url = \"http://127.0.0.1:{denied_port}\"\ntoken = \"tok\"\ntimeout_secs = 2\n\n[network]\ntransport_order = [\"lan_direct\", \"reverse_ws\"]\n"
+            );
+            std::fs::write(&cfg_path, cfg_body).expect("write cfg");
+
+            let server = McpServer::new(Some(cfg_path.clone()), None).with_tunnel(tunnel_handle);
+
+            // 1. keypress must NOT retry over reverse_ws (no rev guard).
+            let kp_resp = server
+                .handle_request(
+                    Some(Value::from(1)),
+                    "tools/call",
+                    Some(serde_json::json!({
+                        "name": "keypress",
+                        "arguments": { "key": "ENTER", "verbose": true }
+                    })),
+                )
+                .await
+                .expect("keypress resp");
+            let kp_result = kp_resp.result.expect("keypress result");
+            assert_eq!(kp_result["isError"], true);
+            assert_eq!(
+                kp_result["structuredContent"]["error"]["code"],
+                "LAN_PERMISSION_DENIED"
+            );
+            assert_eq!(tunnel_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+            // 2. device_tree fails over cleanly from lan_direct -> reverse_ws.
+            let dt_resp = server
+                .handle_request(
+                    Some(Value::from(2)),
+                    "tools/call",
+                    Some(serde_json::json!({
+                        "name": "device_tree",
+                        "arguments": {}
+                    })),
+                )
+                .await
+                .expect("device_tree resp");
+            let dt_result = dt_resp.result.expect("device_tree result");
+            assert_ne!(dt_result["isError"], true);
+            assert_eq!(dt_result["structuredContent"]["rev"], 9);
+            assert_eq!(tunnel_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+            companion_task.abort();
+            denied_task.abort();
+            let _ = std::fs::remove_file(cfg_path);
         });
     }
 }

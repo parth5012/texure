@@ -44,6 +44,14 @@ fn default_rpc_type() -> String {
     "rpc".to_string()
 }
 
+/// Result of probing the local bridge target via `GET /ui-tree`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TargetProbe {
+    Online,
+    LanPermissionDenied { message: String, hint: String },
+    Stopped,
+}
+
 /// Local loopback proxy router forwarding remote agent tool calls to target bridge at 127.0.0.1:8765.
 #[derive(Clone)]
 pub struct ProxyRouter {
@@ -83,14 +91,47 @@ impl ProxyRouter {
         &self.target_base_url
     }
 
-    /// Check whether local bridge is responsive (GET /ui-tree or health).
-    pub async fn check_target_status(&self) -> bool {
+    /// Probe local bridge responsiveness and detect `403 LAN_PERMISSION_DENIED`.
+    pub async fn probe_target_status(&self) -> TargetProbe {
         let url = format!("{}/ui-tree", self.target_base_url);
         let mut req = self.client.get(&url);
         if let Some(ref tok) = self.auth_token {
             req = req.bearer_auth(tok);
         }
-        req.send().await.is_ok()
+        let Ok(resp) = req.send().await else {
+            return TargetProbe::Stopped;
+        };
+        if resp.status() == reqwest::StatusCode::FORBIDDEN {
+            if let Ok(bytes) = resp.bytes().await {
+                if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+                    if val
+                        .get("error")
+                        .and_then(|e| e.get("code"))
+                        .and_then(|c| c.as_str())
+                        == Some(ErrorCode::LanPermissionDenied.as_str())
+                    {
+                        let err = &val["error"];
+                        let message = err
+                            .get("message")
+                            .and_then(|m| m.as_str())
+                            .unwrap_or_else(|| ErrorCode::LanPermissionDenied.default_message())
+                            .to_string();
+                        let hint = err
+                            .get("hint")
+                            .and_then(|h| h.as_str())
+                            .unwrap_or_else(|| ErrorCode::LanPermissionDenied.agent_hint())
+                            .to_string();
+                        return TargetProbe::LanPermissionDenied { message, hint };
+                    }
+                }
+            }
+        }
+        TargetProbe::Online
+    }
+
+    /// Check whether local bridge is responsive (GET /ui-tree or health).
+    pub async fn check_target_status(&self) -> bool {
+        !matches!(self.probe_target_status().await, TargetProbe::Stopped)
     }
 
     /// Route incoming message string (from reverse tunnel) and return response string.
@@ -213,18 +254,23 @@ impl ProxyRouter {
     /// Dispatch tool call to local HTTP bridge.
     async fn dispatch_tool_call(&self, rpc: &str, args: Value) -> Result<Value, Value> {
         if rpc == "device_state" || rpc == "/device_state" {
-            let responsive = self.check_target_status().await;
-            return if responsive {
-                Ok(json!({
+            return match self.probe_target_status().await {
+                TargetProbe::Online => Ok(json!({
                     "state": "ONLINE",
                     "battery_warning": false,
-                }))
-            } else {
-                Ok(json!({
+                })),
+                TargetProbe::LanPermissionDenied { message, hint } => Ok(json!({
+                    "state": ErrorCode::LanPermissionDenied.as_str(),
+                    "battery_warning": false,
+                    "lan_permission_denied": true,
+                    "lan_permission_error": message,
+                    "lan_permission_hint": hint,
+                })),
+                TargetProbe::Stopped => Ok(json!({
                     "state": "STOPPED",
                     "battery_warning": true,
                     "battery_warning_reason": "fgs_stopped",
-                }))
+                })),
             };
         }
 
@@ -634,5 +680,64 @@ mod tests {
             stopped_val["payload"]["battery_warning_reason"],
             "fgs_stopped"
         );
+    }
+
+    #[tokio::test]
+    async fn test_proxy_device_state_surfaces_lan_permission_denied() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            use bytes::Bytes;
+            use http_body_util::Full;
+            use hyper::service::service_fn;
+            use hyper::{Request, Response, StatusCode};
+            use hyper_util::rt::TokioIo;
+
+            if let Ok((stream, _)) = listener.accept().await {
+                let io = TokioIo::new(stream);
+                let service = service_fn(|_req: Request<hyper::body::Incoming>| async move {
+                    let body = json!({
+                        "error": {
+                            "code": "LAN_PERMISSION_DENIED",
+                            "message": ErrorCode::LanPermissionDenied.default_message(),
+                            "hint": ErrorCode::LanPermissionDenied.agent_hint(),
+                        }
+                    });
+                    let mut resp =
+                        Response::new(Full::new(Bytes::from(serde_json::to_vec(&body).unwrap())));
+                    *resp.status_mut() = StatusCode::FORBIDDEN;
+                    Ok::<_, Infallible>(resp)
+                });
+                let _ = hyper_util::server::conn::auto::Builder::new(
+                    hyper_util::rt::TokioExecutor::new(),
+                )
+                .serve_connection(io, service)
+                .await;
+            }
+        });
+
+        let proxy = ProxyRouter::new(format!("http://127.0.0.1:{port}"));
+        let req = json!({
+            "v": 1,
+            "seq": 403,
+            "payload": {
+                "type": "rpc",
+                "rpc": "device_state",
+                "args": {}
+            }
+        });
+        let res = proxy
+            .handle_message(&req.to_string())
+            .await
+            .expect("lan_permission_denied response");
+        let val: Value = serde_json::from_str(&res).unwrap();
+        assert_eq!(val["payload"]["state"], "LAN_PERMISSION_DENIED");
+        assert_eq!(val["payload"]["battery_warning"], false);
+        assert_eq!(val["payload"]["lan_permission_denied"], true);
+        assert!(val["payload"]["lan_permission_hint"]
+            .as_str()
+            .unwrap()
+            .contains("ACCESS_LOCAL_NETWORK"));
+        task.abort();
     }
 }

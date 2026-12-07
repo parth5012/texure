@@ -64,7 +64,7 @@ Legend: [S] decided in LLD grilling round 3, 2026-10-30.
 | Auth | BB-B3 | `Authorization: Bearer <token>` on every route. Mismatch: `AUTH_FAILED`. |
 | WS | BB-A5 | `/ws` push: `tree_changed {rev}`. WS flap tolerated; HTTP routes are the snapshot authority. The server reconnects (bridge is passive listener plus pusher). |
 | LAN only | BB-B2 | If phone and PC are on different LANs, connections simply fail; server-side hint tells the dev. Tailscale etc. = ROADMAP. |
-| mDNS discovery (map #36, #32) | BB-B2, BB-B1 | Additive LAN discovery (BB-D intent; scenario owned by #35). Bridge advertises `_texure._tcp.local.` port 8765 with TXT `version=0.1.0` + `appId=<debugApplicationId>` via platform `NsdManager`, unregistered on shutdown; registration failure is logged and non-fatal. Server with resolved `url="auto"` resolves it to `http://<discovered-host>:8765` (hand-rolled DNS-SD PTR query over existing `tokio` UDP, no new dependency); no answer in ~2 s (multicast blocked / AP isolation) ⇒ existing `OFFLINE` semantics, no new error code. Omitted `url` stays `NO_CONFIG`. `schema_version` stays 1. |
+| mDNS discovery (map #36, #32; map 27 #162) | BB-B2, BB-B1, BB-R19 | Additive LAN discovery. Bridge advertises `_texure._tcp.local.` port 8765 with TXT `version=0.1.0` + `appId=<debugApplicationId>` via platform `NsdManager`, unregistered on shutdown; registration failure or denied `NEARBY_WIFI_DEVICES` is logged and non-fatal (on API 36+ `ACCESS_LOCAL_NETWORK` denial, mDNS is skipped and bridge refuses on loopback with `403 LAN_PERMISSION_DENIED`). Server with resolved `url="auto"` resolves it to `http://<discovered-host>:8765`; no answer in ~2 s fails over to `reverse_ws` if connected or preserves an explicit `OFFLINE` diagnostic naming mDNS unavailability, manual URL (`TEXURE_URL`), and companion tunnel. Omitted `url` stays `NO_CONFIG`. `schema_version` stays 1. |
 
 ### 1.7 Workflow recording (map #6, ticket #23)
 
@@ -88,7 +88,7 @@ Legend: [S] decided in LLD grilling round 3, 2026-10-30.
 | Startup | BB-B1, BB-B2 | Server process starts for the MCP host regardless of device health. It does NOT fail fast on missing device. First connection attempt is lazy on first tool call. |
 | Missing config | BB-B1 | Any tool call responds with a `NO_CONFIG` error with exact fix hint (create file / set env). |
 | Device unreachable | BB-B2 | Tool call responds with `OFFLINE` + hint (same LAN? app running? fg service alive?). Reconnect with 1s-5s-15s backoff on WS. |
-| Config `url="auto"` discovery (map #36, #32) | BB-B1, BB-B2 | Resolved `url` exactly `"auto"` triggers mDNS discovery (see §1.6 row); success rewrites the URL to the discovered bridge, timeout ⇒ `OFFLINE`. Omitted `url` is unchanged (`NO_CONFIG`). |
+| Config `url="auto"` discovery (map #36, #32; map 27 #162) | BB-B1, BB-B2, BB-R19 | Resolved `url` exactly `"auto"` triggers mDNS discovery (see §1.6 row); success rewrites the URL to the discovered bridge, timeout falls back to connected `reverse_ws` or preserves `OFFLINE` diagnostic naming mDNS unavailability, manual URL (`TEXURE_URL`), and companion tunnel. Omitted `url` is unchanged (`NO_CONFIG`). |
 
 ### 2.2 Tools (6, frozen)
 
@@ -236,9 +236,9 @@ Rows below define the contract for MCP spec 2025-06-18 alignment: protocolVersio
 - Every behavior row above maps to a fixture or scenario to be authored in testing-architecture doc: FakeBridge scenarios `static_screen`, `stale_screen`, `slow_screen`, `auth_reject`, `human_win` (NEW: synthetic device id marker), `lock_screen`, `backgrounded`, Group R remote/gateway scenarios `reverse_ws_handshake`, `reverse_ws_auth_reject`, `reverse_ws_reconnect`, `gateway_proxy_tree`, `gateway_proxy_tap`, `gateway_error_propagation`, `shizuku_wake_keyguard`, `shizuku_cold_start`, `shizuku_pm_grant`, `shizuku_input_tap`, `pairing_qr`, `transport_fallback`, `tunnel_single_flight` (BB-R1..BB-R13), plus Map 25 tunnel hardening scenarios `tunnel_origin_auth_guard`, `tunnel_url_validation`, `tunnel_flood_bound` (BB-R14..BB-R16), plus MIUI battery-killer warning scenario `battery_warning` (BB-R17), plus Android 16 LNP permission-denied, mDNS-unavailable fallback, and device probe scenarios `lan_permission_denied`, `mdns_unavailable_fallback`, `lnp_device_probe` (BB-R18..BB-R20), plus Group N network scenarios `network_mock_response`, `network_history`, `network_mode_passthrough` (BB-N1..BB-N3), plus Group S state scenarios `state_reset`, `state_prefs`, `state_snapshots` (BB-S1..BB-S3), plus Group L log scenarios `logs_level_filter`, `logs_since_filter`, `logs_clear` (BB-L1..BB-L3), plus Group D deep-link and notification scenarios `deep_link_intent`, `notification_simulate`, `cross_package_intent` (BB-D1..BB-D3), plus Group X layout stress scenarios `font_scale_clipping`, `dark_mode_locale`, `config_stress_reset` (BB-X1..BB-X3), plus Group P MCP protocol scenarios `mcp_protocol_version`, `mcp_tools_metadata`, `mcp_structured_content`, `mcp_is_error` (BB-P1..BB-P4), plus Group E error taxonomy scenarios `node_checks`, `capture_failed`, `state_errors`, `notification_permissions` (BB-E1..BB-E4).
 - The spec as a whole is the input to the behavior-driven test matrix; breaking a row is a bug, not a choice.
 
-### 5.1 Error code to test-ID & fixture matrix (Map 23, #144)
+### 5.1 Error code to test-ID & fixture matrix (Map 23, #144; Map 27, #162)
 
-All 26 error codes (+ 1 non-error `WAIT_TIMEOUT` row) are defined in `docs/bridge-contract.md` and existing behavior rows above; no new behavior-spec feature rows are required.
+All 27 error codes (+ 1 non-error `WAIT_TIMEOUT` row) are defined in `docs/bridge-contract.md` and existing behavior rows above.
 
 | Code | Surface | HTTP | Scenario / Test ID | Fixture (`contract/fixtures/`) |
 |---|---|---|---|---|
@@ -268,6 +268,7 @@ All 26 error codes (+ 1 non-error `WAIT_TIMEOUT` row) are defined in `docs/bridg
 | `CROSS_PACKAGE_FORBIDDEN` | bridge | 400 | `BB-D3` (`cross_package_intent.json`, L2 `mcp-fake`) | `error_cross_package_forbidden.json` |
 | `ACTIVITY_NOT_FOUND` | bridge | 400 | `BB-D1` (`deep_link_intent.json`, L2 `mcp-fake`) | `error_activity_not_found.json` |
 | `NOTIFICATIONS_DISABLED` | bridge | 403 | `BB-E4` (`notification_permissions.json`, L2 `mcp-fake`) | `error_notifications_disabled.json` |
+| `LAN_PERMISSION_DENIED` | bridge | 403 | `BB-R18` (`lan_permission_denied.json`, L2 `mcp-fake` + `mcp-real`) | `error_lan_permission_denied.json` |
 | `WAIT_TIMEOUT` *(non-error)* | mcp | — | `BB-C2` (`slow_screen.json`, `mcp`) | — (`{ "ok": false, "last_rev": N }`) |
 
-Route-level `BAD_REQUEST` input-validation errors are documented per-route outside the 26-code `ErrorCode` freeze.
+Route-level `BAD_REQUEST` input-validation errors are documented per-route outside the 27-code `ErrorCode` freeze.

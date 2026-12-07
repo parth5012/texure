@@ -47,6 +47,20 @@ impl ResolutionFailure {
     pub fn one_line(&self) -> String {
         self.code.formatted_single_line(Some(&self.message))
     }
+
+    /// Returns true for absent-candidate placeholder failures (`reverse_ws`
+    /// disconnected, `tailscale` unconfigured, excluded transport) so an
+    /// earlier actionable diagnostic (such as mDNS unavailability) is not
+    /// overwritten when all transports fail.
+    pub(crate) fn is_absent_stub(&self) -> bool {
+        self.code == ErrorCode::Offline
+            && matches!(
+                self.message.as_str(),
+                "reverse_ws tunnel not connected"
+                    | "tailscale destination not configured"
+                    | "transport excluded after failure"
+            )
+    }
 }
 
 /// The resource a tool call uses after resolution.
@@ -112,21 +126,27 @@ where
 
     let mut last_failure = None;
     let mut no_config_failure = None;
+    let mut substantive_failure = None;
     for &transport in order {
         match probe(transport).await {
             Ok(resource) => return Ok(resource),
             Err(failure) => {
                 if failure.code == ErrorCode::NoConfig && no_config_failure.is_none() {
                     no_config_failure = Some(failure.clone());
+                } else if !failure.is_absent_stub() && substantive_failure.is_none() {
+                    substantive_failure = Some(failure.clone());
                 }
                 last_failure = Some(failure);
             }
         }
     }
 
-    Err(no_config_failure.or(last_failure).unwrap_or_else(|| {
-        ResolutionFailure::new(ErrorCode::Offline, "all transports unavailable")
-    }))
+    Err(no_config_failure
+        .or(substantive_failure)
+        .or(last_failure)
+        .unwrap_or_else(|| {
+            ResolutionFailure::new(ErrorCode::Offline, "all transports unavailable")
+        }))
 }
 
 /// Build the dial config for a Tailscale destination, if one is configured.
@@ -196,18 +216,40 @@ pub async fn resolve_transport(
     custom_config_path: Option<&Path>,
     profile_override: Option<&str>,
 ) -> Result<SelectedTransport, ResolutionFailure> {
-    resolve_transport_excluding(tunnel, custom_config_path, profile_override, None).await
+    resolve_transport_excluding_with_kind(tunnel, custom_config_path, profile_override, None)
+        .await
+        .map(|(selected, _)| selected)
 }
 
 /// Same as [`resolve_transport`], but skips one transport. Used after a tunnel
-/// transport failure so the next configured candidate actually gets tried
-/// (`transport_order.json` `fallback_on`: tunnel_unreachable / heartbeat_timeout).
+/// or direct LAN transport failure so the next configured candidate gets tried.
 pub async fn resolve_transport_excluding(
     tunnel: Option<&TunnelHandle>,
     custom_config_path: Option<&Path>,
     profile_override: Option<&str>,
     exclude: Option<Transport>,
 ) -> Result<SelectedTransport, ResolutionFailure> {
+    resolve_transport_excluding_with_kind(tunnel, custom_config_path, profile_override, exclude)
+        .await
+        .map(|(selected, _)| selected)
+}
+
+/// Internal variant returning both the selected transport resource and its
+/// [`Transport`] kind so call-time failover excludes the exact failing candidate.
+pub(crate) async fn resolve_transport_with_kind(
+    tunnel: Option<&TunnelHandle>,
+    custom_config_path: Option<&Path>,
+    profile_override: Option<&str>,
+) -> Result<(SelectedTransport, Transport), ResolutionFailure> {
+    resolve_transport_excluding_with_kind(tunnel, custom_config_path, profile_override, None).await
+}
+
+async fn resolve_transport_excluding_with_kind(
+    tunnel: Option<&TunnelHandle>,
+    custom_config_path: Option<&Path>,
+    profile_override: Option<&str>,
+    exclude: Option<Transport>,
+) -> Result<(SelectedTransport, Transport), ResolutionFailure> {
     let config = crate::config::read_config(custom_config_path);
     let order = parse_transport_order(&config.network.transport_order)?;
     let tailscale_ip = config.network.tailscale_ip.clone();
@@ -232,7 +274,7 @@ pub async fn resolve_transport_excluding(
             }
             match transport {
                 Transport::ReverseWs => match tunnel.filter(|handle| handle.is_connected()) {
-                    Some(handle) => Ok(SelectedTransport::ReverseWs(handle.clone())),
+                    Some(handle) => Ok((SelectedTransport::ReverseWs(handle.clone()), transport)),
                     None => Err(ResolutionFailure::new(
                         ErrorCode::Offline,
                         "reverse_ws tunnel not connected",
@@ -240,7 +282,7 @@ pub async fn resolve_transport_excluding(
                 },
                 Transport::LanDirect => {
                     let resolved = resolve_lan(path, profile).await?;
-                    Ok(SelectedTransport::Direct(client_for(resolved)?))
+                    Ok((SelectedTransport::Direct(client_for(resolved)?), transport))
                 }
                 Transport::Tailscale => {
                     let host = tailscale_ip
@@ -261,7 +303,7 @@ pub async fn resolve_transport_excluding(
                             ),
                         )
                     })?;
-                    Ok(SelectedTransport::Direct(client_for(target)?))
+                    Ok((SelectedTransport::Direct(client_for(target)?), transport))
                 }
             }
         }
@@ -508,5 +550,34 @@ mod tests {
             ))
             .expect_err("no device config");
         assert_eq!(err.code, ErrorCode::NoConfig);
+    }
+
+    #[tokio::test]
+    async fn resolve_with_preserves_substantive_lan_diagnostic_over_absent_tunnel_stub() {
+        let order = vec![
+            Transport::LanDirect,
+            Transport::ReverseWs,
+            Transport::Tailscale,
+        ];
+        let err = resolve_with(&order, |transport| async move {
+            match transport {
+                Transport::LanDirect => Err::<Transport, _>(ResolutionFailure::new(
+                    ErrorCode::Offline,
+                    "mDNS discovery unavailable; set manual URL via TEXURE_URL or use reverse_ws",
+                )),
+                Transport::ReverseWs => Err(ResolutionFailure::new(
+                    ErrorCode::Offline,
+                    "reverse_ws tunnel not connected",
+                )),
+                Transport::Tailscale => Err(ResolutionFailure::new(
+                    ErrorCode::Offline,
+                    "tailscale destination not configured",
+                )),
+            }
+        })
+        .await
+        .expect_err("all transports failed");
+        assert_eq!(err.code, ErrorCode::Offline);
+        assert!(err.message.contains("mDNS discovery unavailable"));
     }
 }

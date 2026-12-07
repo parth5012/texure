@@ -312,6 +312,26 @@ export const StatusDashboard: React.FC = () => {
         />
       )}
 
+      {state.lanPermissionDenied && (
+        <div
+          id="lan-permission-denied-banner"
+          data-testid="lan-permission-denied-banner"
+          role="alert"
+          className="rounded-2xl border border-rose-300/80 dark:border-rose-700/60 bg-rose-50/90 dark:bg-rose-950/50 p-4 flex items-start space-x-3 shadow-xs"
+        >
+          <ShieldAlert className="w-5 h-5 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" aria-hidden="true" />
+          <div className="space-y-1 text-xs text-rose-900 dark:text-rose-100">
+            <div className="font-semibold">
+              LAN_PERMISSION_DENIED — Local Network Permission Required
+            </div>
+            <p className="text-rose-800 dark:text-rose-200">
+              {state.lanPermissionHint ||
+                'grant ACCESS_LOCAL_NETWORK (Android 16+) or NEARBY_WIFI_DEVICES (Android 13-15) in Settings, or use companion tunnel'}
+            </p>
+          </div>
+        </div>
+      )}
+
       {/* Grid of Status Cards with perfectly aligned headers and domain color encoding */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
         {/* Card 1: Shizuku Service Gateway (Domain: Indigo) */}

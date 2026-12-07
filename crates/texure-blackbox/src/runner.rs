@@ -1981,8 +1981,7 @@ async fn run_transport_resolve_probe(
                 return Err(e);
             }
 
-            let mut companion =
-                FakeCompanion::new(SocketAddr::from(([127, 0, 0, 1], tunnel_port)));
+            let mut companion = FakeCompanion::new(SocketAddr::from(([127, 0, 0, 1], tunnel_port)));
             let conn_res = companion.connect(VALID_TUNNEL_TOKEN, "companion").await;
             if let Err(e) = conn_res {
                 drop(client);
@@ -2078,8 +2077,7 @@ async fn run_transport_resolve_probe(
                 return Err(e);
             }
 
-            let mut companion =
-                FakeCompanion::new(SocketAddr::from(([127, 0, 0, 1], tunnel_port)));
+            let mut companion = FakeCompanion::new(SocketAddr::from(([127, 0, 0, 1], tunnel_port)));
             if let Err(e) = companion.connect(VALID_TUNNEL_TOKEN, "companion").await {
                 denied_task.abort();
                 drop(client);

@@ -20,7 +20,12 @@ enum class BridgeError(val message: String, val hint: String, val httpStatus: In
     RECORDING_IDLE("/recording/stop with no active session", "start with POST /recording/start first", 400),
     HUMAN_STEERING("human touch mid-action", "re-plan signal: device_tree then continue", 409),
     BRIDGE_STOPPED("user stopped bridge mid-action", "restart service via overlay, reconnect", 503),
-    PORT_IN_USE("bind conflict on fixed port", "free the occupier; service stays stopped", 500);
+    PORT_IN_USE("bind conflict on fixed port", "free the occupier; service stays stopped", 500),
+    LAN_PERMISSION_DENIED(
+        "local network permission denied (ACCESS_LOCAL_NETWORK / NEARBY_WIFI_DEVICES)",
+        "grant ACCESS_LOCAL_NETWORK (Android 16+) or NEARBY_WIFI_DEVICES (Android 13-15) in Settings, or use companion tunnel",
+        403
+    );
 
     fun toJson(): JSONObject {
         return JSONObject().apply {

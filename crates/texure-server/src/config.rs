@@ -73,7 +73,14 @@ pub async fn load_resolved_config_async(
             Some(service) => {
                 resolved.url = service.resolved_url();
             }
-            None => return Err((ErrorCode::Offline, None)),
+            None => {
+                return Err((
+                    ErrorCode::Offline,
+                    Some(
+                        "mDNS discovery unavailable (Android 16 LNP or multicast blocked); set manual URL via TEXURE_URL=http://<phone-ip>:8765 or use the reverse_ws companion tunnel (--enable-tunnel)".to_string(),
+                    ),
+                ));
+            }
         }
     }
     Ok(resolved)
@@ -119,7 +126,13 @@ mod tests {
 
         std::env::remove_var("TEXURE_URL");
         std::env::remove_var("TEXURE_TOKEN");
-        assert_eq!(res.map_err(|(c, _)| c), Err(ErrorCode::Offline));
+        let (code, msg) = res.expect_err("auto without responder should fail");
+        assert_eq!(code, ErrorCode::Offline);
+        let msg = msg.expect("mDNS unavailable diagnostic should be present");
+        let lower = msg.to_ascii_lowercase();
+        assert!(lower.contains("mdns"), "{msg}");
+        assert!(lower.contains("texure_url"), "{msg}");
+        assert!(lower.contains("reverse_ws"), "{msg}");
     }
 
     #[test]
