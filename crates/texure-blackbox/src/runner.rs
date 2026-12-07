@@ -1989,9 +1989,15 @@ async fn query_companion_device_state(
             }
         };
 
-        let mut ws = tokio_tungstenite::accept_async(stream)
-            .await
-            .map_err(|e| format!("WS handshake failed in device_state_probe: {e}"))?;
+        let mut ws = tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio_tungstenite::accept_async(stream),
+        )
+        .await
+        .map_err(|_| {
+            "FEATURE_ABSENT: companion did not complete WS handshake within timeout".to_string()
+        })?
+        .map_err(|e| format!("WS handshake failed in device_state_probe: {e}"))?;
 
         let registered = tokio::time::timeout(Duration::from_secs(2), async {
             while let Some(msg_res) = ws.next().await {

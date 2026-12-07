@@ -24,7 +24,15 @@ interface CompanionContextType {
   dismissBatteryWarning: () => void;
 }
 
-const normalizeState = (s: DeviceState): DeviceState => ({
+const isBatteryWarningActive = (s: Pick<DeviceState, 'appStatus' | 'batteryWarning'>): boolean =>
+  s.appStatus === 'STOPPED' || s.batteryWarning === true;
+
+type RawDeviceState = DeviceState & {
+  battery_warning?: boolean;
+  battery_warning_reason?: string;
+};
+
+const normalizeState = (s: RawDeviceState): DeviceState => ({
   ...s,
   vitals: {
     batteryPercent: s?.vitals?.batteryPercent ?? 100,
@@ -32,8 +40,8 @@ const normalizeState = (s: DeviceState): DeviceState => ({
     networkType: s?.vitals?.networkType ?? 'WIFI',
     latencyMs: s?.vitals?.latencyMs ?? 0,
   },
-  batteryWarning: s?.batteryWarning ?? false,
-  batteryWarningReason: s?.batteryWarningReason,
+  batteryWarning: s?.batteryWarning ?? s?.battery_warning ?? false,
+  batteryWarningReason: s?.batteryWarningReason ?? s?.battery_warning_reason,
 });
 
 const defaultState: DeviceState = {
@@ -59,13 +67,15 @@ export const CompanionProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [batteryWarningDismissed, setBatteryWarningDismissed] = useState<boolean>(false);
   const isBrowserMock = !isTauri();
 
-  const batteryWarningActive = state.appStatus === 'STOPPED' || state.batteryWarning === true;
+  const batteryWarningActive = isBatteryWarningActive(state);
 
-  useEffect(() => {
-    if (!batteryWarningActive) {
+  const applyDeviceState = useCallback((raw: RawDeviceState) => {
+    const normalized = normalizeState(raw);
+    if (!isBatteryWarningActive(normalized)) {
       setBatteryWarningDismissed(false);
     }
-  }, [batteryWarningActive]);
+    setState(normalized);
+  }, []);
 
   const dismissBatteryWarning = useCallback(() => {
     setBatteryWarningDismissed(true);
@@ -73,12 +83,12 @@ export const CompanionProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   const refreshState = useCallback(async () => {
     try {
-      const devState = await invokeCommand<DeviceState>('get_device_state');
-      setState(normalizeState(devState));
+      const devState = await invokeCommand<RawDeviceState>('get_device_state');
+      applyDeviceState(devState);
     } catch (err) {
       console.error('Failed to get device state:', err);
     }
-  }, []);
+  }, [applyDeviceState]);
 
   const refreshLogs = useCallback(async () => {
     try {
@@ -93,9 +103,17 @@ export const CompanionProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     refreshState();
     refreshLogs();
 
-    const unlistenState = listenEvent<DeviceState>('device_state_changed', (updatedState) => {
-      setState(normalizeState(updatedState));
+    const unlistenState = listenEvent<RawDeviceState>('device_state_changed', (updatedState) => {
+      applyDeviceState(updatedState);
     });
+
+    const unlistenTunnelState = isTauri()
+      ? listenEvent('tunnel_state_changed', () => {
+          refreshState();
+        })
+      : () => {};
+
+    const pollId = isTauri() ? setInterval(refreshState, 5000) : null;
 
     const unlistenLog = listenEvent<LogEntry>('tauri://event/log', (entry) => {
       setLogs((prev) => [...prev.slice(-499), entry]);
@@ -107,10 +125,12 @@ export const CompanionProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
     return () => {
       unlistenState();
+      unlistenTunnelState();
+      if (pollId !== null) clearInterval(pollId);
       unlistenLog();
       unlistenClear();
     };
-  }, [refreshState, refreshLogs]);
+  }, [refreshState, refreshLogs, applyDeviceState]);
 
   const pairDevice = useCallback(async (config: PairingConfig) => {
     try {
