@@ -34,6 +34,9 @@ class BridgeService : Service() {
     private var currentPort = DEFAULT_PORT
     private var isPortInUse = false
     private var mdnsRegistration: MdnsAdvertiser.Registration? = null
+    @Volatile
+    private var lanPermissionStatus: LanPermissionChecker.LanPermissionStatus =
+        LanPermissionChecker.LanPermissionStatus.Granted
 
     inner class LocalBinder : Binder() {
         fun getService(): BridgeService = this@BridgeService
@@ -70,6 +73,13 @@ class BridgeService : Service() {
         lr.start()
 
         activeActivity = activity ?: activeActivity
+        val permStatus = LanPermissionChecker.check(this)
+        lanPermissionStatus = permStatus
+        val bindHost = if (permStatus is LanPermissionChecker.LanPermissionStatus.LanBlocked) {
+            "127.0.0.1"
+        } else {
+            null
+        }
 
         val newServer = BridgeServer(
             context = this,
@@ -77,15 +87,38 @@ class BridgeService : Service() {
             tokenManager = tm,
             activityProvider = { activeActivity },
             crashHandler = ch,
-            logcatReader = lr
+            logcatReader = lr,
+            hostname = bindHost
         )
 
         try {
             newServer.start(NanoHTTPD.SOCKET_READ_TIMEOUT, false)
             server = newServer
             isPortInUse = false
-            registerMdns()
-            updateNotification("Bridge running on port $currentPort (@IDLE)")
+            when (permStatus) {
+                is LanPermissionChecker.LanPermissionStatus.LanBlocked -> {
+                    android.util.Log.w(
+                        "TexureBridge",
+                        "${BridgeError.LAN_PERMISSION_DENIED.name}: ${permStatus.permission} denied; bound loopback 127.0.0.1 only and skipped mDNS"
+                    )
+                    updateNotification(
+                        "Error: ${BridgeError.LAN_PERMISSION_DENIED.name} — grant ${permStatus.permission}"
+                    )
+                }
+                is LanPermissionChecker.LanPermissionStatus.MdnsDenied -> {
+                    android.util.Log.w(
+                        "TexureBridge",
+                        "${permStatus.permission} denied; skipping mDNS registration (static IP LAN remains active)"
+                    )
+                    updateNotification(
+                        "Bridge on port $currentPort (mDNS disabled: grant ${permStatus.permission})"
+                    )
+                }
+                is LanPermissionChecker.LanPermissionStatus.Granted -> {
+                    registerMdns()
+                    updateNotification("Bridge running on port $currentPort (@IDLE)")
+                }
+            }
             android.util.Log.i("TexureBridge", "Pairing token: ${tm.getToken()} (port $currentPort)")
         } catch (e: IOException) {
             // Bind conflict -> stop immediately and surface PORT_IN_USE
@@ -104,6 +137,16 @@ class BridgeService : Service() {
         server?.stop()
         server = null
     }
+
+    fun restartForPermissionChange(activity: Activity? = null) {
+        val currentStatus = LanPermissionChecker.check(this)
+        if (currentStatus != lanPermissionStatus || server == null) {
+            stopBridge()
+            startBridgeServer(activity ?: activeActivity)
+        }
+    }
+
+    fun getLanPermissionStatus(): LanPermissionChecker.LanPermissionStatus = lanPermissionStatus
 
     // mDNS LAN discovery (map #36, #32): advertise _texure._tcp.local. after
     // the HTTP server is up; cleanly unregister on shutdown. Guarded so a

@@ -586,7 +586,7 @@ pub fn get_all_tests() -> Vec<TestDef> {
             scenario_file: "lan_permission_denied.json".to_string(),
             target: "mcp-fake".to_string(),
             is_device: false,
-            write_first: true,
+            write_first: false,
         },
         TestDef {
             id: "BB-R19".to_string(),
@@ -594,7 +594,7 @@ pub fn get_all_tests() -> Vec<TestDef> {
             scenario_file: "mdns_unavailable_fallback.json".to_string(),
             target: "mcp-tunnel".to_string(),
             is_device: false,
-            write_first: true,
+            write_first: false,
         },
         TestDef {
             id: "BB-R20".to_string(),
@@ -602,7 +602,7 @@ pub fn get_all_tests() -> Vec<TestDef> {
             scenario_file: "lnp_device_probe.json".to_string(),
             target: "device".to_string(),
             is_device: true,
-            write_first: true,
+            write_first: false,
         },
         // Group N: in-app network mocking & inspection (map 14 #69)
         TestDef {

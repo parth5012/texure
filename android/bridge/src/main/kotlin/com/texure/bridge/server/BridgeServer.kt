@@ -20,6 +20,7 @@ import com.texure.bridge.model.BridgeError
 import com.texure.bridge.model.BridgeState
 import com.texure.bridge.model.Key
 import com.texure.bridge.recording.RecordingController
+import com.texure.bridge.service.LanPermissionChecker
 import com.texure.bridge.storage.BridgeTokenManager
 import com.texure.bridge.tree.BridgeTreeExtractor
 import com.texure.bridge.worker.BridgeWorker
@@ -54,8 +55,12 @@ class BridgeServer(
     val stateDb: BridgeStateDb = BridgeStateDb(context),
     val stateSnapshot: BridgeStateSnapshot = BridgeStateSnapshot(context),
     val logcatReader: BridgeLogcatReader = BridgeLogcatReader(),
-    configStress: BridgeConfigStress? = null
-) : NanoWSD(port) {
+    configStress: BridgeConfigStress? = null,
+    hostname: String? = null,
+    private val lanPermissionCheck: () -> LanPermissionChecker.LanPermissionStatus = {
+        LanPermissionChecker.check(context)
+    }
+) : NanoWSD(hostname, port) {
 
     init {
         logcatReader.onErrorLogged = { entry ->
@@ -99,6 +104,14 @@ class BridgeServer(
                     closeConnection(true)
                 }
             }
+            if (lanPermissionCheck() is LanPermissionChecker.LanPermissionStatus.LanBlocked) {
+                return jsonResponse(
+                    Response.Status.FORBIDDEN,
+                    BridgeError.LAN_PERMISSION_DENIED.toJson()
+                ).apply {
+                    closeConnection(true)
+                }
+            }
             return if (method == Method.GET && uri == "/ws") {
                 super.serve(session)
             } else {
@@ -127,6 +140,11 @@ class BridgeServer(
         val authHeader = session.headers["authorization"]
         if (!tokenManager.validateToken(authHeader)) {
             return jsonResponse(Response.Status.UNAUTHORIZED, BridgeError.AUTH_FAILED.toJson())
+        }
+
+        // 1b. Android 16+ Local Network Protection refusal on loopback-bound bridge
+        if (lanPermissionCheck() is LanPermissionChecker.LanPermissionStatus.LanBlocked) {
+            return jsonResponse(Response.Status.FORBIDDEN, BridgeError.LAN_PERMISSION_DENIED.toJson())
         }
 
         // 2. Concurrency: single-flight lock. Workflow recording control routes are

@@ -1,0 +1,7 @@
+{
+  "error": {
+    "code": "LAN_PERMISSION_DENIED",
+    "message": "local network permission denied (ACCESS_LOCAL_NETWORK / NEARBY_WIFI_DEVICES)",
+    "hint": "grant ACCESS_LOCAL_NETWORK (Android 16+) or NEARBY_WIFI_DEVICES (Android 13-15) in Settings, or use companion tunnel"
+  }
+}

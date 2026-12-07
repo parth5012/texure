@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;
 
-/// The 26 frozen error codes from docs/bridge-contract.md §Error shape.
+/// The 27 frozen error codes from docs/bridge-contract.md §Error shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ErrorCode {
@@ -32,11 +32,12 @@ pub enum ErrorCode {
     CrossPackageForbidden,
     ActivityNotFound,
     NotificationsDisabled,
+    LanPermissionDenied,
 }
 
 impl ErrorCode {
-    /// All 26 frozen error codes in specification order.
-    pub const ALL: [ErrorCode; 26] = [
+    /// All 27 frozen error codes in specification order.
+    pub const ALL: [ErrorCode; 27] = [
         ErrorCode::NoConfig,
         ErrorCode::Offline,
         ErrorCode::AuthFailed,
@@ -63,6 +64,7 @@ impl ErrorCode {
         ErrorCode::CrossPackageForbidden,
         ErrorCode::ActivityNotFound,
         ErrorCode::NotificationsDisabled,
+        ErrorCode::LanPermissionDenied,
     ];
 
     /// String identifier for the error code (uppercase snake case).
@@ -94,6 +96,7 @@ impl ErrorCode {
             Self::CrossPackageForbidden => "CROSS_PACKAGE_FORBIDDEN",
             Self::ActivityNotFound => "ACTIVITY_NOT_FOUND",
             Self::NotificationsDisabled => "NOTIFICATIONS_DISABLED",
+            Self::LanPermissionDenied => "LAN_PERMISSION_DENIED",
         }
     }
 
@@ -126,6 +129,7 @@ impl ErrorCode {
             Self::CrossPackageForbidden => "intents must target own package (Guardrail G6)",
             Self::ActivityNotFound => "verify activity filter or URI scheme",
             Self::NotificationsDisabled => "grant POST_NOTIFICATIONS runtime permission",
+            Self::LanPermissionDenied => "grant ACCESS_LOCAL_NETWORK (Android 16+) or NEARBY_WIFI_DEVICES (Android 13-15) in Settings, or use companion tunnel",
         }
     }
 
@@ -158,6 +162,9 @@ impl ErrorCode {
             Self::CrossPackageForbidden => "target package is foreign / cross-package",
             Self::ActivityNotFound => "intent could not resolve to any activity in target package",
             Self::NotificationsDisabled => "app notification permission denied or disabled",
+            Self::LanPermissionDenied => {
+                "local network permission denied (ACCESS_LOCAL_NETWORK / NEARBY_WIFI_DEVICES)"
+            }
         }
     }
 
@@ -270,8 +277,8 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn test_all_26_error_codes_roundtrip() {
-        assert_eq!(ErrorCode::ALL.len(), 26);
+    fn test_all_27_error_codes_roundtrip() {
+        assert_eq!(ErrorCode::ALL.len(), 27);
         let mut seen = HashSet::new();
         for code in &ErrorCode::ALL {
             assert!(seen.insert(code.as_str()), "duplicate code: {code}");
@@ -303,7 +310,7 @@ mod tests {
     }
 
     #[test]
-    fn test_all_25_error_fixtures_deserialize() {
+    fn test_all_26_error_fixtures_deserialize() {
         let fixtures_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contract/fixtures");
         let mut fixture_paths: Vec<_> = std::fs::read_dir(&fixtures_dir)
             .expect("read contract/fixtures")
@@ -321,8 +328,8 @@ mod tests {
 
         assert_eq!(
             fixture_paths.len(),
-            25,
-            "expected 25 error_*.json fixtures, found {}",
+            26,
+            "expected 26 error_*.json fixtures, found {}",
             fixture_paths.len()
         );
 
@@ -395,8 +402,8 @@ mod tests {
             seen_codes.insert(envelope.error.code);
         }
 
-        // All 26 error codes except device-only PORT_IN_USE have a fixture.
-        assert_eq!(seen_codes.len(), 25);
+        // All 27 error codes except device-only PORT_IN_USE have a fixture.
+        assert_eq!(seen_codes.len(), 26);
         assert!(!seen_codes.contains(&ErrorCode::PortInUse));
     }
 }

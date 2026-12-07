@@ -30,6 +30,8 @@ const isBatteryWarningActive = (s: Pick<DeviceState, 'appStatus' | 'batteryWarni
 type RawDeviceState = DeviceState & {
   battery_warning?: boolean;
   battery_warning_reason?: string;
+  lan_permission_denied?: boolean;
+  lan_permission_hint?: string;
 };
 
 const normalizeState = (s: RawDeviceState): DeviceState => ({
@@ -42,6 +44,8 @@ const normalizeState = (s: RawDeviceState): DeviceState => ({
   },
   batteryWarning: s?.batteryWarning ?? s?.battery_warning ?? false,
   batteryWarningReason: s?.batteryWarningReason ?? s?.battery_warning_reason,
+  lanPermissionDenied: s?.lanPermissionDenied ?? s?.lan_permission_denied ?? false,
+  lanPermissionHint: s?.lanPermissionHint ?? s?.lan_permission_hint,
 });
 
 const defaultState: DeviceState = {
@@ -57,6 +61,7 @@ const defaultState: DeviceState = {
   pairing: null,
   paired: false,
   batteryWarning: false,
+  lanPermissionDenied: false,
 };
 
 const CompanionContext = createContext<CompanionContextType | null>(null);

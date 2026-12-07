@@ -1,4 +1,4 @@
-use crate::proxy::ProxyRouter;
+use crate::proxy::{ProxyRouter, TargetProbe};
 use crate::tunnel::{ReverseTunnel, TunnelConfig, TunnelHandle, TunnelState};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -81,6 +81,9 @@ pub struct DeviceStateResponse {
     pub battery_warning: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub battery_warning_reason: Option<String>,
+    pub lan_permission_denied: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lan_permission_hint: Option<String>,
 }
 
 /// Streaming event forwarded to frontend.
@@ -302,7 +305,12 @@ pub async fn get_target_status_impl(state: &AppState) -> Result<TargetStatusResp
 pub async fn get_device_state_impl(state: &AppState) -> Result<DeviceStateResponse, String> {
     let tunnel_status = get_tunnel_status_impl(state).await?;
     let router = state.proxy_router.lock().await.clone();
-    let responsive = router.check_target_status().await;
+    let probe = router.probe_target_status().await;
+    let responsive = !matches!(probe, TargetProbe::Stopped);
+    let (lan_permission_denied, lan_permission_hint) = match probe {
+        TargetProbe::LanPermissionDenied { hint, .. } => (true, Some(hint)),
+        _ => (false, None),
+    };
     let pairing = state.last_pairing.lock().await.clone();
     let paired = pairing.is_some();
 
@@ -328,6 +336,8 @@ pub async fn get_device_state_impl(state: &AppState) -> Result<DeviceStateRespon
         } else {
             Some("fgs_stopped".to_string())
         },
+        lan_permission_denied,
+        lan_permission_hint,
     })
 }
 

@@ -7,8 +7,10 @@ import android.content.Intent
 import android.content.ServiceConnection
 import android.graphics.Color
 import android.graphics.Typeface
+import android.net.Uri
 import android.os.Build
 import android.os.IBinder
+import android.provider.Settings
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -20,8 +22,10 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.graphics.Bitmap
 import com.texure.bridge.crash.BridgeCrashHandler
+import com.texure.bridge.model.BridgeError
 import com.texure.bridge.qr.QrCode
 import com.texure.bridge.service.BridgeService
+import com.texure.bridge.service.LanPermissionChecker
 import com.texure.bridge.storage.BridgeTokenManager
 import java.lang.ref.WeakReference
 
@@ -33,10 +37,12 @@ class BridgeOverlay(
 
     private var overlayContainer: LinearLayout? = null
     private var infoText: TextView? = null
+    private var permissionText: TextView? = null
     private var crashText: TextView? = null
     private var qrImageView: ImageView? = null
     private var startStopBtn: Button? = null
     private var recordBtn: Button? = null
+    private var grantPermBtn: Button? = null
     private var showQr = false
     private var bridgeService: BridgeService? = null
     private var isBound = false
@@ -103,6 +109,14 @@ class BridgeOverlay(
         }
         container.addView(infoText)
 
+        permissionText = TextView(act).apply {
+            setTextColor(Color.parseColor("#FFB74D"))
+            textSize = 11f
+            setPadding(0, 0, 0, 6)
+            visibility = View.GONE
+        }
+        container.addView(permissionText)
+
         crashText = TextView(act).apply {
             setTextColor(Color.parseColor("#FF5252"))
             textSize = 11f
@@ -166,6 +180,17 @@ class BridgeOverlay(
         recordBtn = recBtn
         buttonBar.addView(recBtn)
 
+        val permBtn = Button(act).apply {
+            text = "Grant LAN Perm"
+            textSize = 11f
+            visibility = View.GONE
+            setOnClickListener {
+                handleGrantLanPermission(act)
+            }
+        }
+        grantPermBtn = permBtn
+        buttonBar.addView(permBtn)
+
         val qrBtn = Button(act).apply {
             text = "Show QR"
             textSize = 11f
@@ -197,7 +222,57 @@ class BridgeOverlay(
         decorView.addView(container)
         overlayContainer = container
 
+        maybePromptLanPermissionOnce(act)
         startForegroundService()
+        updateDisplay()
+    }
+
+    private fun maybePromptLanPermissionOnce(act: Activity) {
+        val perm = LanPermissionChecker.requiredPermissionForSdk() ?: return
+        if (LanPermissionChecker.check(act) is LanPermissionChecker.LanPermissionStatus.Granted) {
+            return
+        }
+        val prefs = act.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val key = "$PREF_PROMPTED_PREFIX$perm"
+        if (!prefs.getBoolean(key, false)) {
+            prefs.edit().putBoolean(key, true).apply()
+            runCatching {
+                act.requestPermissions(arrayOf(perm), REQUEST_CODE_LAN_PERMISSION)
+            }
+        }
+    }
+
+    private fun handleGrantLanPermission(act: Activity) {
+        val perm = LanPermissionChecker.requiredPermissionForSdk() ?: return
+        val prefs = act.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val key = "$PREF_PROMPTED_PREFIX$perm"
+        val shouldShowRationale = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
+            act.shouldShowRequestPermissionRationale(perm)
+        val alreadyPrompted = prefs.getBoolean(key, false)
+
+        if (!alreadyPrompted || shouldShowRationale) {
+            prefs.edit().putBoolean(key, true).apply()
+            runCatching {
+                act.requestPermissions(arrayOf(perm), REQUEST_CODE_LAN_PERMISSION)
+            }
+        } else {
+            runCatching {
+                val intent = Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.fromParts("package", act.packageName, null)
+                )
+                act.startActivity(intent)
+            }
+        }
+        refreshPermissionState()
+    }
+
+    fun refreshPermissionState() {
+        val act = activity ?: return
+        val currentStatus = LanPermissionChecker.check(act)
+        if (bridgeService != null && bridgeService?.getLanPermissionStatus() != currentStatus) {
+            bridgeService?.restartForPermissionChange(act)
+        }
         updateDisplay()
     }
 
@@ -239,8 +314,34 @@ class BridgeOverlay(
             " ● REC (${recordingController?.count() ?: 0} events)"
         } else ""
 
+        val permStatus = activity?.let { LanPermissionChecker.check(it) }
+            ?: bridgeService?.getLanPermissionStatus()
+            ?: LanPermissionChecker.LanPermissionStatus.Granted
+        when (permStatus) {
+            is LanPermissionChecker.LanPermissionStatus.LanBlocked -> {
+                permissionText?.visibility = View.VISIBLE
+                permissionText?.setTextColor(Color.parseColor("#FF5252"))
+                permissionText?.text =
+                    "${BridgeError.LAN_PERMISSION_DENIED.name}: ${BridgeError.LAN_PERMISSION_DENIED.message}\nHint: ${BridgeError.LAN_PERMISSION_DENIED.hint}"
+                grantPermBtn?.visibility = View.VISIBLE
+            }
+            is LanPermissionChecker.LanPermissionStatus.MdnsDenied -> {
+                permissionText?.visibility = View.VISIBLE
+                permissionText?.setTextColor(Color.parseColor("#FFB74D"))
+                permissionText?.text =
+                    "Warning: ${permStatus.permission} denied — mDNS disabled (static IP & loopback still active)"
+                grantPermBtn?.visibility = View.VISIBLE
+            }
+            is LanPermissionChecker.LanPermissionStatus.Granted -> {
+                permissionText?.visibility = View.GONE
+                grantPermBtn?.visibility = View.GONE
+            }
+        }
+
         val statusText = if (portConflict) {
             "Status: PORT_IN_USE (8765 occupied)\nToken: $token"
+        } else if (permStatus is LanPermissionChecker.LanPermissionStatus.LanBlocked && running) {
+            "URL: http://127.0.0.1:8765 (Loopback only — ${BridgeError.LAN_PERMISSION_DENIED.name})\nToken: $token\nState: @$state"
         } else if (running) {
             "URL: http://$ip:8765\nToken: $token\nState: @$state$recordingStatus"
         } else {
@@ -301,6 +402,10 @@ class BridgeOverlay(
     }
 
     companion object {
+        const val REQUEST_CODE_LAN_PERMISSION = 8765
+        private const val PREFS_NAME = "texure_bridge_prefs"
+        private const val PREF_PROMPTED_PREFIX = "lan_perm_prompted_"
+
         /**
          * Instantiates and attaches a [BridgeOverlay] to the specified [activity].
          */

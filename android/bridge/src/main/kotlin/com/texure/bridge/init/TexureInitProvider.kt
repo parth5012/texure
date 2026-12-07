@@ -45,9 +45,12 @@ class TexureInitProvider : ContentProvider() {
 
             override fun onActivityResumed(activity: Activity) {
                 BridgeService.activeActivity = activity
-                if (!overlays.containsKey(activity)) {
+                val existing = overlays[activity]
+                if (existing == null) {
                     val overlay = BridgeOverlay.install(activity)
                     overlays[activity] = overlay
+                } else {
+                    existing.refreshPermissionState()
                 }
             }
 
