@@ -68,7 +68,10 @@ class BridgeService : Service() {
         return START_STICKY
     }
 
-    fun startBridgeServer(activity: Activity? = null) {
+    fun startBridgeServer(
+        activity: Activity? = null,
+        preserveRecordingOnFailure: Boolean = false
+    ) {
         if (server != null) return
 
         val tm = tokenManager ?: BridgeTokenManager(this).also { tokenManager = it }
@@ -113,7 +116,13 @@ class BridgeService : Service() {
                     )
                 }
                 is LanPermissionChecker.LanPermissionStatus.MdnsDenied -> {
-                    registerMdns()
+                    val mdnsWarnMsg = "Bridge on port $currentPort (mDNS disabled: grant ${permStatus.permission})"
+                    registerMdns {
+                        if (server != null) {
+                            mdnsRegistration = null
+                            updateNotification(mdnsWarnMsg)
+                        }
+                    }
                     if (mdnsRegistration != null) {
                         updateNotification("Bridge running on port $currentPort (@IDLE)")
                     } else {
@@ -121,9 +130,7 @@ class BridgeService : Service() {
                             "TexureBridge",
                             "${permStatus.permission} denied and mDNS registration unavailable (static IP LAN remains active)"
                         )
-                        updateNotification(
-                            "Bridge on port $currentPort (mDNS disabled: grant ${permStatus.permission})"
-                        )
+                        updateNotification(mdnsWarnMsg)
                     }
                 }
                 is LanPermissionChecker.LanPermissionStatus.Granted -> {
@@ -135,8 +142,8 @@ class BridgeService : Service() {
         } catch (e: IOException) {
             // Bind conflict -> stop immediately and surface PORT_IN_USE
             isPortInUse = true
-            try { newServer.stop() } catch (_: Exception) {}
-            stopBridge()
+            try { newServer.stop(preserveRecordingOnFailure) } catch (_: Exception) {}
+            stopBridge(preserveRecordingOnFailure)
             updateNotification("Error: ${BridgeError.PORT_IN_USE.name} on port $currentPort")
             stopSelf()
         }
@@ -154,7 +161,7 @@ class BridgeService : Service() {
         val currentStatus = LanPermissionChecker.check(this)
         if (server != null && currentStatus != lanPermissionStatus) {
             stopBridge(preserveRecording = true)
-            startBridgeServer(activity ?: activeActivity)
+            startBridgeServer(activity ?: activeActivity, preserveRecordingOnFailure = true)
         }
     }
 
@@ -163,10 +170,10 @@ class BridgeService : Service() {
     // mDNS LAN discovery (map #36, #32): advertise _texure._tcp.local. after
     // the HTTP server is up; cleanly unregister on shutdown. Guarded so a
     // missing NsdManager (Robolectric, some OEMs) never stops the bridge.
-    private fun registerMdns() {
+    private fun registerMdns(onFailure: ((Int) -> Unit)? = null) {
         if (mdnsRegistration != null) return
         mdnsRegistration = runCatching {
-            MdnsAdvertiser.register(this, packageName, currentPort)
+            MdnsAdvertiser.register(this, packageName, currentPort, onFailure)
         }.onFailure {
             android.util.Log.w("TexureBridge", "mDNS registration error: ${it.message}")
         }.getOrNull()

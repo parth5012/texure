@@ -38,4 +38,14 @@ class MdnsAdvertiserTest {
         assertEquals("0.1.0", String(info.attributes["version"]!!, Charsets.UTF_8))
         assertEquals("com.texure.sample", String(info.attributes["appId"]!!, Charsets.UTF_8))
     }
+
+    @Test
+    fun testBuildRegistrationListenerInvokesFailureCallback() {
+        var reportedCode: Int? = null
+        val listener = MdnsAdvertiser.buildRegistrationListener { code ->
+            reportedCode = code
+        }
+        listener.onRegistrationFailed(null, -4)
+        assertEquals(-4, reportedCode)
+    }
 }

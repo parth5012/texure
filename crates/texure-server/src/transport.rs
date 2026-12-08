@@ -231,26 +231,6 @@ pub async fn resolve_transport(
     .map(|(selected, _)| selected)
 }
 
-/// Same as [`resolve_transport`], but skips one transport. Used after a tunnel
-/// or direct LAN transport failure so the next configured candidate gets tried.
-pub async fn resolve_transport_excluding(
-    tunnel: Option<&TunnelHandle>,
-    custom_config_path: Option<&Path>,
-    profile_override: Option<&str>,
-    exclude: Option<Transport>,
-) -> Result<SelectedTransport, ResolutionFailure> {
-    let excluded: Vec<Transport> = exclude.into_iter().collect();
-    resolve_transport_excluding_any_with_kind(
-        tunnel,
-        custom_config_path,
-        profile_override,
-        &excluded,
-        None,
-    )
-    .await
-    .map(|(selected, _)| selected)
-}
-
 /// Internal variant returning both the selected transport resource and its
 /// [`Transport`] kind so call-time failover excludes every already-failed candidate.
 pub(crate) async fn resolve_transport_with_kind(
