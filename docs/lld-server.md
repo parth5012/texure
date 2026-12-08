@@ -70,12 +70,14 @@ timeout_secs = 15
 [network]
 transport_order = ["reverse_ws", "lan_direct", "tailscale"]
 tailscale_ip = "100.64.0.5"   # optional tailnet destination; skip when omitted
+mdns_enabled = true           # optional; set false to disable url="auto" mDNS UDP discovery
 ```
 
 The `[network]` table is optional. When omitted (or when `transport_order` is
 omitted inside it), resolution uses the default order
-`reverse_ws -> lan_direct -> tailscale`, preserving pre-#62 behavior. An
-unknown name in `transport_order` is a `NO_CONFIG` config error, not a silent
+`reverse_ws -> lan_direct -> tailscale`, preserving pre-#62 behavior. `mdns_enabled`
+defaults to `true` (set `false` to skip `224.0.0.251:5353` mDNS discovery for
+`url="auto"`). An unknown name in `transport_order` is a `NO_CONFIG` config error, not a silent
 skip. `tailscale` is only attempted when `tailscale_ip` is set; if every
 configured transport is unavailable the tool call returns `OFFLINE` (with
 `NO_CONFIG` preserved when no device config exists). No new error code.

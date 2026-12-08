@@ -979,22 +979,14 @@ mod tests {
                 }
             });
 
-            // 2. Closed port simulates unreachable Tailscale hop.
-            let dead_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind dead");
-            let dead_port = dead_listener.local_addr().expect("addr").port();
-            drop(dead_listener);
-
-            // 3. When all fallbacks fail (no tunnel, dead Tailscale), original LAN_PERMISSION_DENIED is preserved.
+            // 2. When all fallbacks fail (no tunnel, unreachable link-local Tailscale IP), original LAN_PERMISSION_DENIED is preserved.
             let cfg_path_fail = std::env::temp_dir().join(format!(
                 "texure-server-multihop-fail-{}.toml",
                 std::process::id()
             ));
             let cfg_fail = format!(
-                "url = \"http://127.0.0.1:{lan_port}\"\ntoken = \"tok\"\ntimeout_secs = 1\n\n[network]\ntransport_order = [\"lan_direct\", \"tailscale\", \"reverse_ws\"]\ntailscale_ip = \"127.0.0.1\"\n"
+                "url = \"http://127.0.0.1:{lan_port}\"\ntoken = \"tok\"\ntimeout_secs = 1\n\n[network]\ntransport_order = [\"lan_direct\", \"tailscale\", \"reverse_ws\"]\ntailscale_ip = \"169.254.254.254\"\n"
             );
-            // Note: Tailscale targets port 8765, which is also unreachable without a local bridge;
-            // verify original LAN_PERMISSION_DENIED wins over fallback OFFLINE.
-            let _ = dead_port;
             std::fs::write(&cfg_path_fail, cfg_fail).expect("write fail cfg");
 
             let server_no_tunnel = McpServer::new(Some(cfg_path_fail.clone()), None);

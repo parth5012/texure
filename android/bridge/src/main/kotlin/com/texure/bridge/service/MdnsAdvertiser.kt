@@ -48,35 +48,48 @@ object MdnsAdvertiser {
         val listener: NsdManager.RegistrationListener
     )
 
-    private val listener = object : NsdManager.RegistrationListener {
-        override fun onServiceRegistered(info: NsdServiceInfo?) {
-            Log.i("TexureBridge", "mDNS registered: ${info?.serviceName} ${info?.serviceType}:${info?.port}")
-        }
+    internal fun buildRegistrationListener(
+        onFailure: ((Int) -> Unit)? = null
+    ): NsdManager.RegistrationListener {
+        return object : NsdManager.RegistrationListener {
+            override fun onServiceRegistered(info: NsdServiceInfo?) {
+                Log.i("TexureBridge", "mDNS registered: ${info?.serviceName} ${info?.serviceType}:${info?.port}")
+            }
 
-        override fun onRegistrationFailed(info: NsdServiceInfo?, errorCode: Int) {
-            Log.w("TexureBridge", "mDNS registration failed (code $errorCode); static IP still works")
-        }
+            override fun onRegistrationFailed(info: NsdServiceInfo?, errorCode: Int) {
+                Log.w("TexureBridge", "mDNS registration failed (code $errorCode); static IP still works")
+                onFailure?.invoke(errorCode)
+            }
 
-        override fun onServiceUnregistered(info: NsdServiceInfo?) {
-            Log.i("TexureBridge", "mDNS unregistered: ${info?.serviceName}")
-        }
+            override fun onServiceUnregistered(info: NsdServiceInfo?) {
+                Log.i("TexureBridge", "mDNS unregistered: ${info?.serviceName}")
+            }
 
-        override fun onUnregistrationFailed(info: NsdServiceInfo?, errorCode: Int) {
-            Log.w("TexureBridge", "mDNS unregistration failed (code $errorCode)")
+            override fun onUnregistrationFailed(info: NsdServiceInfo?, errorCode: Int) {
+                Log.w("TexureBridge", "mDNS unregistration failed (code $errorCode)")
+            }
         }
     }
 
     /**
      * Register the service; returns null (and logs) when `NsdManager` is
      * unavailable or registration throws — the bridge keeps running.
+     * [onFailure] fires if Android rejects registration asynchronously via
+     * [NsdManager.RegistrationListener.onRegistrationFailed].
      */
-    fun register(context: Context, appId: String, port: Int = BRIDGE_PORT): Registration? {
+    fun register(
+        context: Context,
+        appId: String,
+        port: Int = BRIDGE_PORT,
+        onFailure: ((Int) -> Unit)? = null
+    ): Registration? {
         return runCatching {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) return null
             val nsd = context.getSystemService(Context.NSD_SERVICE) as? NsdManager ?: return null
             val info = buildServiceInfo(appId, port)
-            nsd.registerService(info, NsdManager.PROTOCOL_DNS_SD, listener)
-            Registration(info, listener)
+            val regListener = buildRegistrationListener(onFailure)
+            nsd.registerService(info, NsdManager.PROTOCOL_DNS_SD, regListener)
+            Registration(info, regListener)
         }.onFailure {
             Log.w("TexureBridge", "mDNS unavailable; continuing without discovery: ${it.message}")
         }.getOrNull()

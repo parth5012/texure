@@ -181,6 +181,18 @@ class LanPermissionCheckerTest {
         val rcAfter = controller.getRecordingController()
         assertSame(rcBefore, rcAfter)
         assertTrue(rcAfter!!.isRecording())
+
+        // Failed restart (port conflict during permission restart) also preserves active recording.
+        controller.stopBridge(preserveRecording = true)
+        val occupied = java.net.ServerSocket(8765)
+        try {
+            controller.startBridgeServer(activity, preserveRecordingOnFailure = true)
+            assertFalse(controller.isRunning())
+            assertTrue(controller.isPortConflict())
+            assertTrue("Expected active recording to survive failed restart", rcAfter.isRecording())
+        } finally {
+            occupied.close()
+        }
         rcAfter.stop()
 
         // Explicit Stop Service -> permission refresh must NOT auto-start a stopped bridge.
@@ -224,5 +236,87 @@ class LanPermissionCheckerTest {
         assertTrue("Expected visible Grant LAN Perm button", foundGrantButton)
         assertTrue("Expected visible NEARBY_WIFI_DEVICES warning text", foundWarningText)
         overlay.detach()
+    }
+
+    @Test
+    fun bridgeServer_companionProbeDoesNotStealSingleFlightLock_whileBlockedStillReturns403() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val tokenManager = BridgeTokenManager(activity)
+        tokenManager.saveToken("test-token-probe")
+
+        var blocked = false
+        val probeServer = BridgeServer(
+            context = activity,
+            port = 18766,
+            tokenManager = tokenManager,
+            activityProvider = { activity },
+            hostname = "127.0.0.1",
+            lanPermissionCheck = {
+                if (blocked) {
+                    LanPermissionChecker.LanPermissionStatus.LanBlocked(
+                        LanPermissionChecker.PERMISSION_ACCESS_LOCAL_NETWORK
+                    )
+                } else {
+                    LanPermissionChecker.LanPermissionStatus.Granted
+                }
+            }
+        )
+        server = probeServer
+        probeServer.start(NanoHTTPD.SOCKET_READ_TIMEOUT, false)
+
+        // 1. Granted: probe on loopback returns 200 {"ok":true,"probe":true} without taking lock.
+        val probe1 = (URL("http://127.0.0.1:18766/ui-tree").openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            setRequestProperty("Authorization", "Bearer test-token-probe")
+            setRequestProperty("X-Texure-Probe", "1")
+        }
+        assertEquals(200, probe1.responseCode)
+        val probeJson = JSONObject(probe1.inputStream.bufferedReader().readText())
+        assertTrue(probeJson.optBoolean("ok", false))
+        assertTrue(probeJson.optBoolean("probe", false))
+
+        // 2. Real MCP client with X-Texure-Client-Id acquires lock cleanly (NOT 409 BUSY).
+        val mcp1 = (URL("http://127.0.0.1:18766/ui-tree").openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            setRequestProperty("Authorization", "Bearer test-token-probe")
+            setRequestProperty("X-Texure-Transport", "companion-tunnel")
+            setRequestProperty("X-Texure-Client-Id", "mcp-client-1")
+        }
+        assertEquals(200, mcp1.responseCode)
+
+        // 3. Second MCP client still receives 409 BUSY (BB-B8 single-flight preserved).
+        val mcp2 = (URL("http://127.0.0.1:18766/ui-tree").openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            setRequestProperty("Authorization", "Bearer test-token-probe")
+            setRequestProperty("X-Texure-Client-Id", "mcp-client-2")
+        }
+        assertEquals(409, mcp2.responseCode)
+
+        // 4. Subsequent Companion poll probe succeeds without disturbing mcp-client-1 ownership.
+        val probe2 = (URL("http://127.0.0.1:18766/ui-tree").openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            setRequestProperty("Authorization", "Bearer test-token-probe")
+            setRequestProperty("X-Texure-Probe", "1")
+        }
+        assertEquals(200, probe2.responseCode)
+
+        val mcp1Again = (URL("http://127.0.0.1:18766/ui-tree").openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            setRequestProperty("Authorization", "Bearer test-token-probe")
+            setRequestProperty("X-Texure-Transport", "companion-tunnel")
+            setRequestProperty("X-Texure-Client-Id", "mcp-client-1")
+        }
+        assertEquals(200, mcp1Again.responseCode)
+
+        // 5. LanBlocked: probe (without companion-tunnel) still surfaces 403 LAN_PERMISSION_DENIED.
+        blocked = true
+        val blockedProbe = (URL("http://127.0.0.1:18766/ui-tree").openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            setRequestProperty("Authorization", "Bearer test-token-probe")
+            setRequestProperty("X-Texure-Probe", "1")
+        }
+        assertEquals(403, blockedProbe.responseCode)
+        val blockedErr = JSONObject(blockedProbe.errorStream.bufferedReader().readText()).getJSONObject("error")
+        assertEquals(BridgeError.LAN_PERMISSION_DENIED.name, blockedErr.getString("code"))
     }
 }

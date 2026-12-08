@@ -104,7 +104,9 @@ class BridgeServer(
                     closeConnection(true)
                 }
             }
-            if (lanPermissionCheck() is LanPermissionChecker.LanPermissionStatus.LanBlocked) {
+            if (lanPermissionCheck() is LanPermissionChecker.LanPermissionStatus.LanBlocked &&
+                !isCompanionLoopbackBypass(session)
+            ) {
                 return jsonResponse(
                     Response.Status.FORBIDDEN,
                     BridgeError.LAN_PERMISSION_DENIED.toJson()
@@ -149,6 +151,19 @@ class BridgeServer(
             !isCompanionLoopbackBypass(session)
         ) {
             return jsonResponse(Response.Status.FORBIDDEN, BridgeError.LAN_PERMISSION_DENIED.toJson())
+        }
+
+        // 1c. Companion responsiveness probes (`X-Texure-Probe: 1` on loopback `GET /ui-tree`)
+        // verify liveness and LAN-permission refusal above without acquiring or extending
+        // the single-flight lock or reading the UI tree.
+        if (isCompanionStatusProbe(session)) {
+            return jsonResponse(
+                Response.Status.OK,
+                JSONObject().apply {
+                    put("ok", true)
+                    put("probe", true)
+                }
+            )
         }
 
         // 2. Concurrency: single-flight lock. Workflow recording control routes are
@@ -1182,10 +1197,20 @@ class BridgeServer(
         return null
     }
 
-    private fun isCompanionLoopbackBypass(session: IHTTPSession): Boolean {
+    private fun isLoopbackRequest(session: IHTTPSession): Boolean {
         val remote = session.remoteIpAddress?.trim()
-        val isLoopback = remote == "127.0.0.1" || remote == "::1" || remote == "0:0:0:0:0:0:0:1"
-        return isLoopback && session.headers["x-texure-transport"] == "companion-tunnel"
+        return remote == "127.0.0.1" || remote == "::1" || remote == "0:0:0:0:0:0:0:1"
+    }
+
+    private fun isCompanionLoopbackBypass(session: IHTTPSession): Boolean {
+        return isLoopbackRequest(session) && session.headers["x-texure-transport"] == "companion-tunnel"
+    }
+
+    private fun isCompanionStatusProbe(session: IHTTPSession): Boolean {
+        return isLoopbackRequest(session) &&
+            session.method == Method.GET &&
+            session.uri == "/ui-tree" &&
+            session.headers["x-texure-probe"] == "1"
     }
 
     @Synchronized

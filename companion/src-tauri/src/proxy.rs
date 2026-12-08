@@ -96,7 +96,7 @@ impl ProxyRouter {
     /// Probe local bridge responsiveness and detect `403 LAN_PERMISSION_DENIED`.
     pub async fn probe_target_status(&self) -> TargetProbe {
         let url = format!("{}/ui-tree", self.target_base_url);
-        let mut req = self.client.get(&url);
+        let mut req = self.client.get(&url).header("X-Texure-Probe", "1");
         if let Some(ref tok) = self.auth_token {
             req = req.bearer_auth(tok);
         }
@@ -759,6 +759,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_proxy_forwards_companion_transport_and_client_id_headers() {
+        let probe_seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let dispatch_had_probe = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let probe_seen_srv = std::sync::Arc::clone(&probe_seen);
+        let dispatch_had_probe_srv = std::sync::Arc::clone(&dispatch_had_probe);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let task = tokio::spawn(async move {
@@ -772,40 +776,59 @@ mod tests {
                 let Ok((stream, _)) = listener.accept().await else {
                     break;
                 };
+                let probe_seen_req = std::sync::Arc::clone(&probe_seen_srv);
+                let dispatch_had_probe_req = std::sync::Arc::clone(&dispatch_had_probe_srv);
                 let io = TokioIo::new(stream);
-                let service = service_fn(|req: Request<hyper::body::Incoming>| async move {
-                    let via_companion = req
-                        .headers()
-                        .get("x-texure-transport")
-                        .and_then(|v| v.to_str().ok())
-                        == Some("companion-tunnel");
-                    let client_id = req
-                        .headers()
-                        .get("x-texure-client-id")
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or("");
-                    if via_companion {
-                        let body = json!({
-                            "rev": 7,
-                            "window": client_id,
-                            "nodes": []
-                        });
-                        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(
-                            serde_json::to_vec(&body).unwrap(),
-                        ))))
-                    } else {
-                        let body = json!({
-                            "error": {
-                                "code": "LAN_PERMISSION_DENIED",
-                                "message": ErrorCode::LanPermissionDenied.default_message(),
-                                "hint": ErrorCode::LanPermissionDenied.agent_hint(),
+                let service = service_fn(move |req: Request<hyper::body::Incoming>| {
+                    let probe_seen_req = std::sync::Arc::clone(&probe_seen_req);
+                    let dispatch_had_probe_req = std::sync::Arc::clone(&dispatch_had_probe_req);
+                    async move {
+                        let via_companion = req
+                            .headers()
+                            .get("x-texure-transport")
+                            .and_then(|v| v.to_str().ok())
+                            == Some("companion-tunnel");
+                        let is_probe = req
+                            .headers()
+                            .get("x-texure-probe")
+                            .and_then(|v| v.to_str().ok())
+                            == Some("1");
+                        let has_client_id = req.headers().contains_key("x-texure-client-id");
+                        let client_id = req
+                            .headers()
+                            .get("x-texure-client-id")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        if via_companion {
+                            if is_probe {
+                                dispatch_had_probe_req
+                                    .store(true, std::sync::atomic::Ordering::SeqCst);
                             }
-                        });
-                        let mut resp = Response::new(Full::new(Bytes::from(
-                            serde_json::to_vec(&body).unwrap(),
-                        )));
-                        *resp.status_mut() = StatusCode::FORBIDDEN;
-                        Ok::<_, Infallible>(resp)
+                            let body = json!({
+                                "rev": 7,
+                                "window": client_id,
+                                "nodes": []
+                            });
+                            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(
+                                serde_json::to_vec(&body).unwrap(),
+                            ))))
+                        } else {
+                            if is_probe && !has_client_id {
+                                probe_seen_req.store(true, std::sync::atomic::Ordering::SeqCst);
+                            }
+                            let body = json!({
+                                "error": {
+                                    "code": "LAN_PERMISSION_DENIED",
+                                    "message": ErrorCode::LanPermissionDenied.default_message(),
+                                    "hint": ErrorCode::LanPermissionDenied.agent_hint(),
+                                }
+                            });
+                            let mut resp = Response::new(Full::new(Bytes::from(
+                                serde_json::to_vec(&body).unwrap(),
+                            )));
+                            *resp.status_mut() = StatusCode::FORBIDDEN;
+                            Ok::<_, Infallible>(resp)
+                        }
                     }
                 });
                 let _ = hyper_util::server::conn::auto::Builder::new(
@@ -830,6 +853,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(state_res["payload"]["state"], "LAN_PERMISSION_DENIED");
+        assert!(probe_seen.load(std::sync::atomic::Ordering::SeqCst));
 
         let tree_req = json!({
             "v": 1,
@@ -846,6 +870,7 @@ mod tests {
         .unwrap();
         assert_eq!(tree_res["payload"]["rev"], 7);
         assert_eq!(tree_res["payload"]["window"], "mcp-owner-42");
+        assert!(!dispatch_had_probe.load(std::sync::atomic::Ordering::SeqCst));
         task.abort();
     }
 }

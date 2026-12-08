@@ -55,7 +55,7 @@ class BridgeOverlay(
             val binder = service as? BridgeService.LocalBinder
             bridgeService = binder?.getService()
             isBound = true
-            updateDisplay()
+            refreshPermissionState()
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -314,9 +314,7 @@ class BridgeOverlay(
             " ● REC (${recordingController?.count() ?: 0} events)"
         } else ""
 
-        val permStatus = activity?.let { LanPermissionChecker.check(it) }
-            ?: bridgeService?.getLanPermissionStatus()
-            ?: LanPermissionChecker.LanPermissionStatus.Granted
+        val permStatus = currentLanPermissionStatus()
         when (permStatus) {
             is LanPermissionChecker.LanPermissionStatus.LanBlocked -> {
                 permissionText?.visibility = View.VISIBLE
@@ -341,7 +339,7 @@ class BridgeOverlay(
         val statusText = if (portConflict) {
             "Status: PORT_IN_USE (8765 occupied)\nToken: $token"
         } else if (permStatus is LanPermissionChecker.LanPermissionStatus.LanBlocked && running) {
-            "URL: http://127.0.0.1:8765 (Loopback only — ${BridgeError.LAN_PERMISSION_DENIED.name})\nToken: $token\nState: @$state"
+            "URL: http://127.0.0.1:8765 (Loopback only — ${BridgeError.LAN_PERMISSION_DENIED.name})\nToken: $token\nState: @$state$recordingStatus"
         } else if (running) {
             "URL: http://$ip:8765\nToken: $token\nState: @$state$recordingStatus"
         } else {
@@ -363,8 +361,18 @@ class BridgeOverlay(
         }
     }
 
+    private fun currentLanPermissionStatus(): LanPermissionChecker.LanPermissionStatus {
+        return activity?.let { LanPermissionChecker.check(it) }
+            ?: bridgeService?.getLanPermissionStatus()
+            ?: LanPermissionChecker.LanPermissionStatus.Granted
+    }
+
     private fun updateQr() {
-        val ip = bridgeService?.getLocalIpAddress() ?: "127.0.0.1"
+        val ip = if (currentLanPermissionStatus() is LanPermissionChecker.LanPermissionStatus.LanBlocked) {
+            "127.0.0.1"
+        } else {
+            bridgeService?.getLocalIpAddress() ?: "127.0.0.1"
+        }
         val token = tokenManager.getToken()
         val payload = org.json.JSONObject().apply {
             put("url", "http://$ip:8765")
