@@ -36,6 +36,12 @@ class BridgeService : Service() {
 
     private var currentPort = DEFAULT_PORT
     private var isPortInUse = false
+
+    // Set when a failed restart (e.g. port conflict) preserved an active
+    // recording: stopSelf() then reaches onDestroy(), which must not clear
+    // the preserved session via a default non-preserving stopBridge().
+    @Volatile
+    private var preserveRecordingOnDestroy = false
     private val mdnsLock = Any()
     @Volatile
     private var mdnsRegistration: MdnsAdvertiser.Registration? = null
@@ -110,6 +116,7 @@ class BridgeService : Service() {
         try {
             newServer.start(NanoHTTPD.SOCKET_READ_TIMEOUT, false)
             server = newServer
+            preserveRecordingOnDestroy = false
             isPortInUse = false
             when (permStatus) {
                 is LanPermissionChecker.LanPermissionStatus.LanBlocked -> {
@@ -145,6 +152,9 @@ class BridgeService : Service() {
         } catch (e: IOException) {
             // Bind conflict -> stop immediately and surface PORT_IN_USE
             isPortInUse = true
+            if (preserveRecordingOnFailure && recordingController.isRecording()) {
+                preserveRecordingOnDestroy = true
+            }
             try { newServer.stop(preserveRecordingOnFailure) } catch (_: Exception) {}
             stopBridge(preserveRecordingOnFailure)
             updateNotification("Error: ${BridgeError.PORT_IN_USE.name} on port $currentPort")
@@ -306,7 +316,7 @@ class BridgeService : Service() {
     }
 
     override fun onDestroy() {
-        stopBridge()
+        stopBridge(preserveRecording = preserveRecordingOnDestroy)
         super.onDestroy()
     }
 
