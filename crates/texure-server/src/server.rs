@@ -35,24 +35,24 @@ static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
 /// across hosts/PID namespaces (two independent MCP servers would share
 /// bridge single-flight ownership instead of BUSY). A 128-bit CSPRNG suffix
 /// keeps instances distinct while the ID stays stable for the instance's
-/// lifetime, so direct<->tunnel failover preserves ownership. Falls back to
-/// pid+seq+time-nanos if the OS CSPRNG is unavailable.
+/// lifetime, so direct<->tunnel failover preserves ownership. If the OS
+/// CSPRNG is unavailable there is no safe fallback identity, so this fails
+/// fast instead of minting a guessable/colliding ID.
 fn new_client_id(seq: u64) -> String {
-    let pid = std::process::id();
     let mut entropy = [0u8; 16];
-    if getrandom::fill(&mut entropy).is_ok() {
-        let mut suffix = String::with_capacity(32);
-        for b in entropy {
-            suffix.push_str(&format!("{b:02x}"));
-        }
-        format!("texure-mcp-{pid}-{seq}-{suffix}")
-    } else {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        format!("texure-mcp-{pid}-{seq}-{nanos:x}")
+    let result = getrandom::fill(&mut entropy).ok();
+    client_id_from_entropy(seq, result)
+}
+
+fn client_id_from_entropy(seq: u64, entropy: Option<[u8; 16]>) -> String {
+    let entropy = entropy
+        .expect("OS CSPRNG unavailable: cannot mint a collision-resistant MCP client identity");
+    let pid = std::process::id();
+    let mut suffix = String::with_capacity(32);
+    for b in entropy {
+        suffix.push_str(&format!("{b:02x}"));
     }
+    format!("texure-mcp-{pid}-{seq}-{suffix}")
 }
 
 /// Stdio MCP server state.
@@ -683,6 +683,22 @@ mod tests {
             );
         }
         assert_eq!(a.client_id, a.client_id.clone());
+    }
+
+    #[test]
+    fn test_client_id_from_entropy_distinguishes_entropy_and_panics_without_it() {
+        // Same pid+seq, different entropy -> different identities (the
+        // cross-host/PID-namespace collision case).
+        let a = client_id_from_entropy(7, Some([0u8; 16]));
+        let b = client_id_from_entropy(7, Some([1u8; 16]));
+        assert_ne!(a, b);
+        assert_eq!(a, client_id_from_entropy(7, Some([0u8; 16])));
+    }
+
+    #[test]
+    #[should_panic(expected = "OS CSPRNG unavailable")]
+    fn test_client_id_from_entropy_panics_when_csprng_unavailable() {
+        let _ = client_id_from_entropy(7, None);
     }
 
     #[tokio::test]
