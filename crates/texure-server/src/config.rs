@@ -60,7 +60,7 @@ pub fn load_resolved_config(custom_path: Option<&Path>) -> Result<ResolvedDevice
 /// `TEXURE_PROFILE` env var (env takes precedence over the CLI flag, which
 /// takes precedence over `active_profile` in the file). Resolves `url="auto"`
 /// via mDNS. Returns `(ErrorCode, Option<message>)` so a missing named
-/// profile yields a clear error without a new error code (frozen 26).
+/// profile yields a clear error without a new error code (frozen 27).
 pub async fn load_resolved_config_async(
     custom_path: Option<&Path>,
     profile_override: Option<&str>,
