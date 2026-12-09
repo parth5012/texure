@@ -158,7 +158,16 @@ class BridgeService : Service() {
             try { newServer.stop(preserveRecordingOnFailure) } catch (_: Exception) {}
             stopBridge(preserveRecordingOnFailure)
             updateNotification("Error: ${BridgeError.PORT_IN_USE.name} on port $currentPort")
-            stopSelf()
+            // A preserved active recording must not be stranded by service
+            // destruction: stay foreground (error notification above) so the
+            // same instance/controller survives until an explicit stop.
+            // Cross-instance persistence after an explicit stop/destroy
+            // remains out of scope (RecordingController is in-memory).
+            val preserveActiveRecording =
+                preserveRecordingOnFailure && recordingController.isRecording()
+            if (!preserveActiveRecording) {
+                stopSelf()
+            }
         }
     }
 

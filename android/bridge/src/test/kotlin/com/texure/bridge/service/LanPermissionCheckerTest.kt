@@ -192,6 +192,10 @@ class LanPermissionCheckerTest {
             assertTrue(controller.isPortConflict())
             assertTrue("Expected active recording to survive failed restart", rcAfter.isRecording())
             assertSame(rcAfter, controller.getRecordingController())
+            assertFalse(
+                "Failed preserve-restart must not stopSelf() an active recording into destruction",
+                Shadows.shadowOf(controller).isStoppedBySelf
+            )
         } finally {
             occupied.close()
         }
