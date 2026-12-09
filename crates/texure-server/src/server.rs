@@ -40,7 +40,7 @@ static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
 /// fast instead of minting a guessable/colliding ID.
 fn new_client_id(seq: u64) -> String {
     let mut entropy = [0u8; 16];
-    let result = getrandom::fill(&mut entropy).ok();
+    let result = getrandom::fill(&mut entropy).ok().map(|()| entropy);
     client_id_from_entropy(seq, result)
 }
 
