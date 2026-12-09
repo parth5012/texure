@@ -302,13 +302,27 @@ impl BridgeClient {
         let code = match status {
             401 => ErrorCode::AuthFailed,
             403 => {
-                if msg_lower.contains("lan_permission_denied")
-                    || msg_lower.contains("access_local_network")
-                    || msg_lower.contains("nearby_wifi_devices")
-                {
-                    ErrorCode::LanPermissionDenied
-                } else {
-                    ErrorCode::NotificationsDisabled
+                // Prefer the structured contract code when the body is JSON
+                // but failed full-envelope parsing (e.g. missing message);
+                // substring matching is only a plain-text fallback.
+                let structured_code = serde_json::from_slice::<serde_json::Value>(&bytes)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("error")
+                            .and_then(|e| e.get("code"))
+                            .and_then(|c| c.as_str())
+                            .and_then(|s| s.parse::<ErrorCode>().ok())
+                    });
+                match structured_code {
+                    Some(ErrorCode::LanPermissionDenied) => ErrorCode::LanPermissionDenied,
+                    Some(other) => other,
+                    None if msg_lower.contains("lan_permission_denied")
+                        || msg_lower.contains("access_local_network")
+                        || msg_lower.contains("nearby_wifi_devices") =>
+                    {
+                        ErrorCode::LanPermissionDenied
+                    }
+                    None => ErrorCode::NotificationsDisabled,
                 }
             }
             409 => ErrorCode::Busy,
@@ -562,5 +576,24 @@ mod tests {
         .expect("client");
         let err_plain = client_plain.get_ui_tree(None, None).await.expect_err("403");
         assert_eq!(err_plain.code, ErrorCode::LanPermissionDenied);
+
+        // JSON body that fails full-envelope parsing (no message) but carries
+        // a structured code: the code wins over ACCESS_LOCAL_NETWORK text.
+        let url_structured = spawn_one_shot_response(
+            "403 Forbidden",
+            r#"{"error":{"code":"NOTIFICATIONS_DISABLED","hint":"grant ACCESS_LOCAL_NETWORK"}}"#,
+        )
+        .await;
+        let client_structured = BridgeClient::new(ResolvedDeviceConfig {
+            url: url_structured,
+            token: "tok".to_string(),
+            timeout_secs: 2,
+        })
+        .expect("client");
+        let err_structured = client_structured
+            .get_ui_tree(None, None)
+            .await
+            .expect_err("403");
+        assert_eq!(err_structured.code, ErrorCode::NotificationsDisabled);
     }
 }
