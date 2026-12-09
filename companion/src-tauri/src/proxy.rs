@@ -68,6 +68,46 @@ impl Default for ProxyRouter {
     }
 }
 
+/// Percent-encode a query component (unreserved bytes pass through).
+fn encode_query_component(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for b in value.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Serialize scalar GET arguments (`device_tree` subtree/max_depth,
+/// `screenshot` scale) as a query string. Returns `None` for empty or
+/// non-object arguments so empty-argument requests stay unchanged.
+fn args_query_string(args: &Value) -> Option<String> {
+    let obj = args.as_object()?;
+    let mut parts: Vec<String> = Vec::new();
+    for (key, value) in obj {
+        let raw = match value {
+            Value::String(s) => s.clone(),
+            Value::Number(n) => n.to_string(),
+            Value::Bool(b) => b.to_string(),
+            _ => continue,
+        };
+        parts.push(format!(
+            "{}={}",
+            encode_query_component(key),
+            encode_query_component(&raw)
+        ));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("&"))
+    }
+}
+
 impl ProxyRouter {
     pub fn new(target_base_url: impl Into<String>) -> Self {
         let client = Client::builder()
@@ -312,7 +352,16 @@ impl ProxyRouter {
             }
         };
 
-        let target_url = format!("{}{}", self.target_base_url, endpoint);
+        let mut target_url = format!("{}{}", self.target_base_url, endpoint);
+        if !is_post {
+            // GET reads carry arguments as query parameters on the bridge
+            // (device_tree: subtree/max_depth, screenshot: scale); forwarding
+            // without them silently returns defaults.
+            if let Some(query) = args_query_string(&args) {
+                target_url.push('?');
+                target_url.push_str(&query);
+            }
+        }
         debug!(rpc, url = %target_url, "Proxying tool call to target bridge");
 
         let mut request_builder = if is_post {
@@ -872,5 +921,20 @@ mod tests {
         assert_eq!(tree_res["payload"]["window"], "mcp-owner-42");
         assert!(!dispatch_had_probe.load(std::sync::atomic::Ordering::SeqCst));
         task.abort();
+    }
+
+    #[test]
+    fn test_args_query_string_forwards_get_read_arguments() {
+        // device_tree subtree/max_depth and screenshot scale reach the bridge
+        // as query parameters; values are percent-encoded.
+        let q = args_query_string(&json!({"subtree": "a/b c", "max_depth": 1})).unwrap();
+        assert!(q.contains("subtree=a%2Fb%20c"), "query was: {q}");
+        assert!(q.contains("max_depth=1"), "query was: {q}");
+        let q = args_query_string(&json!({"scale": 0.25})).unwrap();
+        assert_eq!(q, "scale=0.25");
+        // Empty / non-object / non-scalar arguments stay unchanged.
+        assert_eq!(args_query_string(&json!({})), None);
+        assert_eq!(args_query_string(&Value::Null), None);
+        assert_eq!(args_query_string(&json!({"nested": {"x": 1}})), None);
     }
 }

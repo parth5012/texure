@@ -327,7 +327,7 @@ class BridgeOverlay(
                 permissionText?.visibility = View.VISIBLE
                 permissionText?.setTextColor(Color.parseColor("#FFB74D"))
                 permissionText?.text =
-                    "Warning: ${permStatus.permission} denied — mDNS disabled (static IP & loopback still active)"
+                    "Warning: ${permStatus.permission} denied — mDNS discovery may be unavailable (static IP & loopback still active)"
                 grantPermBtn?.visibility = View.VISIBLE
             }
             is LanPermissionChecker.LanPermissionStatus.Granted -> {

@@ -79,12 +79,12 @@ pub async fn load_resolved_config_async(
                 resolved.url = service.resolved_url();
             }
             None => {
-                return Err((
-                    ErrorCode::Offline,
-                    Some(
-                        "mDNS discovery unavailable (Android 16/17 LNP or multicast blocked); set manual URL via TEXURE_URL=http://<phone-ip>:8765 or use the reverse_ws companion tunnel (--enable-tunnel)".to_string(),
-                    ),
-                ));
+                let message = if config.network.mdns_enabled {
+                    "mDNS discovery unavailable (Android 16/17 LNP or multicast blocked); set manual URL via TEXURE_URL=http://<phone-ip>:8765 or use the reverse_ws companion tunnel (--enable-tunnel)".to_string()
+                } else {
+                    "mDNS discovery disabled by [network].mdns_enabled=false; set manual URL via TEXURE_URL=http://<phone-ip>:8765 or use the reverse_ws companion tunnel (--enable-tunnel)".to_string()
+                };
+                return Err((ErrorCode::Offline, Some(message)));
             }
         }
     }
