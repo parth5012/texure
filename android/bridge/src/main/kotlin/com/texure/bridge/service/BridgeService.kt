@@ -28,6 +28,7 @@ import java.net.NetworkInterface
 class BridgeService : Service() {
 
     private val binder = LocalBinder()
+    @Volatile
     private var server: BridgeServer? = null
     private var tokenManager: BridgeTokenManager? = null
     private var crashHandler: BridgeCrashHandler? = null
@@ -35,7 +36,12 @@ class BridgeService : Service() {
 
     private var currentPort = DEFAULT_PORT
     private var isPortInUse = false
+    private val mdnsLock = Any()
+    @Volatile
     private var mdnsRegistration: MdnsAdvertiser.Registration? = null
+    @Volatile
+    internal var mdnsRegisterFn: (Context, String, Int, ((Int) -> Unit)?) -> MdnsAdvertiser.Registration? =
+        MdnsAdvertiser::register
     private val treeExtractor = BridgeTreeExtractor()
     private val recordingController = RecordingController({ activeActivity }, treeExtractor)
     @Volatile
@@ -117,15 +123,8 @@ class BridgeService : Service() {
                 }
                 is LanPermissionChecker.LanPermissionStatus.MdnsDenied -> {
                     val mdnsWarnMsg = "Bridge on port $currentPort (mDNS disabled: grant ${permStatus.permission})"
-                    registerMdns {
-                        if (server != null) {
-                            mdnsRegistration = null
-                            updateNotification(mdnsWarnMsg)
-                        }
-                    }
-                    if (mdnsRegistration != null) {
-                        updateNotification("Bridge running on port $currentPort (@IDLE)")
-                    } else {
+                    updateNotification("Bridge running on port $currentPort (@IDLE)")
+                    registerMdns(warnOnNull = true) {
                         android.util.Log.w(
                             "TexureBridge",
                             "${permStatus.permission} denied and mDNS registration unavailable (static IP LAN remains active)"
@@ -134,8 +133,12 @@ class BridgeService : Service() {
                     }
                 }
                 is LanPermissionChecker.LanPermissionStatus.Granted -> {
-                    registerMdns()
                     updateNotification("Bridge running on port $currentPort (@IDLE)")
+                    registerMdns(warnOnNull = false) {
+                        updateNotification(
+                            "Bridge running on port $currentPort (mDNS unavailable — static IP still active)"
+                        )
+                    }
                 }
             }
             android.util.Log.i("TexureBridge", "Pairing token: ${tm.getToken()} (port $currentPort)")
@@ -155,6 +158,9 @@ class BridgeService : Service() {
         logcatReader = null
         server?.stop(preserveRecording)
         server = null
+        if (!preserveRecording && recordingController.isRecording()) {
+            recordingController.stop()
+        }
     }
 
     fun restartForPermissionChange(activity: Activity? = null) {
@@ -170,20 +176,56 @@ class BridgeService : Service() {
     // mDNS LAN discovery (map #36, #32): advertise _texure._tcp.local. after
     // the HTTP server is up; cleanly unregister on shutdown. Guarded so a
     // missing NsdManager (Robolectric, some OEMs) never stops the bridge.
-    private fun registerMdns(onFailure: ((Int) -> Unit)? = null) {
-        if (mdnsRegistration != null) return
-        mdnsRegistration = runCatching {
-            MdnsAdvertiser.register(this, packageName, currentPort, onFailure)
-        }.onFailure {
-            android.util.Log.w("TexureBridge", "mDNS registration error: ${it.message}")
-        }.getOrNull()
+    private fun registerMdns(
+        warnOnNull: Boolean = false,
+        onRegistrationFailure: (() -> Unit)? = null
+    ) {
+        var notifyNullOrEarly = false
+        synchronized(mdnsLock) {
+            if (mdnsRegistration != null) return
+            val regRef = arrayOfNulls<MdnsAdvertiser.Registration>(1)
+            var completed = false
+            var failedEarly = false
+            val registered = runCatching {
+                mdnsRegisterFn(this, packageName, currentPort) { _ ->
+                    var shouldNotify = false
+                    synchronized(mdnsLock) {
+                        if (!completed) {
+                            failedEarly = true
+                            shouldNotify = server != null
+                        } else if (server != null && regRef[0] != null && mdnsRegistration === regRef[0]) {
+                            mdnsRegistration = null
+                            shouldNotify = true
+                        }
+                    }
+                    if (shouldNotify) {
+                        onRegistrationFailure?.invoke()
+                    }
+                }
+            }.onFailure {
+                android.util.Log.w("TexureBridge", "mDNS registration error: ${it.message}")
+            }.getOrNull()
+            regRef[0] = registered
+            completed = true
+            mdnsRegistration = if (failedEarly) null else registered
+            if (warnOnNull && mdnsRegistration == null && !failedEarly) {
+                notifyNullOrEarly = true
+            }
+        }
+        if (notifyNullOrEarly) {
+            onRegistrationFailure?.invoke()
+        }
     }
 
     private fun unregisterMdns() {
-        runCatching {
-            MdnsAdvertiser.unregister(this, mdnsRegistration)
+        val reg = synchronized(mdnsLock) {
+            val current = mdnsRegistration
+            mdnsRegistration = null
+            current
         }
-        mdnsRegistration = null
+        runCatching {
+            MdnsAdvertiser.unregister(this, reg)
+        }
     }
 
     fun rotateToken(): String {
@@ -221,7 +263,9 @@ class BridgeService : Service() {
 
     fun isRunning(): Boolean = server != null
 
-    fun getRecordingController(): RecordingController? = server?.recordingController
+    fun getRecordingController(): RecordingController? {
+        return server?.recordingController ?: if (recordingController.isRecording()) recordingController else null
+    }
 
     fun isPortConflict(): Boolean = isPortInUse
 
