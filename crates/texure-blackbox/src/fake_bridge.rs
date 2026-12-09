@@ -769,6 +769,13 @@ async fn route_request(
         );
     }
 
+    // LAN-permission refusal precedes single-flight ownership (mirroring
+    // BridgeServer.kt): an authenticated client gets LAN_PERMISSION_DENIED
+    // even when another client currently owns the lock.
+    if state.scenario_name == "lan_permission_denied" {
+        return contract_error_response("403 Forbidden", ErrorCode::LanPermissionDenied, None);
+    }
+
     // 2. Single-flight lock check
     if state.scenario_name == "busy_second_client" {
         let err = json!({
@@ -807,10 +814,6 @@ async fn route_request(
         } else {
             *owner_guard = Some(client_ip.to_string());
         }
-    }
-
-    if state.scenario_name == "lan_permission_denied" {
-        return contract_error_response("403 Forbidden", ErrorCode::LanPermissionDenied, None);
     }
 
     match (method, path) {

@@ -181,6 +181,7 @@ class BridgeService : Service() {
         onRegistrationFailure: (() -> Unit)? = null
     ) {
         var notifyNullOrEarly = false
+        var notifySyncFailure = false
         synchronized(mdnsLock) {
             if (mdnsRegistration != null) return
             val regRef = arrayOfNulls<MdnsAdvertiser.Registration>(1)
@@ -189,16 +190,23 @@ class BridgeService : Service() {
             val registered = runCatching {
                 mdnsRegisterFn(this, packageName, currentPort) { _ ->
                     var shouldNotify = false
+                    var deferred = false
                     synchronized(mdnsLock) {
                         if (!completed) {
+                            // Fired synchronously inside register(), i.e. while
+                            // this thread still holds mdnsLock (reentrant):
+                            // defer the notification (binder call) until the
+                            // outer synchronized block exits.
                             failedEarly = true
-                            shouldNotify = server != null
+                            deferred = server != null
                         } else if (server != null && regRef[0] != null && mdnsRegistration === regRef[0]) {
                             mdnsRegistration = null
                             shouldNotify = true
                         }
                     }
-                    if (shouldNotify) {
+                    if (deferred) {
+                        notifySyncFailure = true
+                    } else if (shouldNotify) {
                         onRegistrationFailure?.invoke()
                     }
                 }
@@ -212,7 +220,7 @@ class BridgeService : Service() {
                 notifyNullOrEarly = true
             }
         }
-        if (notifyNullOrEarly) {
+        if (notifyNullOrEarly || notifySyncFailure) {
             onRegistrationFailure?.invoke()
         }
     }
