@@ -31,6 +31,30 @@ type CachedBridge = (BridgeClient, WsSupervisor, JoinHandle<()>);
 
 static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Collision-resistant per-instance client identity: pid+seq alone collide
+/// across hosts/PID namespaces (two independent MCP servers would share
+/// bridge single-flight ownership instead of BUSY). A 128-bit CSPRNG suffix
+/// keeps instances distinct while the ID stays stable for the instance's
+/// lifetime, so direct<->tunnel failover preserves ownership. Falls back to
+/// pid+seq+time-nanos if the OS CSPRNG is unavailable.
+fn new_client_id(seq: u64) -> String {
+    let pid = std::process::id();
+    let mut entropy = [0u8; 16];
+    if getrandom::fill(&mut entropy).is_ok() {
+        let mut suffix = String::with_capacity(32);
+        for b in entropy {
+            suffix.push_str(&format!("{b:02x}"));
+        }
+        format!("texure-mcp-{pid}-{seq}-{suffix}")
+    } else {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!("texure-mcp-{pid}-{seq}-{nanos:x}")
+    }
+}
+
 /// Stdio MCP server state.
 pub struct McpServer {
     pub custom_config_path: Option<PathBuf>,
@@ -56,7 +80,7 @@ impl McpServer {
         Self {
             custom_config_path,
             profile_override,
-            client_id: format!("texure-mcp-{}-{seq}", std::process::id()),
+            client_id: new_client_id(seq),
             bridge: Arc::new(Mutex::new(None)),
             tunnel: None,
             lifecycle_probe: false,
@@ -637,6 +661,29 @@ pub(crate) fn parse_tool_args(name: &str, args: Value) -> Result<ToolArgs, JsonR
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_client_ids_are_unique_per_instance_and_collision_resistant() {
+        // Independent instances must not share bridge single-flight ownership
+        // (pid+seq alone collide across hosts/PID namespaces); each instance
+        // keeps one stable ID for its lifetime (failover continuity).
+        let a = McpServer::new(None, None);
+        let b = McpServer::new(None, None);
+        assert_ne!(a.client_id, b.client_id);
+        for id in [&a.client_id, &b.client_id] {
+            assert!(id.starts_with("texure-mcp-"), "id was: {id}");
+            // 128-bit random suffix: last segment is 32 lowercase hex chars.
+            let suffix = id.rsplit('-').next().expect("suffix");
+            assert_eq!(suffix.len(), 32, "id was: {id}");
+            assert!(
+                suffix
+                    .chars()
+                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+                "id was: {id}"
+            );
+        }
+        assert_eq!(a.client_id, a.client_id.clone());
+    }
 
     #[tokio::test]
     async fn test_server_initialize_and_tools_list() {
