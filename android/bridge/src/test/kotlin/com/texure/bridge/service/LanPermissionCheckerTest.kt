@@ -182,7 +182,8 @@ class LanPermissionCheckerTest {
         assertSame(rcBefore, rcAfter)
         assertTrue(rcAfter!!.isRecording())
 
-        // Failed restart (port conflict during permission restart) also preserves active recording.
+        // Failed restart (port conflict during permission restart) also preserves active recording,
+        // keeps getRecordingController() non-null while recording, and stopBridge() stops it cleanly.
         controller.stopBridge(preserveRecording = true)
         val occupied = java.net.ServerSocket(8765)
         try {
@@ -190,10 +191,13 @@ class LanPermissionCheckerTest {
             assertFalse(controller.isRunning())
             assertTrue(controller.isPortConflict())
             assertTrue("Expected active recording to survive failed restart", rcAfter.isRecording())
+            assertSame(rcAfter, controller.getRecordingController())
         } finally {
             occupied.close()
         }
-        rcAfter.stop()
+        controller.stopBridge()
+        assertFalse("Expected stopBridge() to stop preserved recording even when server == null", rcAfter.isRecording())
+        assertNull(controller.getRecordingController())
 
         // Explicit Stop Service -> permission refresh must NOT auto-start a stopped bridge.
         controller.stopBridge()
@@ -318,5 +322,70 @@ class LanPermissionCheckerTest {
         assertEquals(403, blockedProbe.responseCode)
         val blockedErr = JSONObject(blockedProbe.errorStream.bufferedReader().readText()).getJSONObject("error")
         assertEquals(BridgeError.LAN_PERMISSION_DENIED.name, blockedErr.getString("code"))
+    }
+
+    @Test
+    fun bridgeService_handlesSyncAsyncAndStaleMdnsFailuresAcrossGrantedAndDenied() {
+        val shadowApp = Shadows.shadowOf(app)
+        val notifMgr = Shadows.shadowOf(
+            app.getSystemService(android.content.Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+        )
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+
+        fun notifText(): String {
+            val n = notifMgr.getNotification(BridgeService.NOTIFICATION_ID)
+            return n?.extras?.getCharSequence(android.app.Notification.EXTRA_TEXT)?.toString() ?: ""
+        }
+
+        // 1. MdnsDenied + synchronous failure inside register(): warning must NOT be clobbered by @IDLE.
+        shadowApp.denyPermissions(LanPermissionChecker.PERMISSION_NEARBY_WIFI_DEVICES)
+        val controller = Robolectric.buildService(BridgeService::class.java).create().get()
+        bridgeService = controller
+        controller.mdnsRegisterFn = { _, appId, port, onFailure ->
+            onFailure?.invoke(-1)
+            MdnsAdvertiser.Registration(
+                MdnsAdvertiser.buildServiceInfo(appId, port),
+                MdnsAdvertiser.buildRegistrationListener(onFailure)
+            )
+        }
+        controller.startBridgeServer(activity)
+        assertTrue(notifText().contains("mDNS disabled"))
+        controller.stopBridge()
+
+        // 2. Granted + async failure, and stale listener L1 firing after restart L2 must NOT clobber L2.
+        shadowApp.grantPermissions(LanPermissionChecker.PERMISSION_NEARBY_WIFI_DEVICES)
+        val capturedCallbacks = mutableListOf<(Int) -> Unit>()
+        controller.mdnsRegisterFn = { _, appId, port, onFailure ->
+            if (onFailure != null) capturedCallbacks.add(onFailure)
+            MdnsAdvertiser.Registration(
+                MdnsAdvertiser.buildServiceInfo(appId, port),
+                MdnsAdvertiser.buildRegistrationListener(onFailure)
+            )
+        }
+        controller.startBridgeServer(activity)
+        assertTrue(notifText().contains("@IDLE"))
+        assertEquals(1, capturedCallbacks.size)
+
+        // Restart under MdnsDenied -> L2 is active; late L1 callback must be ignored!
+        controller.stopBridge()
+        shadowApp.denyPermissions(LanPermissionChecker.PERMISSION_NEARBY_WIFI_DEVICES)
+        controller.startBridgeServer(activity)
+        assertTrue(notifText().contains("@IDLE"))
+        assertEquals(2, capturedCallbacks.size)
+        capturedCallbacks[0].invoke(-4) // stale L1 failure
+        assertTrue("Stale L1 failure must not overwrite active L2 notification", notifText().contains("@IDLE"))
+
+        // Active L2 callback transitions notification to mDNS disabled warning.
+        capturedCallbacks[1].invoke(-4)
+        assertTrue(notifText().contains("mDNS disabled"))
+
+        // Async failure in Granted also updates notification away from @IDLE.
+        controller.stopBridge()
+        shadowApp.grantPermissions(LanPermissionChecker.PERMISSION_NEARBY_WIFI_DEVICES)
+        controller.startBridgeServer(activity)
+        assertTrue(notifText().contains("@IDLE"))
+        assertEquals(3, capturedCallbacks.size)
+        capturedCallbacks[2].invoke(-2)
+        assertTrue(notifText().contains("mDNS unavailable"))
     }
 }
