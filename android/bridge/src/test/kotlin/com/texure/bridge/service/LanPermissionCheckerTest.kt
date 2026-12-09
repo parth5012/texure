@@ -2,6 +2,9 @@ package com.texure.bridge.service
 
 import android.app.Activity
 import android.app.Application
+import android.os.Looper
+import android.os.SystemClock
+import android.view.MotionEvent
 import android.view.View
 import android.widget.Button
 import android.widget.TextView
@@ -174,6 +177,27 @@ class LanPermissionCheckerTest {
         rcBefore!!.start()
         assertTrue(rcBefore.isRecording())
 
+        // Capture one real action before any restart so preservation checks
+        // below prove that captured action (not just a live session) survives.
+        val tapButton = Button(activity).apply { text = "RecordMarker" }
+        activity.setContentView(tapButton)
+        tapButton.measure(
+            View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.EXACTLY)
+        )
+        tapButton.layout(0, 0, 1080, 400)
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        val decor = activity.window.decorView
+        val tapDownAt = SystemClock.uptimeMillis()
+        decor.dispatchTouchEvent(
+            MotionEvent.obtain(tapDownAt, tapDownAt, MotionEvent.ACTION_DOWN, 540f, 200f, 0)
+        )
+        decor.dispatchTouchEvent(
+            MotionEvent.obtain(tapDownAt, tapDownAt + 40, MotionEvent.ACTION_UP, 540f, 200f, 0)
+        )
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertEquals("Expected one captured tap before restart", 1, rcBefore.count())
+
         // Grant permission while running -> restarts server cleanly while preserving RecordingController.
         shadowApp.grantPermissions(LanPermissionChecker.PERMISSION_NEARBY_WIFI_DEVICES)
         controller.restartForPermissionChange(activity)
@@ -211,7 +235,11 @@ class LanPermissionCheckerTest {
         assertTrue(controller.isRunning())
         assertSame(rcAfter, controller.getRecordingController())
         assertTrue(rcAfter.isRecording())
-        assertEquals(rcAfter.count(), rcAfter.export().getInt("count"))
+        val exported = rcAfter.export()
+        assertEquals(1, exported.getInt("count"))
+        val exportedActions = exported.getJSONArray("actions")
+        assertEquals(1, exportedActions.length())
+        assertEquals("tap", exportedActions.getJSONObject(0).getString("action"))
         controller.stopBridge(preserveRecording = true)
         // Re-arm preserve-on-destroy via one more failed restart so the
         // onDestroy assertions below still cover that path.
