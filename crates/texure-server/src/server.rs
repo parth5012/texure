@@ -1027,22 +1027,42 @@ mod tests {
 
             let seen_tunnel_cid = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
             let seen_tunnel_cid_srv = std::sync::Arc::clone(&seen_tunnel_cid);
+            // Simulate the bridge single-flight lock: the direct LAN attempt
+            // owns the lock under its X-Texure-Client-Id, so a tunnel retry
+            // presenting any other owner identity gets 409 BUSY (as
+            // BridgeServer.checkSingleFlightLock does) instead of succeeding.
+            let seen_lan_cid_comp = std::sync::Arc::clone(&seen_lan_cid);
             let companion_task = tokio::spawn(async move {
                 while let Some(Ok(Message::Text(txt))) = ws.next().await {
                     if let Ok(req) = serde_json::from_str::<Value>(&txt) {
                         if req.get("payload").is_some() {
-                            if let Some(cid) = req.get("client_id").and_then(|c| c.as_str()) {
-                                *seen_tunnel_cid_srv.lock().unwrap() = cid.to_string();
-                            }
+                            let req_cid = req
+                                .get("client_id")
+                                .and_then(|c| c.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            *seen_tunnel_cid_srv.lock().unwrap() = req_cid.clone();
+                            let owner = seen_lan_cid_comp.lock().unwrap().clone();
                             let seq = req.get("seq").and_then(|s| s.as_u64()).unwrap_or(0);
-                            let reply = serde_json::json!({
-                                "v": 1,
-                                "seq": seq,
-                                "payload": {
+                            let payload = if req_cid != owner {
+                                serde_json::json!({
+                                    "error": {
+                                        "code": "BUSY",
+                                        "message": format!("Single-flight lock held by {owner}"),
+                                        "hint": "another client owns the bridge single-flight lock"
+                                    }
+                                })
+                            } else {
+                                serde_json::json!({
                                     "rev": 15,
                                     "window": "com.texure.sample/.MainActivity",
                                     "nodes": []
-                                }
+                                })
+                            };
+                            let reply = serde_json::json!({
+                                "v": 1,
+                                "seq": seq,
+                                "payload": payload
                             });
                             let _ = ws.send(Message::Text(reply.to_string())).await;
                         }
