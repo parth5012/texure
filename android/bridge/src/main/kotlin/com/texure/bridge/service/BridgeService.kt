@@ -150,13 +150,18 @@ class BridgeService : Service() {
             }
             android.util.Log.i("TexureBridge", "Pairing token: ${tm.getToken()} (port $currentPort)")
         } catch (e: IOException) {
-            // Bind conflict -> stop immediately and surface PORT_IN_USE
+            // Bind conflict -> stop immediately and surface PORT_IN_USE.
+            // A bind failure must never destroy an active recording, even on
+            // a manual retry (preserveRecordingOnFailure=false from
+            // onStartCommand): preserve whenever a session is active.
             isPortInUse = true
-            if (preserveRecordingOnFailure && recordingController.isRecording()) {
+            val preserveOnFailure =
+                preserveRecordingOnFailure || recordingController.isRecording()
+            if (preserveOnFailure && recordingController.isRecording()) {
                 preserveRecordingOnDestroy = true
             }
-            try { newServer.stop(preserveRecordingOnFailure) } catch (_: Exception) {}
-            stopBridge(preserveRecordingOnFailure)
+            try { newServer.stop(preserveOnFailure) } catch (_: Exception) {}
+            stopBridge(preserveOnFailure)
             updateNotification("Error: ${BridgeError.PORT_IN_USE.name} on port $currentPort")
             // A preserved active recording must not be stranded by service
             // destruction: stay foreground (error notification above) so the
@@ -164,7 +169,7 @@ class BridgeService : Service() {
             // Cross-instance persistence after an explicit stop/destroy
             // remains out of scope (RecordingController is in-memory).
             val preserveActiveRecording =
-                preserveRecordingOnFailure && recordingController.isRecording()
+                preserveOnFailure && recordingController.isRecording()
             if (!preserveActiveRecording) {
                 stopSelf()
             }

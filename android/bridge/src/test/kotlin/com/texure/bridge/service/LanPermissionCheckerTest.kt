@@ -196,8 +196,31 @@ class LanPermissionCheckerTest {
                 "Failed preserve-restart must not stopSelf() an active recording into destruction",
                 Shadows.shadowOf(controller).isStoppedBySelf
             )
+            // Manual retry (onStartCommand path, preserveRecordingOnFailure=false)
+            // must also preserve the active recording on bind failure.
+            controller.startBridgeServer(activity)
+            assertFalse(controller.isRunning())
+            assertTrue("Expected recording to survive failed manual retry", rcAfter.isRecording())
+            assertFalse(Shadows.shadowOf(controller).isStoppedBySelf)
         } finally {
             occupied.close()
+        }
+        // Port now free: a later successful start reuses the same controller
+        // and the preserved session remains exportable.
+        controller.startBridgeServer(activity)
+        assertTrue(controller.isRunning())
+        assertSame(rcAfter, controller.getRecordingController())
+        assertTrue(rcAfter.isRecording())
+        assertEquals(rcAfter.count(), rcAfter.export().getInt("count"))
+        controller.stopBridge(preserveRecording = true)
+        // Re-arm preserve-on-destroy via one more failed restart so the
+        // onDestroy assertions below still cover that path.
+        val occupied2 = java.net.ServerSocket(8765)
+        try {
+            controller.startBridgeServer(activity, preserveRecordingOnFailure = true)
+            assertFalse(controller.isRunning())
+        } finally {
+            occupied2.close()
         }
         // Failed restart called stopSelf(): onDestroy must not clear the
         // preserved recording either (flag carried through destruction).
