@@ -89,6 +89,9 @@ reverse tunnel). All 13 pass with 0 fail / 0 xfail.
 | R11 | Pairing QR payload: `wss://` endpoint + bearer token | `pairing_qr` | mcp-tunnel |
 | R12 | Fallback `reverse_ws` → `lan_direct` when tunnel is absent; fallback on *failure* (timeout/drop) is covered by router unit test + out-of-tree repro, not this scenario | `transport_fallback` | mcp-tunnel |
 | R13 | Second tunnel connection → `BUSY` + owner | `tunnel_single_flight` | mcp-tunnel |
+| R18 | LAN permission denied → HTTP `403` `LAN_PERMISSION_DENIED` + hint (Companion `device_state`/UI surface covered by companion unit tests) | `lan_permission_denied` | mcp-fake |
+| R19 | mDNS unavailable diagnostic preserved + `lan_direct` → `reverse_ws` fallback when tunnel connected | `mdns_unavailable_fallback` | mcp-tunnel |
+| R20 | Device LAN HTTP connectivity / `device_tree` probe on hardware (clean DEVICE-SKIP without a phone) | `lnp_device_probe` | device |
 
 New actions: `tunnel_connect`, `tunnel_drop`, `tunnel_heartbeat`, `gateway_proxy`,
 `shizuku_cmd`, `pairing_qr`, `transport_resolve`. Protocol envelopes live in
