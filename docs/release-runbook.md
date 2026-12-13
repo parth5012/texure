@@ -50,7 +50,7 @@ Run and verify all gates on a clean checkout of `main` before tagging:
    cargo test --workspace
    cargo run -p texure-blackbox -- --target mcp-fake
    ```
-2. **Release contract & packaging checks**:
+2. **Release contract & packaging checks (requires Python >= 3.11 for stdlib `tomllib`)**:
    ```sh
    python3 tools/release_contract.py
    python3 -m unittest discover -s tools -p "test_*.py" -v
@@ -66,13 +66,15 @@ Run and verify all gates on a clean checkout of `main` before tagging:
 
 ## 4. Cut a Release
 
-1. Ensure all release PRs are merged and `main` is green:
+1. If cutting a new version `X.Y.Z`, update the synced version locations listed in Section 2, verify `python3 tools/release_contract.py` and the Section 3 checks pass, and merge the version-bump PR to `main`.
+2. After the version-bump PR is merged, fetch and fast-forward local `main`, and verify its workspace version matches `X.Y.Z`:
    ```sh
    git checkout main
    git pull --ff-only origin main
+   python3 -c 'import tomllib; v = tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"]; assert v == "X.Y.Z", v'
+   python3 tools/release_contract.py
    ```
-2. If cutting a new version `X.Y.Z`, update the synced version locations listed in Section 2, verify `python3 tools/release_contract.py` and the Section 3 checks pass, and merge the version-bump commit to `main`.
-3. Create an annotated tag and push it to GitHub:
+3. Create an annotated tag on that fast-forwarded `main` commit and push it to GitHub:
    ```sh
    git tag -a vX.Y.Z -m "Release vX.Y.Z"
    git push origin vX.Y.Z
@@ -87,19 +89,20 @@ Pushing `refs/tags/v*` triggers `.github/workflows/ci.yml`:
    - Builds `cargo build --release --target <target> -p texure-server` for the 3 matrix targets (`--locked` is omitted because `Cargo.lock` is gitignored).
    - Strips Linux binaries (`strip`), packages `.tar.gz` (Linux) and `.zip` (Windows) as `texure-server-<tag>-<target>.<ext>`, and uploads per-target artifacts via `actions/upload-artifact@v4`.
 3. **`release-publish`** (`needs: [release]`, `permissions: contents: write`):
-   - Downloads all 3 artifacts into `dist/` via `actions/download-artifact@v4` (`merge-multiple: true`).
+   - Downloads all 3 archives into `dist/` via `actions/download-artifact@v4` (`merge-multiple: true`).
    - Generates deterministic `SHA256SUMS.txt` (`LC_ALL=C` sorted `sha256sum` across the 3 archives).
-   - Renders `tools/fixtures/release_body_template.md` via `python3 tools/release_contract.py --render-body --version "${{ github.ref_name }}" --checksums-file dist/SHA256SUMS.txt --output dist/release-body.md`.
-   - Creates the GitHub Release and uploads the 3 archives + `SHA256SUMS.txt` via `gh release create "${{ github.ref_name }}" ... --generate-notes --notes-file dist/release-body.md` (`GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}`).
-   - Publishes crates in dependency order via `CARGO_REGISTRY_TOKEN`: `cargo publish -p texure-contract`, then retries `cargo publish -p texure-server` after waiting for crates.io index propagation.
+   - Sets up Python 3.12 and renders `tools/fixtures/release_body_template.md` via `python3 tools/release_contract.py --render-body --version "${{ github.ref_name }}" --checksums-file dist/SHA256SUMS.txt --output dist/release-body.md`.
+   - Creates the GitHub Release and uploads the 3 archives + `SHA256SUMS.txt` via `gh release create "${{ github.ref_name }}" ... --generate-notes --notes-file dist/release-body.md` (`GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}`), or uploads with `--clobber` if the release already exists on a job retry.
+   - Publishes crates in dependency order via `CARGO_REGISTRY_TOKEN`: skips any crate version already present on crates.io so retries resume cleanly, publishing `texure-contract` then retrying `texure-server` after waiting for crates.io index propagation.
 
 ## 6. Post-Release Verification & Android `mavenLocal` Note
 
 1. **Verify GitHub Release assets**:
-   Download the 3 archives and `SHA256SUMS.txt` from the GitHub Release page and verify checksums:
+   Download your platform archive (or all 3 archives) and `SHA256SUMS.txt` from the GitHub Release page and verify checksums:
    ```sh
-   sha256sum -c SHA256SUMS.txt
+   sha256sum --ignore-missing -c SHA256SUMS.txt
    ```
+   (Confirm the output prints `<your-archive>: OK`; omit `--ignore-missing` when verifying all 3 archives together.)
    On Windows PowerShell:
    ```powershell
    Get-FileHash .\texure-server-vX.Y.Z-x86_64-pc-windows-msvc.zip -Algorithm SHA256

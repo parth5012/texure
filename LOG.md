@@ -11,14 +11,19 @@
   - `tools/release_contract.py`, `tools/test_release_contract.py`, `tools/fixtures/release_contract_manifest.json`: Added `--render-body` CLI mode + unit test and flipped `WRITE_FIRST = False` / `"write_first": false`.
 - Self-Review & Verification:
   - `Code Reviewer` subagent returned `CLEAN` (also verified `cargo package --allow-dirty -p texure-contract`, `cargo package --list --allow-dirty -p texure-server`, and `gh` CLI `--generate-notes --notes-file` flag acceptance).
+  - PR #472 CodeRabbit Review Remediation (19 inline + 1 additional finding addressed):
+    - `.github/workflows/ci.yml`: Made `release-publish` retry-idempotent (`gh release view` -> `gh release upload --clobber`, crates.io version precheck + `"is already uploaded"` fallback before `texure-server` index retry) and added `actions/setup-python@v5` (`3.12`) before `--render-body`.
+    - `docs/release-runbook.md` & `docs/repo-map.md`: Updated Section 4 to fetch/fast-forward `main` and verify workspace version after merging the version-bump PR before tagging, documented Python >= 3.11 for pre-flight checks, and updated Section 5/6 (`sha256sum --ignore-missing -c`).
+    - `tools/fixtures/release_body_template.md`: Added `{{CRATE_VERSION}}` (`cargo install texure-server --version {{CRATE_VERSION}} --locked`), `sha256sum --ignore-missing -c SHA256SUMS.txt` single-archive guidance, and tag-pinned runbook URL (`https://github.com/parth5012/texure/blob/{{VERSION}}/docs/release-runbook.md`).
+    - `tools/release_contract.py` & `tools/test_release_contract.py`: Added Python >= 3.11 guard, duplicate YAML key rejection across all 3 mapping paths, YAML 1.2 single-`\n` paragraph folding in `_fold_block_lines`, required-placeholder checks in `render_release_body`, strict `v*` tag / positive `if` / `--target ${{ matrix.target }}` / tag-expression / non-echo checksum / `gh release` arg / effective `env` / `needs`-graph ordering / `path`+`version` pin / `docs/repo-map.md` checks, and split/expanded regression tests (`15/15 OK`).
   - `ocr review` timed out at 2m on `freellmapi/auto`; `openqodex review --agent --offline` ran gitleaks/secret checks (0 security findings; 1 minor `# noqa: E402` candidate matching `tests/e2e/test_e2e_unit.py`); `ocr-review` UI inspection skipped (no UI changed).
   - L0: `cargo fmt --all -- --check` clean · `cargo run --offline -p texure-lint` 0 findings (`0 FAIL | 0 WARN`) · `cargo clippy -p texure-contract -p texure-lint -p texure-server -p texure-blackbox -p companion --all-targets -- -D warnings` 0 warnings · `git diff --check` clean.
-  - L1: `cargo test --workspace` passed (`texure-server` 98/98, workspace all green) · `python3 tools/release_contract.py` `[PASS]` (6/6) · `python3 -m unittest discover -s tools -p "test_*.py" -v` 14/14 `OK` · `python3 -m unittest discover -s tests/e2e -p "test_*_unit.py" -v` 7/7 `OK` · `cargo package --allow-dirty -p texure-contract` passed.
+  - L1: `cargo test --offline --workspace` passed (`texure-server` 98/98, workspace all green) · `python3 tools/release_contract.py` `[PASS]` (6/6) · `python3 -m unittest discover -s tools -p "test_*.py" -v` 15/15 `OK` · `python3 -m unittest discover -s tests/e2e -p "test_*_unit.py" -v` 7/7 `OK` · `cargo package --allow-dirty -p texure-contract` passed.
   - L2: `cargo run -p texure-blackbox -- --target mcp-fake` 40/40 passed (`0 failed | 0 xfail`).
   - L3 / Browser: n/a (CI workflow, Cargo manifest pin, runbook, and `tools/` tests only; live GitHub Actions runners & crates.io publish verified only when `v*` tag runs).
 VERIFY: L0 pass · L1 pass · L2 pass(mcp-fake 40/40) · L3 n/a
 EVIDENCE: tmp/evidence/165/red-run.txt
-FLIPS: tools/test_release_contract.py TestLiveRepoReleaseContract (6 RED -> GREEN, 14/14 OK)
+FLIPS: tools/test_release_contract.py TestLiveRepoReleaseContract (6 RED -> GREEN, 15/15 OK)
 
 ## 2026-12-07 (session) — Wayfinder map 27 (#163): Android 16 Local Network Protection readiness (#160, #161, #162)
 - Scope: Executed Wayfinder Map #163 end-to-end on branch `wf/163-android16-lnp` in single-PR mode (< 5 code-changing AFK tickets: #161, #162).

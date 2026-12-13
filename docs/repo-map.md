@@ -77,8 +77,8 @@ texure/
 | Tunnel tool routing (tunnel vs direct per call) | `cargo test -p texure-server router::tests` | live (#61) — 13 router tests, connected companion → gateway RPC |
 | Configurable transport resolution (`transport.rs`) | `cargo test -p texure-server transport::tests` | live (#62) — ordered fallback, invalid-name config error, tailscale-only-when-configured |
 | Contract fixture check | `cargo test -p texure-contract` | live (#18) |
-| Release contract check | `python3 tools/release_contract.py` | live (#165, #166) |
-| Release contract unit tests | `python3 -m unittest discover -s tools -p "test_*.py" -v` | live (#165, #166) |
+| Release contract check (Python >= 3.11) | `python3 tools/release_contract.py` | live (#165, #166) |
+| Release contract unit tests (Python >= 3.11) | `python3 -m unittest discover -s tools -p "test_*.py" -v` | live (#165, #166) |
 | Bridge unit tests | `./gradlew :bridge:testDebug` | live (#1, #4) |
 | Companion Android tests | `cd companion/src-tauri/gen/android && ./gradlew :app:testDebugUnitTest` | live (#53-#57) |
 | Sample app build | `./gradlew :sample:assembleDebug` | live (#1) |

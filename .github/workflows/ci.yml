@@ -182,7 +182,12 @@ jobs:
           sha256sum "${archives[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Render release body & create GitHub Release
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Render release body & create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
@@ -193,9 +198,15 @@ jobs:
             --version "${{ github.ref_name }}" \
             --checksums-file dist/SHA256SUMS.txt \
             --output dist/release-body.md
-          gh release create "${{ github.ref_name }}" \
-            dist/texure-server-*.tar.gz dist/texure-server-*.zip dist/SHA256SUMS.txt \
-            --generate-notes --notes-file dist/release-body.md
+          if gh release view "${{ github.ref_name }}" >/dev/null 2>&1; then
+            gh release upload "${{ github.ref_name }}" \
+              dist/texure-server-*.tar.gz dist/texure-server-*.zip dist/SHA256SUMS.txt \
+              --clobber
+          else
+            gh release create "${{ github.ref_name }}" \
+              dist/texure-server-*.tar.gz dist/texure-server-*.zip dist/SHA256SUMS.txt \
+              --generate-notes --notes-file dist/release-body.md
+          fi
 
       - name: Publish crates to crates.io
         env:
@@ -203,13 +214,42 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo publish -p texure-contract
+          tag_version="${GITHUB_REF_NAME#v}"
+          crates_io_has() {
+            local status
+            status="$(curl -sS -o /dev/null -w '%{http_code}' -A 'texure-release-ci' "https://crates.io/api/v1/crates/$1/$2" || true)"
+            [ "$status" = "200" ]
+          }
+          if crates_io_has texure-contract "$tag_version"; then
+            echo "texure-contract ${tag_version} already published on crates.io; skipping."
+          else
+            log="$(mktemp)"
+            if ! cargo publish -p texure-contract 2>&1 | tee "$log"; then
+              if ! grep -q "is already uploaded" "$log" && ! crates_io_has texure-contract "$tag_version"; then
+                rm -f "$log"
+                exit 1
+              fi
+            fi
+            rm -f "$log"
+          fi
           # Wait for crates.io index propagation before publishing texure-server
           for attempt in 1 2 3 4 5; do
-            sleep 15
-            if cargo publish -p texure-server; then
+            if crates_io_has texure-server "$tag_version"; then
+              echo "texure-server ${tag_version} already published on crates.io; skipping."
               exit 0
             fi
+            sleep 15
+            log="$(mktemp)"
+            if cargo publish -p texure-server 2>&1 | tee "$log"; then
+              rm -f "$log"
+              exit 0
+            fi
+            if grep -q "is already uploaded" "$log" || crates_io_has texure-server "$tag_version"; then
+              rm -f "$log"
+              echo "texure-server ${tag_version} already published on crates.io; continuing."
+              exit 0
+            fi
+            rm -f "$log"
             echo "cargo publish -p texure-server attempt $attempt failed; retrying after index wait..."
           done
           echo "Failed to publish texure-server after 5 attempts" >&2
