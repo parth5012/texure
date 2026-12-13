@@ -114,6 +114,23 @@ class RecordingMappingTest {
         assertTrue("seq starts at 0", tap.getInt("seq") == 0)
     }
 
+    // Overlay live-count: listener fires on appended events and on clear.
+    @Test
+    fun eventsChangedListenerFiresOnAppendAndClear() {
+        val controller = newController(BridgeTreeExtractor())
+        val fired = intArrayOf(0)
+        controller.onEventsChanged = { fired[0]++ }
+        controller.start()
+
+        onMain { dispatchTap(testButton, 1_000) }
+        assertTrue("listener must fire after a recorded tap", fired[0] >= 1)
+        assertEquals(1, controller.count())
+
+        controller.clear()
+        assertTrue("listener must fire after clear", fired[0] >= 2)
+        assertEquals(0, controller.count())
+    }
+
     // BB-B13: recording OFF = no interception, nothing recorded
     @Test
     fun recordingOffRecordsNothingAndDoesNotAttach() {
