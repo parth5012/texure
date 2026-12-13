@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "issue": 165,
+  "write_first": true,
+  "ci_workflow": ".github/workflows/ci.yml",
+  "server_cargo_toml": "crates/texure-server/Cargo.toml",
+  "workspace_cargo_toml": "Cargo.toml",
+  "runbook_path": "docs/release-runbook.md",
+  "release_body_template": "tools/fixtures/release_body_template.md",
+  "package": "texure-server",
+  "binaries": {
+    "x86_64-unknown-linux-gnu": "texure-server",
+    "aarch64-unknown-linux-gnu": "texure-server",
+    "x86_64-pc-windows-msvc": "texure-server.exe"
+  },
+  "required_targets": [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc"
+  ],
+  "forbidden_targets": [
+    "aarch64-apple-darwin"
+  ],
+  "archive_extensions": {
+    "x86_64-unknown-linux-gnu": ".tar.gz",
+    "aarch64-unknown-linux-gnu": ".tar.gz",
+    "x86_64-pc-windows-msvc": ".zip"
+  },
+  "checksum_file": "SHA256SUMS.txt",
+  "publish_order": [
+    "texure-contract",
+    "texure-server"
+  ],
+  "publish_token_env": "CARGO_REGISTRY_TOKEN",
+  "required_runbook_sections": [
+    "Overview & Release Matrix",
+    "Versioning & Contract Freeze Policy",
+    "Pre-flight Checklist",
+    "Cut a Release",
+    "Automated CI Pipeline",
+    "Post-Release Verification & Android mavenLocal Note",
+    "Rollback & cargo yank Recovery"
+  ]
+}
