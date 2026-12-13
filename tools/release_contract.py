@@ -1,0 +1,996 @@
+#!/usr/bin/env python3
+"""Release pipeline contract checker and stdlib-only YAML subset parser.
+
+Validates `.github/workflows/ci.yml`, `crates/texure-server/Cargo.toml`,
+`Cargo.toml`, `docs/release-runbook.md`, and `tools/fixtures/release_body_template.md`
+against the release contract in `DECISIONS.md` (#164) and `docs/lld-ci.md`
+without publishing or modifying repository files.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+WRITE_FIRST: bool = True
+
+TOOLS_DIR = Path(__file__).resolve().parent
+DEFAULT_REPO_ROOT = TOOLS_DIR.parent
+MANIFEST_PATH = TOOLS_DIR / "fixtures" / "release_contract_manifest.json"
+DEFAULT_TEMPLATE_PATH = TOOLS_DIR / "fixtures" / "release_body_template.md"
+
+
+class YamlParseError(ValueError):
+    """Raised when input violates the supported YAML subset."""
+
+
+def _strip_yaml_comment(line: str) -> str:
+    """Strip an unquoted `# ...` YAML comment from a single line."""
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if in_single:
+            if ch == "'":
+                if i + 1 < n and line[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+        elif in_double:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+        else:
+            if ch == "'":
+                in_single = True
+            elif ch == '"':
+                in_double = True
+            elif ch == "#" and (i == 0 or line[i - 1] in (" ", "\t")):
+                return line[:i].rstrip()
+        i += 1
+    return line.rstrip()
+
+
+def _line_indent(raw_line: str, lineno: int) -> int:
+    """Return leading space count; reject tabs in indentation."""
+    count = 0
+    for ch in raw_line:
+        if ch == " ":
+            count += 1
+        elif ch == "\t":
+            raise YamlParseError(f"Line {lineno}: tabs are not supported for YAML indentation")
+        else:
+            break
+    return count
+
+
+def _unquote_double(raw: str, lineno: int) -> str:
+    if len(raw) < 2 or not (raw.startswith('"') and raw.endswith('"')):
+        raise YamlParseError(f"Line {lineno}: invalid double-quoted scalar {raw!r}")
+    out: list[str] = []
+    i = 1
+    end = len(raw) - 1
+    escapes = {
+        "\\": "\\",
+        '"': '"',
+        "n": "\n",
+        "t": "\t",
+        "r": "\r",
+        "0": "\0",
+        "/": "/",
+    }
+    while i < end:
+        ch = raw[i]
+        if ch == "\\":
+            if i + 1 >= end:
+                raise YamlParseError(f"Line {lineno}: trailing escape in double-quoted string")
+            nxt = raw[i + 1]
+            out.append(escapes.get(nxt, nxt))
+            i += 2
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _unquote_single(raw: str, lineno: int) -> str:
+    if len(raw) < 2 or not (raw.startswith("'") and raw.endswith("'")):
+        raise YamlParseError(f"Line {lineno}: invalid single-quoted scalar {raw!r}")
+    return raw[1:-1].replace("''", "'")
+
+
+def _split_flow_items(inner: str, lineno: int) -> list[str]:
+    """Split comma-separated flow collection items respecting quotes and nesting."""
+    items: list[str] = []
+    buf: list[str] = []
+    in_single = False
+    in_double = False
+    depth = 0
+    i = 0
+    n = len(inner)
+    while i < n:
+        ch = inner[i]
+        if in_single:
+            buf.append(ch)
+            if ch == "'":
+                if i + 1 < n and inner[i + 1] == "'":
+                    buf.append(inner[i + 1])
+                    i += 2
+                    continue
+                in_single = False
+        elif in_double:
+            buf.append(ch)
+            if ch == "\\":
+                if i + 1 < n:
+                    buf.append(inner[i + 1])
+                    i += 2
+                    continue
+            elif ch == '"':
+                in_double = False
+        else:
+            if ch == "'":
+                in_single = True
+                buf.append(ch)
+            elif ch == '"':
+                in_double = True
+                buf.append(ch)
+            elif ch in ("[", "{"):
+                depth += 1
+                buf.append(ch)
+            elif ch in ("]", "}"):
+                depth -= 1
+                if depth < 0:
+                    raise YamlParseError(f"Line {lineno}: unbalanced closing {ch!r}")
+                buf.append(ch)
+            elif ch == "," and depth == 0:
+                item = "".join(buf).strip()
+                if item:
+                    items.append(item)
+                buf.clear()
+            else:
+                buf.append(ch)
+        i += 1
+    if in_single or in_double or depth != 0:
+        raise YamlParseError(f"Line {lineno}: unterminated flow collection")
+    tail = "".join(buf).strip()
+    if tail:
+        items.append(tail)
+    return items
+
+
+def _split_key_value(text: str, lineno: int) -> tuple[str, str] | None:
+    """Split `key: value` outside quotes/flow brackets; return None if no mapping separator."""
+    if not text:
+        return None
+    if text[0] in ("'", '"'):
+        quote = text[0]
+        i = 1
+        n = len(text)
+        while i < n:
+            ch = text[i]
+            if quote == "'" and ch == "'":
+                if i + 1 < n and text[i + 1] == "'":
+                    i += 2
+                    continue
+                break
+            if quote == '"' and ch == "\\":
+                i += 2
+                continue
+            if quote == '"' and ch == '"':
+                break
+            i += 1
+        if i >= n:
+            raise YamlParseError(f"Line {lineno}: unterminated quoted key in {text!r}")
+        after = text[i + 1 :].lstrip(" ")
+        if not after.startswith(":"):
+            return None
+        rest = after[1:]
+        if rest and rest[0] not in (" ", "\t"):
+            return None
+        key = _unquote_single(text[: i + 1], lineno) if quote == "'" else _unquote_double(text[: i + 1], lineno)
+        return key, rest.strip()
+
+    depth = 0
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_single:
+            if ch == "'":
+                if i + 1 < n and text[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+        elif in_double:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+        else:
+            if ch == "'":
+                in_single = True
+            elif ch == '"':
+                in_double = True
+            elif ch in ("[", "{"):
+                depth += 1
+            elif ch in ("]", "}"):
+                depth = max(0, depth - 1)
+            elif ch == ":" and depth == 0:
+                if i + 1 == n or text[i + 1] in (" ", "\t"):
+                    key = text[:i].strip()
+                    val = text[i + 1 :].strip()
+                    if not key:
+                        raise YamlParseError(f"Line {lineno}: empty mapping key")
+                    return key, val
+        i += 1
+    return None
+
+
+def _parse_inline_value(raw: str, lineno: int) -> Any:
+    """Parse a scalar or single-line flow collection."""
+    s = raw.strip()
+    if not s:
+        return None
+    if s.startswith('"') and s.endswith('"') and len(s) >= 2:
+        return _unquote_double(s, lineno)
+    if s.startswith("'") and s.endswith("'") and len(s) >= 2:
+        return _unquote_single(s, lineno)
+    if s.startswith("[") and s.endswith("]"):
+        inner = s[1:-1].strip()
+        if not inner:
+            return []
+        return [_parse_inline_value(part, lineno) for part in _split_flow_items(inner, lineno)]
+    if s.startswith("{") and s.endswith("}") and not s.startswith("${{"):
+        inner = s[1:-1].strip()
+        if not inner:
+            return {}
+        out: dict[str, Any] = {}
+        for part in _split_flow_items(inner, lineno):
+            kv = _split_key_value(part, lineno)
+            if kv is None:
+                raise YamlParseError(f"Line {lineno}: expected key: value in flow mapping item {part!r}")
+            out[kv[0]] = _parse_inline_value(kv[1], lineno)
+        return out
+    if s in ("true", "True", "TRUE"):
+        return True
+    if s in ("false", "False", "FALSE"):
+        return False
+    if s in ("null", "Null", "NULL", "~"):
+        return None
+    if re.fullmatch(r"-?[0-9]+", s):
+        return int(s)
+    if re.fullmatch(r"-?[0-9]+\.[0-9]+", s):
+        return float(s)
+    return s
+
+
+_BLOCK_SCALAR_RE = re.compile(r"^([|>])([+-]?[1-9]?|[1-9]?[+-]?)$")
+
+
+class _YamlParser:
+    def __init__(self, text: str) -> None:
+        self.lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        self.pos = 0
+
+    def _next_meaningful(self, start: int | None = None) -> tuple[int, int, str] | None:
+        idx = self.pos if start is None else start
+        n = len(self.lines)
+        while idx < n:
+            raw = self.lines[idx]
+            stripped_comment = _strip_yaml_comment(raw)
+            content = stripped_comment.strip()
+            if not content:
+                idx += 1
+                continue
+            indent = _line_indent(raw, idx + 1)
+            if indent == 0 and content in ("---", "..."):
+                idx += 1
+                continue
+            return idx, indent, stripped_comment[indent:]
+        return None
+
+    def parse(self) -> Any:
+        nxt = self._next_meaningful()
+        if nxt is None:
+            return None
+        self.pos, indent, _ = nxt
+        return self._parse_block(indent)
+
+    def _parse_block(self, min_indent: int) -> Any:
+        nxt = self._next_meaningful()
+        if nxt is None:
+            return None
+        idx, indent, content = nxt
+        if indent < min_indent:
+            return None
+        self.pos = idx
+        if content == "-" or content.startswith("- "):
+            return self._parse_sequence(indent)
+        if _split_key_value(content, idx + 1) is not None:
+            return self._parse_mapping(indent)
+        self.pos = idx + 1
+        return _parse_inline_value(content, idx + 1)
+
+    def _parse_sequence(self, seq_indent: int) -> list[Any]:
+        items: list[Any] = []
+        while True:
+            nxt = self._next_meaningful()
+            if nxt is None:
+                break
+            idx, indent, content = nxt
+            if indent != seq_indent or not (content == "-" or content.startswith("- ")):
+                break
+            self.pos = idx + 1
+            after_dash = content[1:]
+            spaces = len(after_dash) - len(after_dash.lstrip(" "))
+            rest = after_dash.lstrip(" ")
+            if not rest:
+                child = self._next_meaningful()
+                if child is not None and child[1] > seq_indent:
+                    items.append(self._parse_block(child[1]))
+                else:
+                    items.append(None)
+                continue
+
+            if rest == "-" or rest.startswith("- "):
+                # Inline nested sequence, e.g. `- - item`
+                sub_indent = seq_indent + 1 + spaces
+                saved_line = self.lines[idx]
+                self.lines[idx] = (" " * sub_indent) + rest
+                self.pos = idx
+                try:
+                    items.append(self._parse_sequence(sub_indent))
+                finally:
+                    self.lines[idx] = saved_line
+                continue
+
+            kv = _split_key_value(rest, idx + 1)
+            if kv is not None:
+                map_indent = seq_indent + 1 + spaces
+                item_map: dict[str, Any] = {
+                    kv[0]: self._parse_mapping_value(kv[1], map_indent, idx + 1)
+                }
+                more = self._parse_mapping(map_indent)
+                item_map.update(more)
+                items.append(item_map)
+                continue
+
+            items.append(_parse_inline_value(rest, idx + 1))
+        return items
+
+    def _parse_mapping(self, map_indent: int) -> dict[str, Any]:
+        mapping: dict[str, Any] = {}
+        while True:
+            nxt = self._next_meaningful()
+            if nxt is None:
+                break
+            idx, indent, content = nxt
+            if indent != map_indent:
+                break
+            if content == "-" or content.startswith("- "):
+                break
+            kv = _split_key_value(content, idx + 1)
+            if kv is None:
+                raise YamlParseError(f"Line {idx + 1}: expected mapping entry, got {content!r}")
+            self.pos = idx + 1
+            key, val_part = kv
+            mapping[key] = self._parse_mapping_value(val_part, map_indent, idx + 1)
+        return mapping
+
+    def _parse_mapping_value(self, val_part: str, parent_indent: int, lineno: int) -> Any:
+        m = _BLOCK_SCALAR_RE.match(val_part)
+        if m:
+            style, modifiers = m.groups()
+            return self._parse_block_scalar(style, modifiers, parent_indent)
+
+        if val_part == "":
+            nxt = self._next_meaningful()
+            if nxt is None:
+                return None
+            _, next_indent, next_content = nxt
+            if next_indent == parent_indent and (
+                next_content == "-" or next_content.startswith("- ")
+            ):
+                return self._parse_sequence(next_indent)
+            if next_indent > parent_indent:
+                return self._parse_block(next_indent)
+            return None
+
+        return _parse_inline_value(val_part, lineno)
+
+    def _parse_block_scalar(self, style: str, modifiers: str, parent_indent: int) -> str:
+        chomp = "clip"
+        explicit_indent: int | None = None
+        for ch in modifiers:
+            if ch == "-":
+                chomp = "strip"
+            elif ch == "+":
+                chomp = "keep"
+            elif ch.isdigit():
+                explicit_indent = int(ch)
+
+        n = len(self.lines)
+        block_indent: int | None = (
+            parent_indent + explicit_indent if explicit_indent is not None else None
+        )
+
+        scan = self.pos
+        if block_indent is None:
+            while scan < n:
+                raw = self.lines[scan]
+                if raw.strip() == "":
+                    scan += 1
+                    continue
+                ind = _line_indent(raw, scan + 1)
+                if ind <= parent_indent:
+                    return ""
+                block_indent = ind
+                break
+            if block_indent is None:
+                self.pos = n
+                return ""
+
+        collected: list[str] = []
+        while self.pos < n:
+            raw = self.lines[self.pos]
+            if raw.strip() == "":
+                # Only preserve blank lines that belong to the block (don't swallow trailing blanks past EOF)
+                collected.append("")
+                self.pos += 1
+                continue
+            ind = _line_indent(raw, self.pos + 1)
+            if ind < block_indent:
+                break
+            collected.append(raw[block_indent:])
+            self.pos += 1
+
+        # Trim trailing empty lines for clip/strip; keep tracks them
+        trailing_empties = 0
+        while collected and collected[-1] == "":
+            collected.pop()
+            trailing_empties += 1
+
+        if not collected:
+            return "\n" * trailing_empties if chomp == "keep" else ""
+
+        if style == "|":
+            body = "\n".join(collected)
+        else:
+            body = _fold_block_lines(collected)
+
+        if chomp == "strip":
+            return body
+        if chomp == "keep":
+            return body + "\n" * (trailing_empties + 1)
+        return body + "\n"
+
+
+def _fold_block_lines(lines: list[str]) -> str:
+    """Fold YAML `>` lines: single newlines become spaces, blank/indented lines stay separate."""
+    out: list[str] = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        if line == "":
+            out.append("")
+            i += 1
+            continue
+        if line.startswith((" ", "\t")):
+            out.append(line)
+            i += 1
+            continue
+        # Plain paragraph lines fold with spaces until blank or indented line
+        para = [line]
+        while i + 1 < n and lines[i + 1] != "" and not lines[i + 1].startswith((" ", "\t")):
+            i += 1
+            para.append(lines[i])
+        out.append(" ".join(para))
+        i += 1
+    return "\n".join(out)
+
+
+def parse_yaml_subset(text: str) -> Any:
+    """Parse a YAML subset (mappings, sequences, flow lists/maps, scalars, `|`/`>`, comments)."""
+    return _YamlParser(text).parse()
+
+
+# ---------------------------------------------------------------------------
+# Release body fixture rendering
+# ---------------------------------------------------------------------------
+
+
+def render_release_body(template_text: str, version: str, sha256sums: str) -> str:
+    """Render release body template with version and SHA256SUMS.txt contents."""
+    ver = version.strip()
+    sums = sha256sums.strip()
+    if not ver:
+        raise ValueError("version must not be empty")
+    if not sums:
+        raise ValueError("sha256sums must not be empty")
+    rendered = template_text.replace("{{VERSION}}", ver).replace("{{SHA256SUMS}}", sums)
+    leftover = re.findall(r"\{\{[A-Za-z0-9_]+\}\}", rendered)
+    if leftover:
+        raise ValueError(f"Unrendered template placeholders remain: {leftover}")
+    return rendered
+
+
+# ---------------------------------------------------------------------------
+# Release contract checks
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ContractReport:
+    write_first: bool
+    checks: dict[str, list[str]]
+
+    @property
+    def passed(self) -> bool:
+        return all(not errs for errs in self.checks.values())
+
+
+def load_manifest(manifest_path: Path = MANIFEST_PATH) -> dict[str, Any]:
+    return json.loads(manifest_path.read_text(encoding="utf-8"))
+
+
+def _as_list(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, list):
+        return [str(v) for v in value]
+    return [str(value)]
+
+
+def collect_release_jobs(workflow: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    """Return `(job_id, job_dict)` for `release` and jobs transitively depending on it."""
+    jobs = workflow.get("jobs")
+    if not isinstance(jobs, dict) or "release" not in jobs:
+        return []
+
+    selected: set[str] = {"release"}
+    changed = True
+    while changed:
+        changed = False
+        for job_id, job_cfg in jobs.items():
+            if job_id in selected or not isinstance(job_cfg, dict):
+                continue
+            needs = set(_as_list(job_cfg.get("needs")))
+            if needs & selected:
+                selected.add(job_id)
+                changed = True
+
+    # Order with `release` first, then topological order over `needs`
+    ordered: list[tuple[str, dict[str, Any]]] = []
+    remaining = set(selected)
+    while remaining:
+        progressed = False
+        for job_id in list(jobs.keys()):
+            if job_id not in remaining:
+                continue
+            job_cfg = jobs[job_id]
+            needs = set(_as_list(job_cfg.get("needs"))) if isinstance(job_cfg, dict) else set()
+            if not (needs & remaining):
+                if isinstance(job_cfg, dict):
+                    ordered.append((job_id, job_cfg))
+                remaining.remove(job_id)
+                progressed = True
+        if not progressed:
+            for job_id in sorted(remaining):
+                job_cfg = jobs[job_id]
+                if isinstance(job_cfg, dict):
+                    ordered.append((job_id, job_cfg))
+            break
+    return ordered
+
+
+def _iter_job_steps(release_jobs: list[tuple[str, dict[str, Any]]]) -> list[tuple[str, dict[str, Any]]]:
+    out: list[tuple[str, dict[str, Any]]] = []
+    for job_id, job_cfg in release_jobs:
+        steps = job_cfg.get("steps")
+        if isinstance(steps, list):
+            for step in steps:
+                if isinstance(step, dict):
+                    out.append((job_id, step))
+    return out
+
+
+def _job_run_scripts(release_jobs: list[tuple[str, dict[str, Any]]]) -> list[tuple[str, str]]:
+    scripts: list[tuple[str, str]] = []
+    for job_id, step in _iter_job_steps(release_jobs):
+        run = step.get("run")
+        if isinstance(run, str) and run.strip():
+            scripts.append((job_id, run))
+    return scripts
+
+
+def _extract_matrix_entries(release_job: dict[str, Any]) -> list[dict[str, Any]]:
+    strategy = release_job.get("strategy")
+    if not isinstance(strategy, dict):
+        return []
+    matrix = strategy.get("matrix")
+    if not isinstance(matrix, dict):
+        return []
+    include = matrix.get("include")
+    if isinstance(include, list):
+        return [entry for entry in include if isinstance(entry, dict)]
+    targets = matrix.get("target")
+    if isinstance(targets, list):
+        return [{"target": t} for t in targets]
+    return []
+
+
+def check_release_targets(workflow: dict[str, Any], manifest: dict[str, Any]) -> list[str]:
+    errors: list[str] = []
+    on_cfg = workflow.get("on")
+    if not isinstance(on_cfg, dict):
+        errors.append("workflow missing `on` trigger mapping")
+    else:
+        push_cfg = on_cfg.get("push")
+        tags = _as_list(push_cfg.get("tags")) if isinstance(push_cfg, dict) else []
+        if not any(t.startswith("v") or t.startswith("refs/tags/v") for t in tags):
+            errors.append(f"workflow `on.push.tags` must trigger on `v*` tags (found {tags!r})")
+
+    jobs = workflow.get("jobs")
+    if not isinstance(jobs, dict) or not isinstance(jobs.get("release"), dict):
+        errors.append("workflow missing `jobs.release` mapping")
+        return errors
+
+    release_job = jobs["release"]
+    if_expr = str(release_job.get("if") or "")
+    if "refs/tags/v" not in if_expr:
+        errors.append(f"`jobs.release.if` must guard on `refs/tags/v` (found {if_expr!r})")
+
+    entries = _extract_matrix_entries(release_job)
+    observed_targets = [str(e.get("target", "")) for e in entries if e.get("target")]
+    expected_targets = set(manifest["required_targets"])
+    forbidden_targets = set(manifest["forbidden_targets"])
+
+    if set(observed_targets) != expected_targets:
+        errors.append(
+            "release matrix targets mismatch: "
+            f"expected {sorted(expected_targets)}, found {observed_targets}"
+        )
+
+    for bad in forbidden_targets:
+        if bad in observed_targets:
+            errors.append(f"forbidden target {bad!r} present in release matrix")
+
+    release_jobs = collect_release_jobs(workflow)
+    serialized = json.dumps(release_jobs)
+    for bad in forbidden_targets:
+        if bad in serialized:
+            errors.append(f"forbidden target {bad!r} referenced in release jobs")
+
+    return errors
+
+
+def check_build_and_archives(workflow: dict[str, Any], manifest: dict[str, Any]) -> list[str]:
+    errors: list[str] = []
+    release_jobs = collect_release_jobs(workflow)
+    if not release_jobs:
+        return ["workflow missing `jobs.release`"]
+
+    release_job = release_jobs[0][1]
+    entries = _extract_matrix_entries(release_job)
+    by_target = {str(e.get("target")): e for e in entries if e.get("target")}
+
+    # Verify cargo build -p texure-server (and not placeholder -p texure)
+    release_scripts = [run for jid, run in _job_run_scripts(release_jobs) if jid == "release"]
+    joined_release_runs = "\n".join(release_scripts)
+
+    if not re.search(r"cargo\s+build\b[^\n]*--release\b[^\n]*-p\s+texure-server\b", joined_release_runs) and not re.search(
+        r"cargo\s+build\b[^\n]*-p\s+texure-server\b[^\n]*--release\b", joined_release_runs
+    ):
+        errors.append("release build step must invoke `cargo build --release ... -p texure-server`")
+
+    if re.search(r"-p\s+texure(?:\s|$)", joined_release_runs):
+        errors.append("release build step still references placeholder `-p texure` instead of `-p texure-server`")
+
+    all_release_json = json.dumps(release_jobs)
+    expected_binaries: dict[str, str] = manifest["binaries"]
+    expected_exts: dict[str, str] = manifest["archive_extensions"]
+
+    for target, expected_bin in expected_binaries.items():
+        entry = by_target.get(target)
+        if entry is None:
+            errors.append(f"missing release matrix entry for target {target!r}")
+            continue
+
+        # Binary name check (matrix `binary_name` or `binary` or script reference)
+        bin_val = entry.get("binary_name") or entry.get("binary")
+        if bin_val is not None:
+            if str(bin_val) != expected_bin:
+                errors.append(
+                    f"target {target}: expected binary_name {expected_bin!r}, found {bin_val!r}"
+                )
+        elif expected_bin not in joined_release_runs:
+            errors.append(
+                f"target {target}: expected binary {expected_bin!r} in matrix or release steps"
+            )
+
+        # Archive extension + versioned naming (`texure-server-<tag>-<target>.<ext>`)
+        ext = expected_exts[target]
+        asset_val = entry.get("asset_name") or entry.get("archive_name") or entry.get("asset")
+        if asset_val is not None:
+            asset_str = str(asset_val)
+            has_prefix = "texure-server-" in asset_str
+            has_tag = any(tok in asset_str for tok in ("github.ref_name", "GITHUB_REF_NAME", "tag", "version"))
+            has_target = (target in asset_str) or ("matrix.target" in asset_str)
+            has_ext = asset_str.endswith(ext)
+            if not (has_prefix and has_tag and has_target and has_ext):
+                errors.append(
+                    f"target {target}: archive name {asset_str!r} must match "
+                    f"`texure-server-<tag>-<target>{ext}`"
+                )
+        else:
+            # Allow dynamic construction in packaging step if not in matrix field
+            has_pattern = (
+                "texure-server-" in all_release_json
+                and ext in all_release_json
+                and any(tok in all_release_json for tok in ("GITHUB_REF_NAME", "github.ref_name", "TAG", "VERSION"))
+            )
+            if not has_pattern:
+                errors.append(
+                    f"target {target}: missing versioned archive pattern `texure-server-<tag>-<target>{ext}`"
+                )
+
+    return errors
+
+
+def check_checksum_step(workflow: dict[str, Any], manifest: dict[str, Any]) -> list[str]:
+    errors: list[str] = []
+    release_jobs = collect_release_jobs(workflow)
+    if not release_jobs:
+        return ["workflow missing `jobs.release`"]
+
+    checksum_file = manifest["checksum_file"]
+    scripts = _job_run_scripts(release_jobs)
+    found = any(
+        checksum_file in run and ("sha256sum" in run or "shasum -a 256" in run or "Get-FileHash" in run)
+        for _, run in scripts
+    )
+    if not found:
+        errors.append(f"release pipeline missing checksum step generating combined `{checksum_file}` via sha256sum")
+    return errors
+
+
+def check_upload_step(workflow: dict[str, Any], manifest: dict[str, Any]) -> list[str]:
+    errors: list[str] = []
+    release_jobs = collect_release_jobs(workflow)
+    if not release_jobs:
+        return ["workflow missing `jobs.release`"]
+
+    checksum_file = manifest["checksum_file"]
+    steps = _iter_job_steps(release_jobs)
+    release_steps = [
+        step for _, step in steps
+        if isinstance(step.get("run"), str) and "gh release" in step["run"]
+    ]
+    if not release_steps:
+        errors.append("release pipeline missing `gh release` create/upload step")
+        return errors
+
+    combined_gh_release = "\n".join(str(step["run"]) for step in release_steps)
+    if "gh release create" not in combined_gh_release:
+        errors.append("upload step must create GitHub release with `gh release create`")
+    if "--generate-notes" not in combined_gh_release:
+        errors.append("upload step must pass `--generate-notes` to `gh release create`")
+    if "--notes-file" not in combined_gh_release and "--notes " not in combined_gh_release:
+        errors.append("upload step must pass rendered release body (`--notes-file` or `--notes`)")
+    if checksum_file not in combined_gh_release:
+        errors.append(f"upload step must upload `{checksum_file}`")
+    if ".tar.gz" not in combined_gh_release or ".zip" not in combined_gh_release:
+        errors.append("upload step must upload both `.tar.gz` and `.zip` release archives")
+    if "texure-server-" not in combined_gh_release:
+        errors.append("upload step must reference `texure-server-` release archives")
+
+    return errors
+
+
+def check_cargo_publish_and_pin(
+    workflow: dict[str, Any],
+    server_cargo_toml: dict[str, Any],
+    workspace_cargo_toml: dict[str, Any],
+    manifest: dict[str, Any],
+) -> list[str]:
+    errors: list[str] = []
+    release_jobs = collect_release_jobs(workflow)
+    if not release_jobs:
+        errors.append("workflow missing `jobs.release`")
+    else:
+        token_env = manifest["publish_token_env"]
+        publish_order: list[str] = list(manifest["publish_order"])
+
+        # Inspect both `run` scripts and `env` blocks in release + downstream jobs
+        publish_events: list[tuple[tuple[int, int, int], str]] = []
+        upload_positions: list[tuple[int, int, int]] = []
+        has_token = False
+
+        for idx, (_job_id, job_cfg) in enumerate(release_jobs):
+            job_json = json.dumps(job_cfg)
+            if token_env in job_json:
+                has_token = True
+            for step_idx, step in enumerate(job_cfg.get("steps") or []):
+                if not isinstance(step, dict):
+                    continue
+                run = step.get("run")
+                if not isinstance(run, str):
+                    continue
+                for m in re.finditer(r"gh\s+release\s+create\b", run):
+                    upload_positions.append((idx, step_idx, m.start()))
+                if "cargo publish" in run:
+                    for m in re.finditer(r"cargo\s+publish\b([^\n]*)", run):
+                        cmd = m.group(1)
+                        for crate in publish_order:
+                            if re.search(rf"(?:-p|--package)\s+{re.escape(crate)}\b", cmd):
+                                publish_events.append(((idx, step_idx, m.start()), crate))
+
+        if not has_token:
+            errors.append(f"cargo publish step/job must reference `{token_env}`")
+
+        seen_crates = [crate for _, crate in publish_events]
+        for crate in publish_order:
+            if crate not in seen_crates:
+                errors.append(f"release pipeline missing `cargo publish -p {crate}` step")
+
+        if all(c in seen_crates for c in publish_order):
+            first_pos = {c: next(pos for pos, name in publish_events if name == c) for c in publish_order}
+            if first_pos[publish_order[0]] >= first_pos[publish_order[1]]:
+                errors.append(
+                    f"`cargo publish` order invalid: expected {publish_order[0]} before {publish_order[1]}"
+                )
+
+        if upload_positions and publish_events:
+            earliest_upload = min(upload_positions)
+            earliest_publish = min(pos for pos, _ in publish_events)
+            if earliest_publish <= earliest_upload:
+                errors.append(
+                    "`cargo publish` must run after `gh release create` succeeds"
+                )
+
+    # Check crates/texure-server/Cargo.toml pins texure-contract version
+    deps = server_cargo_toml.get("dependencies")
+    contract_dep = deps.get("texure-contract") if isinstance(deps, dict) else None
+    ws_version = (
+        workspace_cargo_toml.get("workspace", {}).get("package", {}).get("version")
+        if isinstance(workspace_cargo_toml, dict)
+        else None
+    )
+
+    if not isinstance(contract_dep, dict) or "version" not in contract_dep:
+        errors.append(
+            "crates/texure-server/Cargo.toml `[dependencies].texure-contract` must pin `version` alongside `path`"
+        )
+    elif ws_version and str(contract_dep["version"]).lstrip("=^~") != str(ws_version):
+        errors.append(
+            f"crates/texure-server/Cargo.toml pins texure-contract={contract_dep['version']!r}, "
+            f"expected workspace version {ws_version!r}"
+        )
+
+    return errors
+
+
+def _normalize_heading(text: str) -> str:
+    cleaned = text.strip().lstrip("#").strip()
+    cleaned = re.sub(r"^[0-9]+[.)]\s*", "", cleaned)
+    cleaned = cleaned.replace("`", "")
+    cleaned = re.sub(r"[^a-z0-9]+", " ", cleaned.lower()).strip()
+    return cleaned
+
+
+def check_runbook_and_reference(
+    repo_root: Path, ci_text: str, manifest: dict[str, Any]
+) -> list[str]:
+    errors: list[str] = []
+    runbook_rel = manifest["runbook_path"]
+    runbook_path = repo_root / runbook_rel
+    if not runbook_path.is_file():
+        errors.append(f"required release runbook missing: `{runbook_rel}`")
+    else:
+        runbook_text = runbook_path.read_text(encoding="utf-8")
+        headings = [
+            _normalize_heading(line)
+            for line in runbook_text.splitlines()
+            if line.lstrip().startswith("#")
+        ]
+        for expected_section in manifest["required_runbook_sections"]:
+            norm_expected = _normalize_heading(expected_section)
+            if not any(norm_expected in h for h in headings):
+                errors.append(
+                    f"`{runbook_rel}` missing required section heading: {expected_section!r}"
+                )
+
+    # Runbook link/reference must exist in ci.yml, docs/repo-map.md, or README.md
+    ref_candidates = [ci_text]
+    for rel in ("docs/repo-map.md", "README.md"):
+        p = repo_root / rel
+        if p.is_file():
+            ref_candidates.append(p.read_text(encoding="utf-8"))
+
+    if not any("release-runbook.md" in txt for txt in ref_candidates):
+        errors.append(
+            "missing runbook link/reference to `docs/release-runbook.md` in `.github/workflows/ci.yml`, "
+            "`docs/repo-map.md`, or `README.md`"
+        )
+    return errors
+
+
+def evaluate_release_contract(
+    repo_root: Path = DEFAULT_REPO_ROOT, manifest: dict[str, Any] | None = None
+) -> ContractReport:
+    """Evaluate all release contract assertions against `repo_root`."""
+    cfg = manifest if manifest is not None else load_manifest()
+    ci_path = repo_root / cfg["ci_workflow"]
+    ci_text = ci_path.read_text(encoding="utf-8")
+    workflow = parse_yaml_subset(ci_text)
+    if not isinstance(workflow, dict):
+        raise ValueError(f"{ci_path} did not parse to a YAML mapping")
+
+    server_cargo = tomllib.loads((repo_root / cfg["server_cargo_toml"]).read_text(encoding="utf-8"))
+    workspace_cargo = tomllib.loads(
+        (repo_root / cfg["workspace_cargo_toml"]).read_text(encoding="utf-8")
+    )
+
+    checks = {
+        "targets": check_release_targets(workflow, cfg),
+        "build_and_archives": check_build_and_archives(workflow, cfg),
+        "checksum_step": check_checksum_step(workflow, cfg),
+        "upload_step": check_upload_step(workflow, cfg),
+        "cargo_publish_and_pin": check_cargo_publish_and_pin(
+            workflow, server_cargo, workspace_cargo, cfg
+        ),
+        "runbook_and_reference": check_runbook_and_reference(repo_root, ci_text, cfg),
+    }
+    return ContractReport(write_first=bool(cfg.get("write_first", WRITE_FIRST)), checks=checks)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Validate texure release pipeline contract.")
+    parser.add_argument("--repo-root", type=Path, default=DEFAULT_REPO_ROOT)
+    parser.add_argument("--manifest", type=Path, default=MANIFEST_PATH)
+    parser.add_argument("--json", action="store_true", help="Emit JSON summary.")
+    args = parser.parse_args(argv)
+
+    manifest = load_manifest(args.manifest)
+    report = evaluate_release_contract(args.repo_root, manifest)
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "write_first": report.write_first,
+                    "passed": report.passed,
+                    "checks": report.checks,
+                },
+                indent=2,
+            )
+        )
+    else:
+        print(f"Release contract check (write_first={report.write_first}):")
+        for name, errs in report.checks.items():
+            status = "PASS" if not errs else "FAIL"
+            print(f"  [{status}] {name}")
+            for err in errs:
+                print(f"         - {err}")
+
+    return 0 if report.passed else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
