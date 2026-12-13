@@ -1,13 +1,14 @@
-"""Write-first contract tests for the release pipeline (#165).
+"""Contract tests for the release pipeline (#165, #166).
 
-Parser, fixture, and synthetic-contract unit tests must PASS.
-Live repository contract assertions against `.github/workflows/ci.yml`,
-`crates/texure-server/Cargo.toml`, and `docs/release-runbook.md` are
-intentionally RED until the release pipeline implementation lands.
+Validates the YAML subset parser, fixture rendering, synthetic regressions,
+and live repository compliance against `.github/workflows/ci.yml`,
+`crates/texure-server/Cargo.toml`, and `docs/release-runbook.md`.
 """
 
 from __future__ import annotations
 
+import contextlib
+import io
 import sys
 import tempfile
 import unittest
@@ -30,6 +31,7 @@ from release_contract import (  # noqa: E402
     check_upload_step,
     evaluate_release_contract,
     load_manifest,
+    main as release_contract_main,
     parse_yaml_subset,
     render_release_body,
 )
@@ -186,7 +188,9 @@ steps:
         self.assertIn("release", doc["jobs"])
         matrix_include = doc["jobs"]["release"]["strategy"]["matrix"]["include"]
         self.assertEqual(len(matrix_include), 3)
-        self.assertIn("run", doc["jobs"]["release"]["steps"][-1])
+        self.assertTrue(any("run" in step for step in doc["jobs"]["release"]["steps"]))
+        self.assertIn("uses", doc["jobs"]["release"]["steps"][-1])
+        self.assertIn("release-publish", doc["jobs"])
 
     def test_rejects_tab_indentation(self) -> None:
         with self.assertRaises(YamlParseError):
@@ -197,9 +201,9 @@ class TestReleaseFixturesAndValidator(unittest.TestCase):
     """Unit tests for fixtures, template rendering, and contract validator logic."""
 
     def test_write_first_registered_in_module_and_manifest(self) -> None:
-        self.assertTrue(WRITE_FIRST)
+        self.assertFalse(WRITE_FIRST)
         manifest = load_manifest()
-        self.assertTrue(manifest["write_first"])
+        self.assertFalse(manifest["write_first"])
         self.assertEqual(
             manifest["required_targets"],
             [
@@ -238,6 +242,43 @@ class TestReleaseFixturesAndValidator(unittest.TestCase):
             render_release_body(template_text, "", sample_sums)
         with self.assertRaises(ValueError):
             render_release_body(template_text, sample_version, "   ")
+
+    def test_render_body_cli_writes_output_file(self) -> None:
+        sample_sums = "\n".join(
+            [
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  texure-server-v0.1.0-aarch64-unknown-linux-gnu.tar.gz",
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  texure-server-v0.1.0-x86_64-pc-windows-msvc.zip",
+                "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc  texure-server-v0.1.0-x86_64-unknown-linux-gnu.tar.gz",
+            ]
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sums_path = root / "SHA256SUMS.txt"
+            out_path = root / "nested" / "release-body.md"
+            sums_path.write_text(sample_sums + "\n", encoding="utf-8")
+
+            rc = release_contract_main(
+                [
+                    "--render-body",
+                    "--version",
+                    "v0.1.0",
+                    "--checksums-file",
+                    str(sums_path),
+                    "--output",
+                    str(out_path),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            rendered = out_path.read_text(encoding="utf-8")
+            self.assertIn("## texure-server v0.1.0", rendered)
+            self.assertIn("texure-server-v0.1.0-aarch64-unknown-linux-gnu.tar.gz", rendered)
+            self.assertIn("texure-server-v0.1.0-x86_64-pc-windows-msvc.zip", rendered)
+            self.assertIn("texure-server-v0.1.0-x86_64-unknown-linux-gnu.tar.gz", rendered)
+            self.assertNotIn("{{", rendered)
+
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    release_contract_main(["--render-body", "--version", "v0.1.0"])
 
     def test_synthetic_compliant_repo_passes_and_regressions_fail(self) -> None:
         manifest = load_manifest()
@@ -310,7 +351,7 @@ class TestReleaseFixturesAndValidator(unittest.TestCase):
 
 
 class TestLiveRepoReleaseContract(unittest.TestCase):
-    """Write-first RED contract assertions against live repository files."""
+    """Live repository release contract assertions."""
 
     @classmethod
     def setUpClass(cls) -> None:
