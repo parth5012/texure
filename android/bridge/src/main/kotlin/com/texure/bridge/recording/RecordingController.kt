@@ -66,6 +66,15 @@ class RecordingController(
     private val lifecycleLock = Any()
     private val muteCount = AtomicInteger(0)
 
+    /**
+     * Notified (outside session locks) after the buffered trace changes
+     * (event appended or cleared), so observers like the overlay can refresh
+     * derived counts. Invoked on the appending thread; observers must hop
+     * threads themselves if needed.
+     */
+    @Volatile
+    var onEventsChanged: (() -> Unit)? = null
+
     private var hookState: HookState = HookState.IDLE
     private var currentGeneration: Long = 0L
     private var activeSession: Session? = null
@@ -124,6 +133,7 @@ class RecordingController(
     fun clear() {
         val session = synchronized(lifecycleLock) { activeSession } ?: return
         synchronized(session) { session.events.clear() }
+        onEventsChanged?.invoke()
     }
 
     fun export(): JSONObject {
@@ -182,6 +192,7 @@ class RecordingController(
             session.lastActionTime = t
             session.events.add(RecordedAction(session.seq++, t, action, node, value, key, ms))
         }
+        onEventsChanged?.invoke()
     }
 
     /** Commits pending typed text when the user moves on to another target. */

@@ -9,6 +9,8 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.IBinder
 import android.provider.Settings
 import android.view.Gravity
@@ -44,6 +46,7 @@ class BridgeOverlay(
     private var recordBtn: Button? = null
     private var grantPermBtn: Button? = null
     private var showQr = false
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var bridgeService: BridgeService? = null
     private var isBound = false
 
@@ -59,6 +62,7 @@ class BridgeOverlay(
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
+            bridgeService?.getRecordingController()?.onEventsChanged = null
             bridgeService = null
             isBound = false
             updateDisplay()
@@ -305,6 +309,11 @@ class BridgeOverlay(
         val running = bridgeService?.isRunning() == true
         val portConflict = bridgeService?.isPortConflict() == true
         val recordingController = bridgeService?.getRecordingController()
+        // Keep the displayed event count live: refresh on every appended
+        // event (both PORT_IN_USE and running branches share recordingStatus).
+        recordingController?.onEventsChanged = {
+            mainHandler.post { if (overlayContainer != null) updateDisplay() }
+        }
         val isRecording = recordingController?.isRecording() == true
 
         startStopBtn?.text = if (running) "Stop Service" else "Start Service"
@@ -388,6 +397,7 @@ class BridgeOverlay(
      * and clears the keep-screen-on window flag.
      */
     fun detach() {
+        bridgeService?.getRecordingController()?.onEventsChanged = null
         val act = activity
         val ownedOverlay = overlayContainer != null
         if (ownedOverlay && BridgeService.activeActivity == act) {
