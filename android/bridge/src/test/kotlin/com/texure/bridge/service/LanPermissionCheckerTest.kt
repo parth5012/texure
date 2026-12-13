@@ -250,8 +250,8 @@ class LanPermissionCheckerTest {
         } finally {
             occupied2.close()
         }
-        // Failed restart called stopSelf(): onDestroy must not clear the
-        // preserved recording either (flag carried through destruction).
+        // onDestroy must not clear the preserved recording either (flag
+        // carried through destruction; stopSelf() is skipped while recording).
         controller.onDestroy()
         assertTrue("Expected recording to survive onDestroy after failed restart", rcAfter.isRecording())
         assertSame(rcAfter, controller.getRecordingController())
