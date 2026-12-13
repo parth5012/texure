@@ -583,8 +583,8 @@ Full LLD for Gradle plugin: [docs/lld-plugin.md](docs/lld-plugin.md).
   - `docs/release-runbook.md` did not exist yet.
 - **Decision (all 6 HITL decisions agreed with user):**
   1. **Target matrix (3 Rust server targets only):**
-     - `x86_64-unknown-linux-gnu` (`ubuntu-latest`)
-     - `aarch64-unknown-linux-gnu` (Linux ARM64)
+     - `x86_64-unknown-linux-gnu` (`ubuntu-22.04` for glibc 2.35 compatibility; initially `ubuntu-latest`)
+     - `aarch64-unknown-linux-gnu` (`ubuntu-24.04-arm`)
      - `x86_64-pc-windows-msvc` (`windows-latest`)
      - Dropped `aarch64-apple-darwin` (macOS) from v1 release builds; Android bridge/gradle-plugin stays on `mavenLocal` + in-repo examples for v1, and `companion` stays out of this release pipeline.
   2. **Package, binary, and archive naming convention:**

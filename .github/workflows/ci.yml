@@ -193,6 +193,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          shopt -s nullglob
           cd dist
           mapfile -t archives < <(printf '%s\n' texure-server-*.tar.gz texure-server-*.zip | LC_ALL=C sort)
           if [ "${#archives[@]}" -ne 3 ]; then
@@ -218,16 +219,8 @@ jobs:
               dist/texure-server-*.tar.gz dist/texure-server-*.zip dist/SHA256SUMS.txt \
               --clobber
             gh release view "${{ github.ref_name }}" --json body -q .body > dist/existing-body.md
-            python3 - <<'PY'
-          from pathlib import Path
-          new_top = Path("dist/release-body.md").read_text(encoding="utf-8").strip()
-          existing = Path("dist/existing-body.md").read_text(encoding="utf-8")
-          marker = "## What's Changed"
-          idx = existing.find(marker)
-          merged = f"{new_top}\n\n{existing[idx:].strip()}\n" if idx != -1 else f"{new_top}\n"
-          Path("dist/merged-body.md").write_text(merged, encoding="utf-8")
-          PY
-            gh release edit "${{ github.ref_name }}" --notes-file dist/merged-body.md
+            python3 -c 'from pathlib import Path; top = Path("dist/release-body.md").read_text(encoding="utf-8").strip(); existing = Path("dist/existing-body.md").read_text(encoding="utf-8"); marker = "## What\x27s Changed"; idx = existing.find(marker); merged = f"{top}\n\n{existing[idx:].strip()}\n" if idx != -1 else f"{top}\n"; Path("dist/merged-body.md").write_text(merged, encoding="utf-8")'
+            gh release edit "${{ github.ref_name }}" --draft=false --notes-file dist/merged-body.md
           else
             gh release create "${{ github.ref_name }}" \
               dist/texure-server-*.tar.gz dist/texure-server-*.zip dist/SHA256SUMS.txt \
@@ -270,8 +263,10 @@ jobs:
               break
             fi
             rm -f "$log"
-            echo "cargo publish -p texure-contract attempt $attempt failed; retrying..."
-            sleep 10
+            if [ "$attempt" -lt 3 ]; then
+              echo "cargo publish -p texure-contract attempt $attempt failed; retrying..."
+              sleep 10
+            fi
           done
           if [ "$contract_published" != "true" ]; then
             echo "Failed to publish texure-contract after 3 attempts" >&2
@@ -294,8 +289,10 @@ jobs:
               exit 0
             fi
             rm -f "$log"
-            echo "cargo publish -p texure-server attempt $attempt failed; retrying after index wait..."
-            sleep 15
+            if [ "$attempt" -lt 6 ]; then
+              echo "cargo publish -p texure-server attempt $attempt failed; retrying after index wait..."
+              sleep 15
+            fi
           done
           echo "Failed to publish texure-server after 6 attempts" >&2
           exit 1
