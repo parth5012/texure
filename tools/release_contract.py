@@ -13,6 +13,10 @@ import argparse
 import json
 import re
 import sys
+
+if sys.version_info < (3, 11):
+    raise RuntimeError("tools/release_contract.py requires Python 3.11+ (stdlib tomllib)")
+
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -262,7 +266,10 @@ def _parse_inline_value(raw: str, lineno: int) -> Any:
             kv = _split_key_value(part, lineno)
             if kv is None:
                 raise YamlParseError(f"Line {lineno}: expected key: value in flow mapping item {part!r}")
-            out[kv[0]] = _parse_inline_value(kv[1], lineno)
+            key = kv[0]
+            if key in out:
+                raise YamlParseError(f"Line {lineno}: duplicate mapping key {key!r}")
+            out[key] = _parse_inline_value(kv[1], lineno)
         return out
     if s in ("true", "True", "TRUE"):
         return True
@@ -364,7 +371,10 @@ class _YamlParser:
                     kv[0]: self._parse_mapping_value(kv[1], map_indent, idx + 1)
                 }
                 more = self._parse_mapping(map_indent)
-                item_map.update(more)
+                for mk, mv in more.items():
+                    if mk in item_map:
+                        raise YamlParseError(f"Line {idx + 1}: duplicate mapping key {mk!r}")
+                    item_map[mk] = mv
                 items.append(item_map)
                 continue
 
@@ -387,6 +397,8 @@ class _YamlParser:
                 raise YamlParseError(f"Line {idx + 1}: expected mapping entry, got {content!r}")
             self.pos = idx + 1
             key, val_part = kv
+            if key in mapping:
+                raise YamlParseError(f"Line {idx + 1}: duplicate mapping key {key!r}")
             mapping[key] = self._parse_mapping_value(val_part, map_indent, idx + 1)
         return mapping
 
@@ -479,18 +491,27 @@ class _YamlParser:
 
 
 def _fold_block_lines(lines: list[str]) -> str:
-    """Fold YAML `>` lines: single newlines become spaces, blank/indented lines stay separate."""
+    """Fold YAML `>` lines per YAML 1.2: single blank line between paragraphs = one `\\n`."""
     out: list[str] = []
     i = 0
     n = len(lines)
+    prev_was_indented = False
     while i < n:
         line = lines[i]
         if line == "":
-            out.append("")
-            i += 1
+            blank_start = i
+            while i < n and lines[i] == "":
+                i += 1
+            blank_count = i - blank_start
+            next_is_indented = i < n and lines[i].startswith((" ", "\t"))
+            if blank_start == 0 or i >= n or prev_was_indented or next_is_indented:
+                out.extend([""] * blank_count)
+            else:
+                out.extend([""] * (blank_count - 1))
             continue
         if line.startswith((" ", "\t")):
             out.append(line)
+            prev_was_indented = True
             i += 1
             continue
         # Plain paragraph lines fold with spaces until blank or indented line
@@ -499,6 +520,7 @@ def _fold_block_lines(lines: list[str]) -> str:
             i += 1
             para.append(lines[i])
         out.append(" ".join(para))
+        prev_was_indented = False
         i += 1
     return "\n".join(out)
 
@@ -514,14 +536,22 @@ def parse_yaml_subset(text: str) -> Any:
 
 
 def render_release_body(template_text: str, version: str, sha256sums: str) -> str:
-    """Render release body template with version and SHA256SUMS.txt contents."""
+    """Render release body template with version, crate version, and SHA256SUMS.txt."""
     ver = version.strip()
     sums = sha256sums.strip()
     if not ver:
         raise ValueError("version must not be empty")
     if not sums:
         raise ValueError("sha256sums must not be empty")
-    rendered = template_text.replace("{{VERSION}}", ver).replace("{{SHA256SUMS}}", sums)
+    for required in ("{{VERSION}}", "{{CRATE_VERSION}}", "{{SHA256SUMS}}"):
+        if required not in template_text:
+            raise ValueError(f"Release body template missing required placeholder: {required}")
+    crate_ver = ver[1:] if ver.startswith("v") else ver
+    rendered = (
+        template_text.replace("{{VERSION}}", ver)
+        .replace("{{CRATE_VERSION}}", crate_ver)
+        .replace("{{SHA256SUMS}}", sums)
+    )
     leftover = re.findall(r"\{\{[A-Za-z0-9_]+\}\}", rendered)
     if leftover:
         raise ValueError(f"Unrendered template placeholders remain: {leftover}")
@@ -635,6 +665,70 @@ def _extract_matrix_entries(release_job: dict[str, Any]) -> list[dict[str, Any]]
     return []
 
 
+_POSITIVE_TAG_IF_RE = re.compile(
+    r"^(?:\$\{\{\s*)?startsWith\(\s*github\.ref\s*,\s*['\"]refs/tags/v['\"]\s*\)(?:\s*\}\})?$"
+)
+
+
+def _strip_shell_comments(script: str) -> list[str]:
+    """Return non-empty, non-comment logical shell lines with `\\` continuations joined."""
+    joined = re.sub(r"\\\r?\n", " ", script)
+    lines: list[str] = []
+    for raw in joined.splitlines():
+        s = raw.strip()
+        if not s or s.startswith("#"):
+            continue
+        lines.append(s)
+    return lines
+
+
+def _extract_gh_release_cmds(script: str) -> list[str]:
+    """Extract `gh release (create|upload|edit) ...` invocations from a shell script."""
+    cmds: list[str] = []
+    for line in _strip_shell_comments(script):
+        if re.match(r"^(?:echo|printf)\b", line):
+            continue
+        for m in re.finditer(r"\bgh\s+release\s+(?:create|upload)\b[^;&|\n]*", line):
+            cmds.append(m.group(0))
+    return cmds
+
+
+def _effective_env_has(
+    workflow: dict[str, Any], job_cfg: dict[str, Any], step: dict[str, Any], var_name: str
+) -> bool:
+    for container in (workflow, job_cfg, step):
+        env_map = container.get("env")
+        if isinstance(env_map, dict) and var_name in env_map and str(env_map[var_name]).strip():
+            return True
+    run = step.get("run")
+    if isinstance(run, str) and re.search(rf"\b{re.escape(var_name)}\s*=", run):
+        return True
+    return False
+
+
+def _job_ancestors(jobs: dict[str, Any]) -> dict[str, set[str]]:
+    """Compute transitive `needs` ancestors for every job in `jobs`."""
+    direct: dict[str, set[str]] = {}
+    for jid, jcfg in jobs.items():
+        if isinstance(jcfg, dict):
+            direct[jid] = set(_as_list(jcfg.get("needs")))
+        else:
+            direct[jid] = set()
+
+    ancestors: dict[str, set[str]] = {}
+    for jid in direct:
+        seen: set[str] = set()
+        stack = list(direct[jid])
+        while stack:
+            dep = stack.pop()
+            if dep in seen:
+                continue
+            seen.add(dep)
+            stack.extend(direct.get(dep, ()))
+        ancestors[jid] = seen
+    return ancestors
+
+
 def check_release_targets(workflow: dict[str, Any], manifest: dict[str, Any]) -> list[str]:
     errors: list[str] = []
     on_cfg = workflow.get("on")
@@ -643,8 +737,12 @@ def check_release_targets(workflow: dict[str, Any], manifest: dict[str, Any]) ->
     else:
         push_cfg = on_cfg.get("push")
         tags = _as_list(push_cfg.get("tags")) if isinstance(push_cfg, dict) else []
-        if not any(t.startswith("v") or t.startswith("refs/tags/v") for t in tags):
-            errors.append(f"workflow `on.push.tags` must trigger on `v*` tags (found {tags!r})")
+        has_v_glob = any(t in ("v*", "refs/tags/v*") for t in tags)
+        has_negation = any(t.startswith("!v") or t.startswith("!refs/tags/v") for t in tags)
+        if not has_v_glob or has_negation:
+            errors.append(
+                f"workflow `on.push.tags` must include `v*` without `v*` exclusions (found {tags!r})"
+            )
 
     jobs = workflow.get("jobs")
     if not isinstance(jobs, dict) or not isinstance(jobs.get("release"), dict):
@@ -652,9 +750,11 @@ def check_release_targets(workflow: dict[str, Any], manifest: dict[str, Any]) ->
         return errors
 
     release_job = jobs["release"]
-    if_expr = str(release_job.get("if") or "")
-    if "refs/tags/v" not in if_expr:
-        errors.append(f"`jobs.release.if` must guard on `refs/tags/v` (found {if_expr!r})")
+    if_expr = str(release_job.get("if") or "").strip()
+    if not _POSITIVE_TAG_IF_RE.fullmatch(if_expr):
+        errors.append(
+            f"`jobs.release.if` must positively guard on `startsWith(github.ref, 'refs/tags/v')` (found {if_expr!r})"
+        )
 
     entries = _extract_matrix_entries(release_job)
     observed_targets = [str(e.get("target", "")) for e in entries if e.get("target")]
@@ -690,14 +790,26 @@ def check_build_and_archives(workflow: dict[str, Any], manifest: dict[str, Any])
     entries = _extract_matrix_entries(release_job)
     by_target = {str(e.get("target")): e for e in entries if e.get("target")}
 
-    # Verify cargo build -p texure-server (and not placeholder -p texure)
+    # Verify cargo build -p texure-server uses --release and --target ${{ matrix.target }} (no placeholder -p texure)
     release_scripts = [run for jid, run in _job_run_scripts(release_jobs) if jid == "release"]
     joined_release_runs = "\n".join(release_scripts)
 
-    if not re.search(r"cargo\s+build\b[^\n]*--release\b[^\n]*-p\s+texure-server\b", joined_release_runs) and not re.search(
-        r"cargo\s+build\b[^\n]*-p\s+texure-server\b[^\n]*--release\b", joined_release_runs
-    ):
-        errors.append("release build step must invoke `cargo build --release ... -p texure-server`")
+    build_cmds = [
+        line
+        for script in release_scripts
+        for line in _strip_shell_comments(script)
+        if re.search(r"\bcargo\s+build\b", line)
+    ]
+    has_valid_build = any(
+        "--release" in cmd
+        and re.search(r"(?:-p|--package)\s+texure-server\b", cmd)
+        and re.search(r"--target\s+\$\{\{\s*matrix\.target\s*\}\}", cmd)
+        for cmd in build_cmds
+    )
+    if not has_valid_build:
+        errors.append(
+            "release build step must invoke `cargo build --release --target ${{ matrix.target }} -p texure-server`"
+        )
 
     if re.search(r"-p\s+texure(?:\s|$)", joined_release_runs):
         errors.append("release build step still references placeholder `-p texure` instead of `-p texure-server`")
@@ -730,20 +842,23 @@ def check_build_and_archives(workflow: dict[str, Any], manifest: dict[str, Any])
         if asset_val is not None:
             asset_str = str(asset_val)
             has_prefix = "texure-server-" in asset_str
-            has_tag = any(tok in asset_str for tok in ("github.ref_name", "GITHUB_REF_NAME", "tag", "version"))
+            has_tag_expr = any(
+                tok in asset_str
+                for tok in ("github.ref_name", "GITHUB_REF_NAME")
+            )
             has_target = (target in asset_str) or ("matrix.target" in asset_str)
             has_ext = asset_str.endswith(ext)
-            if not (has_prefix and has_tag and has_target and has_ext):
+            if not (has_prefix and has_tag_expr and has_target and has_ext):
                 errors.append(
                     f"target {target}: archive name {asset_str!r} must match "
-                    f"`texure-server-<tag>-<target>{ext}`"
+                    f"`texure-server-${{{{ github.ref_name }}}}-<target>{ext}`"
                 )
         else:
             # Allow dynamic construction in packaging step if not in matrix field
             has_pattern = (
                 "texure-server-" in all_release_json
                 and ext in all_release_json
-                and any(tok in all_release_json for tok in ("GITHUB_REF_NAME", "github.ref_name", "TAG", "VERSION"))
+                and any(tok in all_release_json for tok in ("GITHUB_REF_NAME", "github.ref_name"))
             )
             if not has_pattern:
                 errors.append(
@@ -760,13 +875,27 @@ def check_checksum_step(workflow: dict[str, Any], manifest: dict[str, Any]) -> l
         return ["workflow missing `jobs.release`"]
 
     checksum_file = manifest["checksum_file"]
-    scripts = _job_run_scripts(release_jobs)
-    found = any(
-        checksum_file in run and ("sha256sum" in run or "shasum -a 256" in run or "Get-FileHash" in run)
-        for _, run in scripts
+    esc_file = re.escape(checksum_file)
+    checksum_write_re = re.compile(
+        rf"(?:sha256sum|shasum\s+-a\s+256)\b[^>]*>\s*['\"]?(?:\./)?{esc_file}['\"]?"
+        rf"|Get-FileHash\b[^|\n]*\|[^\n]*(?:Out-File|Set-Content)\b[^\n]*{esc_file}"
     )
+
+    found = False
+    for _, run in _job_run_scripts(release_jobs):
+        for line in _strip_shell_comments(run):
+            if re.match(r"^(?:echo|printf)\b", line):
+                continue
+            if checksum_write_re.search(line):
+                found = True
+                break
+        if found:
+            break
+
     if not found:
-        errors.append(f"release pipeline missing checksum step generating combined `{checksum_file}` via sha256sum")
+        errors.append(
+            f"release pipeline missing checksum step writing `{checksum_file}` via sha256sum"
+        )
     return errors
 
 
@@ -777,27 +906,32 @@ def check_upload_step(workflow: dict[str, Any], manifest: dict[str, Any]) -> lis
         return ["workflow missing `jobs.release`"]
 
     checksum_file = manifest["checksum_file"]
-    steps = _iter_job_steps(release_jobs)
-    release_steps = [
-        step for _, step in steps
-        if isinstance(step.get("run"), str) and "gh release" in step["run"]
-    ]
-    if not release_steps:
+    gh_cmds: list[str] = []
+    for _, step in _iter_job_steps(release_jobs):
+        run = step.get("run")
+        if isinstance(run, str):
+            gh_cmds.extend(_extract_gh_release_cmds(run))
+
+    if not gh_cmds:
         errors.append("release pipeline missing `gh release` create/upload step")
         return errors
 
-    combined_gh_release = "\n".join(str(step["run"]) for step in release_steps)
-    if "gh release create" not in combined_gh_release:
+    create_cmds = [c for c in gh_cmds if re.search(r"\bgh\s+release\s+create\b", c)]
+    if not create_cmds:
         errors.append("upload step must create GitHub release with `gh release create`")
-    if "--generate-notes" not in combined_gh_release:
-        errors.append("upload step must pass `--generate-notes` to `gh release create`")
-    if "--notes-file" not in combined_gh_release and "--notes " not in combined_gh_release:
-        errors.append("upload step must pass rendered release body (`--notes-file` or `--notes`)")
-    if checksum_file not in combined_gh_release:
-        errors.append(f"upload step must upload `{checksum_file}`")
-    if ".tar.gz" not in combined_gh_release or ".zip" not in combined_gh_release:
+    else:
+        combined_create = "\n".join(create_cmds)
+        if "--generate-notes" not in combined_create:
+            errors.append("upload step must pass `--generate-notes` to `gh release create`")
+        if "--notes-file" not in combined_create and "--notes " not in combined_create:
+            errors.append("upload step must pass rendered release body (`--notes-file` or `--notes`)")
+
+    combined_gh_cmds = "\n".join(gh_cmds)
+    if checksum_file not in combined_gh_cmds:
+        errors.append(f"upload step must upload `{checksum_file}` as a release asset")
+    if ".tar.gz" not in combined_gh_cmds or ".zip" not in combined_gh_cmds:
         errors.append("upload step must upload both `.tar.gz` and `.zip` release archives")
-    if "texure-server-" not in combined_gh_release:
+    if "texure-server-" not in combined_gh_cmds:
         errors.append("upload step must reference `texure-server-` release archives")
 
     return errors
@@ -808,6 +942,8 @@ def check_cargo_publish_and_pin(
     server_cargo_toml: dict[str, Any],
     workspace_cargo_toml: dict[str, Any],
     manifest: dict[str, Any],
+    repo_root: Path | None = None,
+    server_cargo_rel: str | None = None,
 ) -> list[str]:
     errors: list[str] = []
     release_jobs = collect_release_jobs(workflow)
@@ -816,55 +952,65 @@ def check_cargo_publish_and_pin(
     else:
         token_env = manifest["publish_token_env"]
         publish_order: list[str] = list(manifest["publish_order"])
+        jobs = workflow.get("jobs") if isinstance(workflow.get("jobs"), dict) else {}
+        ancestors = _job_ancestors(jobs)
 
-        # Inspect both `run` scripts and `env` blocks in release + downstream jobs
-        publish_events: list[tuple[tuple[int, int, int], str]] = []
-        upload_positions: list[tuple[int, int, int]] = []
-        has_token = False
+        # Tuple: (job_id, step_idx, char_offset)
+        publish_events: list[tuple[tuple[str, int, int], str]] = []
+        upload_events: list[tuple[str, int, int]] = []
+        steps_missing_token: list[str] = []
 
-        for idx, (_job_id, job_cfg) in enumerate(release_jobs):
-            job_json = json.dumps(job_cfg)
-            if token_env in job_json:
-                has_token = True
+        for job_id, job_cfg in release_jobs:
             for step_idx, step in enumerate(job_cfg.get("steps") or []):
                 if not isinstance(step, dict):
                     continue
                 run = step.get("run")
                 if not isinstance(run, str):
                     continue
-                for m in re.finditer(r"gh\s+release\s+create\b", run):
-                    upload_positions.append((idx, step_idx, m.start()))
+                for m in re.finditer(r"\bgh\s+release\s+create\b", run):
+                    upload_events.append((job_id, step_idx, m.start()))
                 if "cargo publish" in run:
+                    step_has_publish = False
                     for m in re.finditer(r"cargo\s+publish\b([^\n]*)", run):
                         cmd = m.group(1)
                         for crate in publish_order:
                             if re.search(rf"(?:-p|--package)\s+{re.escape(crate)}\b", cmd):
-                                publish_events.append(((idx, step_idx, m.start()), crate))
+                                publish_events.append(((job_id, step_idx, m.start()), crate))
+                                step_has_publish = True
+                    if step_has_publish and not _effective_env_has(workflow, job_cfg, step, token_env):
+                        steps_missing_token.append(f"{job_id}#step[{step_idx}]")
 
-        if not has_token:
-            errors.append(f"cargo publish step/job must reference `{token_env}`")
+        if steps_missing_token:
+            errors.append(
+                f"cargo publish step(s) missing effective `{token_env}` env: {', '.join(steps_missing_token)}"
+            )
 
         seen_crates = [crate for _, crate in publish_events]
         for crate in publish_order:
             if crate not in seen_crates:
                 errors.append(f"release pipeline missing `cargo publish -p {crate}` step")
 
+        def _precedes(a: tuple[str, int, int], b: tuple[str, int, int]) -> bool:
+            if a[0] == b[0]:
+                return (a[1], a[2]) < (b[1], b[2])
+            return a[0] in ancestors.get(b[0], set())
+
         if all(c in seen_crates for c in publish_order):
             first_pos = {c: next(pos for pos, name in publish_events if name == c) for c in publish_order}
-            if first_pos[publish_order[0]] >= first_pos[publish_order[1]]:
+            if not _precedes(first_pos[publish_order[0]], first_pos[publish_order[1]]):
                 errors.append(
                     f"`cargo publish` order invalid: expected {publish_order[0]} before {publish_order[1]}"
                 )
 
-        if upload_positions and publish_events:
-            earliest_upload = min(upload_positions)
-            earliest_publish = min(pos for pos, _ in publish_events)
-            if earliest_publish <= earliest_upload:
-                errors.append(
-                    "`cargo publish` must run after `gh release create` succeeds"
-                )
+        if upload_events and publish_events:
+            for pub_pos, crate in publish_events:
+                if not any(_precedes(up_pos, pub_pos) for up_pos in upload_events):
+                    errors.append(
+                        f"`cargo publish` ({crate}) must run after `gh release create` succeeds"
+                    )
+                    break
 
-    # Check crates/texure-server/Cargo.toml pins texure-contract version
+    # Check crates/texure-server/Cargo.toml pins texure-contract path AND version
     deps = server_cargo_toml.get("dependencies")
     contract_dep = deps.get("texure-contract") if isinstance(deps, dict) else None
     ws_version = (
@@ -873,15 +1019,29 @@ def check_cargo_publish_and_pin(
         else None
     )
 
-    if not isinstance(contract_dep, dict) or "version" not in contract_dep:
+    if (
+        not isinstance(contract_dep, dict)
+        or "version" not in contract_dep
+        or "path" not in contract_dep
+    ):
         errors.append(
             "crates/texure-server/Cargo.toml `[dependencies].texure-contract` must pin `version` alongside `path`"
         )
-    elif ws_version and str(contract_dep["version"]).lstrip("=^~") != str(ws_version):
-        errors.append(
-            f"crates/texure-server/Cargo.toml pins texure-contract={contract_dep['version']!r}, "
-            f"expected workspace version {ws_version!r}"
-        )
+    else:
+        if ws_version and str(contract_dep["version"]).lstrip("=^~") != str(ws_version):
+            errors.append(
+                f"crates/texure-server/Cargo.toml pins texure-contract={contract_dep['version']!r}, "
+                f"expected workspace version {ws_version!r}"
+            )
+        if repo_root is not None:
+            cargo_rel = server_cargo_rel or "crates/texure-server/Cargo.toml"
+            resolved_dep = ((repo_root / cargo_rel).parent / str(contract_dep["path"])).resolve()
+            expected_dep = (repo_root / "crates" / "texure-contract").resolve()
+            if resolved_dep != expected_dep:
+                errors.append(
+                    f"crates/texure-server/Cargo.toml `texure-contract` path {contract_dep['path']!r} "
+                    f"must resolve to {expected_dep}"
+                )
 
     return errors
 
@@ -916,17 +1076,21 @@ def check_runbook_and_reference(
                     f"`{runbook_rel}` missing required section heading: {expected_section!r}"
                 )
 
-    # Runbook link/reference must exist in ci.yml, docs/repo-map.md, or README.md
+    repo_map_path = repo_root / "docs" / "repo-map.md"
+    if not repo_map_path.is_file() or "release-runbook.md" not in repo_map_path.read_text(
+        encoding="utf-8"
+    ):
+        errors.append("`docs/repo-map.md` must register `release-runbook.md`")
+
+    # Also verify ci.yml or README.md references the runbook
     ref_candidates = [ci_text]
-    for rel in ("docs/repo-map.md", "README.md"):
-        p = repo_root / rel
-        if p.is_file():
-            ref_candidates.append(p.read_text(encoding="utf-8"))
+    readme_path = repo_root / "README.md"
+    if readme_path.is_file():
+        ref_candidates.append(readme_path.read_text(encoding="utf-8"))
 
     if not any("release-runbook.md" in txt for txt in ref_candidates):
         errors.append(
-            "missing runbook link/reference to `docs/release-runbook.md` in `.github/workflows/ci.yml`, "
-            "`docs/repo-map.md`, or `README.md`"
+            "missing runbook link/reference to `docs/release-runbook.md` in `.github/workflows/ci.yml` or `README.md`"
         )
     return errors
 
@@ -942,7 +1106,8 @@ def evaluate_release_contract(
     if not isinstance(workflow, dict):
         raise ValueError(f"{ci_path} did not parse to a YAML mapping")
 
-    server_cargo = tomllib.loads((repo_root / cfg["server_cargo_toml"]).read_text(encoding="utf-8"))
+    server_cargo_rel = cfg["server_cargo_toml"]
+    server_cargo = tomllib.loads((repo_root / server_cargo_rel).read_text(encoding="utf-8"))
     workspace_cargo = tomllib.loads(
         (repo_root / cfg["workspace_cargo_toml"]).read_text(encoding="utf-8")
     )
@@ -953,7 +1118,12 @@ def evaluate_release_contract(
         "checksum_step": check_checksum_step(workflow, cfg),
         "upload_step": check_upload_step(workflow, cfg),
         "cargo_publish_and_pin": check_cargo_publish_and_pin(
-            workflow, server_cargo, workspace_cargo, cfg
+            workflow,
+            server_cargo,
+            workspace_cargo,
+            cfg,
+            repo_root=repo_root,
+            server_cargo_rel=server_cargo_rel,
         ),
         "runbook_and_reference": check_runbook_and_reference(repo_root, ci_text, cfg),
     }

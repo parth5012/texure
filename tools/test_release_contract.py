@@ -178,7 +178,15 @@ steps:
         self.assertIn("# shell comment must remain intact", steps[0]["run"])
         self.assertTrue(steps[0]["run"].endswith("\n"))
         self.assertEqual(steps[1]["run"], "line1\nline2")
-        self.assertEqual(steps[2]["summary"], "first line second line\n\nnext paragraph\n")
+        self.assertEqual(steps[2]["summary"], "first line second line\nnext paragraph\n")
+
+    def test_rejects_duplicate_yaml_keys_in_all_mapping_paths(self) -> None:
+        with self.assertRaises(YamlParseError):
+            parse_yaml_subset("jobs:\n  release: 1\n  release: 2\n")
+        with self.assertRaises(YamlParseError):
+            parse_yaml_subset("steps:\n  - name: first\n    name: second\n")
+        with self.assertRaises(YamlParseError):
+            parse_yaml_subset("meta: {a: 1, a: 2}\n")
 
     def test_parses_live_ci_workflow_structurally(self) -> None:
         ci_text = (DEFAULT_REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
@@ -230,18 +238,21 @@ class TestReleaseFixturesAndValidator(unittest.TestCase):
         self.assertIn("### Downloads", rendered)
         self.assertIn("### Verify Checksums", rendered)
         self.assertIn("### SHA256SUMS.txt", rendered)
-        self.assertIn("sha256sum -c SHA256SUMS.txt", rendered)
+        self.assertIn("cargo install texure-server --version 0.1.0 --locked", rendered)
+        self.assertIn("sha256sum --ignore-missing -c SHA256SUMS.txt", rendered)
         self.assertIn("texure-server-v0.1.0-x86_64-unknown-linux-gnu.tar.gz", rendered)
         self.assertIn("texure-server-v0.1.0-aarch64-unknown-linux-gnu.tar.gz", rendered)
         self.assertIn("texure-server-v0.1.0-x86_64-pc-windows-msvc.zip", rendered)
         self.assertIn("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", rendered)
-        self.assertIn("docs/release-runbook.md", rendered)
+        self.assertIn("https://github.com/parth5012/texure/blob/v0.1.0/docs/release-runbook.md", rendered)
         self.assertNotIn("{{", rendered)
 
         with self.assertRaises(ValueError):
             render_release_body(template_text, "", sample_sums)
         with self.assertRaises(ValueError):
             render_release_body(template_text, sample_version, "   ")
+        with self.assertRaises(ValueError):
+            render_release_body("## {{VERSION}} {{CRATE_VERSION}}", sample_version, sample_sums)
 
     def test_render_body_cli_writes_output_file(self) -> None:
         sample_sums = "\n".join(
@@ -301,41 +312,77 @@ class TestReleaseFixturesAndValidator(unittest.TestCase):
             (root / "docs" / "release-runbook.md").write_text(
                 SAMPLE_COMPLIANT_RUNBOOK, encoding="utf-8"
             )
+            (root / "docs" / "repo-map.md").write_text(
+                "# Repo map\n- docs/release-runbook.md\n", encoding="utf-8"
+            )
 
             report = evaluate_release_contract(root, manifest)
             self.assertTrue(report.passed, msg=f"Unexpected errors: {report.checks}")
 
-            # Verify validator catches reversed cargo publish order & missing version pin
-            bad_ci = SAMPLE_COMPLIANT_CI_YML.replace(
+            # 1. Reversed cargo publish order alone
+            reversed_ci = SAMPLE_COMPLIANT_CI_YML.replace(
                 "cargo publish -p texure-contract --locked\n          cargo publish -p texure-server --locked",
                 "cargo publish -p texure-server --locked\n          cargo publish -p texure-contract --locked",
             )
-            (root / ".github" / "workflows" / "ci.yml").write_text(bad_ci, encoding="utf-8")
+            (root / ".github" / "workflows" / "ci.yml").write_text(reversed_ci, encoding="utf-8")
+            rev_report = evaluate_release_contract(root, manifest)
+            self.assertTrue(
+                any("order invalid" in msg for msg in rev_report.checks["cargo_publish_and_pin"])
+            )
+
+            # 2. Missing version pin alone
+            (root / ".github" / "workflows" / "ci.yml").write_text(
+                SAMPLE_COMPLIANT_CI_YML, encoding="utf-8"
+            )
             (root / "crates" / "texure-server" / "Cargo.toml").write_text(
                 '[package]\nname = "texure-server"\n[dependencies]\ntexure-contract = { path = "../texure-contract" }\n',
                 encoding="utf-8",
             )
-            bad_report = evaluate_release_contract(root, manifest)
-            self.assertFalse(bad_report.passed)
-            self.assertTrue(bad_report.checks["cargo_publish_and_pin"])
+            pin_report = evaluate_release_contract(root, manifest)
+            self.assertTrue(
+                any("pin `version` alongside `path`" in msg for msg in pin_report.checks["cargo_publish_and_pin"])
+            )
 
-            # Verify separate-step cargo publish ordering passes, while missing .zip or publish-before-release fails
+            # 3. Missing path alone (registry-only dep)
+            (root / "crates" / "texure-server" / "Cargo.toml").write_text(
+                '[package]\nname = "texure-server"\n[dependencies]\ntexure-contract = { version = "0.1.0" }\n',
+                encoding="utf-8",
+            )
+            path_report = evaluate_release_contract(root, manifest)
+            self.assertTrue(
+                any("pin `version` alongside `path`" in msg for msg in path_report.checks["cargo_publish_and_pin"])
+            )
+
+            # Restore valid Cargo.toml
+            (root / "crates" / "texure-server" / "Cargo.toml").write_text(
+                '[package]\nname = "texure-server"\n[dependencies]\ntexure-contract = { path = "../texure-contract", version = "0.1.0" }\n',
+                encoding="utf-8",
+            )
+
+            # 4. Separate-step cargo publish ordering passes
             multi_step_ci = SAMPLE_COMPLIANT_CI_YML.replace(
                 "        run: |\n          cargo publish -p texure-contract --locked\n          cargo publish -p texure-server --locked",
                 "        run: cargo publish -p texure-contract --locked\n      - name: Publish server\n        env:\n          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}\n        run: cargo publish -p texure-server --locked",
             )
             (root / ".github" / "workflows" / "ci.yml").write_text(multi_step_ci, encoding="utf-8")
-            (root / "crates" / "texure-server" / "Cargo.toml").write_text(
-                '[package]\nname = "texure-server"\n[dependencies]\ntexure-contract = { path = "../texure-contract", version = "0.1.0" }\n',
-                encoding="utf-8",
-            )
             self.assertTrue(evaluate_release_contract(root, manifest).passed)
 
+            # 5. Missing .zip upload fails
             no_zip_ci = multi_step_ci.replace("texure-server-*.zip ", "")
             (root / ".github" / "workflows" / "ci.yml").write_text(no_zip_ci, encoding="utf-8")
-            no_zip_report = evaluate_release_contract(root, manifest)
-            self.assertTrue(no_zip_report.checks["upload_step"])
+            self.assertTrue(evaluate_release_contract(root, manifest).checks["upload_step"])
 
+            # 6. Missing SHA256SUMS.txt in gh release args (even when earlier command mentions it)
+            no_sums_upload_ci = SAMPLE_COMPLIANT_CI_YML.replace(
+                "texure-server-*.tar.gz texure-server-*.zip SHA256SUMS.txt \\",
+                "texure-server-*.tar.gz texure-server-*.zip \\",
+            )
+            (root / ".github" / "workflows" / "ci.yml").write_text(no_sums_upload_ci, encoding="utf-8")
+            self.assertTrue(
+                any("SHA256SUMS.txt" in msg for msg in evaluate_release_contract(root, manifest).checks["upload_step"])
+            )
+
+            # 7. Publish before gh release create fails
             early_publish_ci = SAMPLE_COMPLIANT_CI_YML.replace(
                 "      - name: Render release body & create GitHub Release",
                 "      - name: Publish crates early\n        env:\n          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}\n        run: |\n          cargo publish -p texure-contract --locked\n          cargo publish -p texure-server --locked\n      - name: Render release body & create GitHub Release",
@@ -344,10 +391,56 @@ class TestReleaseFixturesAndValidator(unittest.TestCase):
                 "",
             )
             (root / ".github" / "workflows" / "ci.yml").write_text(early_publish_ci, encoding="utf-8")
-            early_report = evaluate_release_contract(root, manifest)
             self.assertTrue(
-                any("after `gh release create`" in msg for msg in early_report.checks["cargo_publish_and_pin"])
+                any("after `gh release create`" in msg for msg in evaluate_release_contract(root, manifest).checks["cargo_publish_and_pin"])
             )
+
+            # 8. Token on wrong step (release step instead of publish step) fails
+            wrong_token_ci = SAMPLE_COMPLIANT_CI_YML.replace(
+                "          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}",
+                "          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}\n          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}",
+            ).replace(
+                "      - name: Publish crates to crates.io\n        env:\n          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}",
+                "      - name: Publish crates to crates.io",
+            )
+            (root / ".github" / "workflows" / "ci.yml").write_text(wrong_token_ci, encoding="utf-8")
+            self.assertTrue(
+                any("effective `CARGO_REGISTRY_TOKEN`" in msg for msg in evaluate_release_contract(root, manifest).checks["cargo_publish_and_pin"])
+            )
+
+            # 9. Sibling jobs without `needs` dependency fail publish-order check
+            sibling_jobs_ci = SAMPLE_COMPLIANT_CI_YML.replace(
+                "      - name: Publish crates to crates.io",
+                "  publish-crates:\n    needs: [release]\n    runs-on: ubuntu-latest\n    steps:\n      - name: Publish crates to crates.io",
+            )
+            (root / ".github" / "workflows" / "ci.yml").write_text(sibling_jobs_ci, encoding="utf-8")
+            self.assertTrue(
+                any("after `gh release create`" in msg for msg in evaluate_release_contract(root, manifest).checks["cargo_publish_and_pin"])
+            )
+
+            # 10. Negated `if`, narrow tag filter, echo checksum, missing --target, literal `version`, and missing repo-map entry
+            bad_targets_ci = SAMPLE_COMPLIANT_CI_YML.replace(
+                "tags: ['v*']", "tags: ['v0.1.0']"
+            ).replace(
+                "if: startsWith(github.ref, 'refs/tags/v')",
+                "if: ${{ !startsWith(github.ref, 'refs/tags/v') }}",
+            ).replace(
+                "cargo build --release --locked --target ${{ matrix.target }} -p texure-server",
+                "cargo build --release --locked -p texure-server",
+            ).replace(
+                "texure-server-${{ github.ref_name }}-x86_64-unknown-linux-gnu.tar.gz",
+                "texure-server-version-x86_64-unknown-linux-gnu.tar.gz",
+            ).replace(
+                "sha256sum texure-server-*.tar.gz texure-server-*.zip > SHA256SUMS.txt",
+                'echo "sha256sum > SHA256SUMS.txt"',
+            )
+            (root / ".github" / "workflows" / "ci.yml").write_text(bad_targets_ci, encoding="utf-8")
+            (root / "docs" / "repo-map.md").write_text("# Repo map\n", encoding="utf-8")
+            multi_fail = evaluate_release_contract(root, manifest)
+            self.assertTrue(multi_fail.checks["targets"])
+            self.assertTrue(multi_fail.checks["build_and_archives"])
+            self.assertTrue(multi_fail.checks["checksum_step"])
+            self.assertTrue(multi_fail.checks["runbook_and_reference"])
 
 
 class TestLiveRepoReleaseContract(unittest.TestCase):

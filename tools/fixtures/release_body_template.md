@@ -11,15 +11,15 @@ Prebuilt MCP stdio server binaries for Linux (`x86_64`, `aarch64`) and Windows (
 Or install from crates.io:
 
 ```sh
-cargo install texure-server --locked
+cargo install texure-server --version {{CRATE_VERSION}} --locked
 ```
 
 ### Verify Checksums
 
-Linux:
+Linux (download your target `.tar.gz` and `SHA256SUMS.txt`, and confirm the line reports `OK`):
 
 ```sh
-sha256sum -c SHA256SUMS.txt
+sha256sum --ignore-missing -c SHA256SUMS.txt
 ```
 
 Windows (PowerShell):
@@ -34,4 +34,4 @@ Get-FileHash .\texure-server-{{VERSION}}-x86_64-pc-windows-msvc.zip -Algorithm S
 {{SHA256SUMS}}
 ```
 
-See [docs/release-runbook.md](docs/release-runbook.md) for the release and verification playbook.
+See [docs/release-runbook.md](https://github.com/parth5012/texure/blob/{{VERSION}}/docs/release-runbook.md) for the release and verification playbook.
