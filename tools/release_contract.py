@@ -314,7 +314,13 @@ class _YamlParser:
         if nxt is None:
             return None
         self.pos, indent, _ = nxt
-        return self._parse_block(indent)
+        result = self._parse_block(indent)
+        trailing = self._next_meaningful()
+        if trailing is not None:
+            raise YamlParseError(
+                f"Line {trailing[0] + 1}: unexpected trailing YAML content at indent {trailing[1]}"
+            )
+        return result
 
     def _parse_block(self, min_indent: int) -> Any:
         nxt = self._next_meaningful()
@@ -535,27 +541,71 @@ def parse_yaml_subset(text: str) -> Any:
 # ---------------------------------------------------------------------------
 
 
+_SEMVER_TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$")
+_SHA256_LINE_RE = re.compile(r"^[0-9a-fA-F]{64}  \S+$")
+
+
 def render_release_body(template_text: str, version: str, sha256sums: str) -> str:
     """Render release body template with version, crate version, and SHA256SUMS.txt."""
     ver = version.strip()
     sums = sha256sums.strip()
-    if not ver:
-        raise ValueError("version must not be empty")
+    if not _SEMVER_TAG_RE.fullmatch(ver):
+        raise ValueError(f"version must match vX.Y.Z SemVer tag format, got {ver!r}")
     if not sums:
         raise ValueError("sha256sums must not be empty")
+    for line in sums.splitlines():
+        if not _SHA256_LINE_RE.fullmatch(line):
+            raise ValueError(
+                f"sha256sums line must match '<64-hex>  <filename>', got {line!r}"
+            )
     for required in ("{{VERSION}}", "{{CRATE_VERSION}}", "{{SHA256SUMS}}"):
         if required not in template_text:
             raise ValueError(f"Release body template missing required placeholder: {required}")
-    crate_ver = ver[1:] if ver.startswith("v") else ver
+    crate_ver = ver[1:]
     rendered = (
         template_text.replace("{{VERSION}}", ver)
         .replace("{{CRATE_VERSION}}", crate_ver)
         .replace("{{SHA256SUMS}}", sums)
     )
-    leftover = re.findall(r"\{\{[A-Za-z0-9_]+\}\}", rendered)
+    leftover = re.findall(r"\{\{.*?\}\}", rendered)
     if leftover:
         raise ValueError(f"Unrendered template placeholders remain: {leftover}")
     return rendered
+
+
+def verify_release_tag(
+    tag: str, repo_root: Path = DEFAULT_REPO_ROOT, manifest: dict[str, Any] | None = None
+) -> list[str]:
+    """Verify `tag` (`vX.Y.Z`) matches workspace and texure-contract dependency versions."""
+    cfg = manifest if manifest is not None else load_manifest()
+    errors: list[str] = []
+    clean_tag = tag.strip()
+    if not _SEMVER_TAG_RE.fullmatch(clean_tag):
+        return [f"release tag must match vX.Y.Z SemVer format, got {clean_tag!r}"]
+    expected_ver = clean_tag[1:]
+
+    ws_cargo = tomllib.loads((repo_root / cfg["workspace_cargo_toml"]).read_text(encoding="utf-8"))
+    ws_version = ws_cargo.get("workspace", {}).get("package", {}).get("version")
+    if str(ws_version) != expected_ver:
+        errors.append(
+            f"tag {clean_tag} ({expected_ver}) does not match {cfg['workspace_cargo_toml']} "
+            f"[workspace.package].version={ws_version!r}"
+        )
+
+    srv_cargo = tomllib.loads((repo_root / cfg["server_cargo_toml"]).read_text(encoding="utf-8"))
+    deps = srv_cargo.get("dependencies")
+    contract_dep = deps.get("texure-contract") if isinstance(deps, dict) else None
+    pin_ver = (
+        str(contract_dep.get("version", "")).lstrip("=^~")
+        if isinstance(contract_dep, dict)
+        else ""
+    )
+    if pin_ver != expected_ver:
+        errors.append(
+            f"tag {clean_tag} ({expected_ver}) does not match {cfg['server_cargo_toml']} "
+            f"texure-contract version={pin_ver!r}"
+        )
+    return errors
 
 
 # ---------------------------------------------------------------------------
@@ -700,9 +750,6 @@ def _effective_env_has(
         env_map = container.get("env")
         if isinstance(env_map, dict) and var_name in env_map and str(env_map[var_name]).strip():
             return True
-    run = step.get("run")
-    if isinstance(run, str) and re.search(rf"\b{re.escape(var_name)}\s*=", run):
-        return True
     return False
 
 
@@ -744,22 +791,35 @@ def check_release_targets(workflow: dict[str, Any], manifest: dict[str, Any]) ->
                 f"workflow `on.push.tags` must include `v*` without `v*` exclusions (found {tags!r})"
             )
 
+    concurrency = workflow.get("concurrency")
+    if isinstance(concurrency, dict):
+        cancel_expr = concurrency.get("cancel-in-progress")
+        if cancel_expr is True or (
+            isinstance(cancel_expr, str) and "refs/tags/v" not in cancel_expr
+        ):
+            errors.append(
+                "`concurrency.cancel-in-progress` must be false on `refs/tags/v*` so tag releases are never aborted mid-publish"
+            )
+
     jobs = workflow.get("jobs")
     if not isinstance(jobs, dict) or not isinstance(jobs.get("release"), dict):
         errors.append("workflow missing `jobs.release` mapping")
         return errors
 
-    release_job = jobs["release"]
-    if_expr = str(release_job.get("if") or "").strip()
-    if not _POSITIVE_TAG_IF_RE.fullmatch(if_expr):
-        errors.append(
-            f"`jobs.release.if` must positively guard on `startsWith(github.ref, 'refs/tags/v')` (found {if_expr!r})"
-        )
+    release_jobs = collect_release_jobs(workflow)
+    for jid, jcfg in release_jobs:
+        if_expr = str(jcfg.get("if") or "").strip()
+        if not _POSITIVE_TAG_IF_RE.fullmatch(if_expr):
+            errors.append(
+                f"`jobs.{jid}.if` must positively guard on `startsWith(github.ref, 'refs/tags/v')` (found {if_expr!r})"
+            )
 
+    release_job = jobs["release"]
     entries = _extract_matrix_entries(release_job)
     observed_targets = [str(e.get("target", "")) for e in entries if e.get("target")]
     expected_targets = set(manifest["required_targets"])
     forbidden_targets = set(manifest["forbidden_targets"])
+    expected_runners: dict[str, str] = manifest.get("runners") or {}
 
     if set(observed_targets) != expected_targets:
         errors.append(
@@ -767,11 +827,17 @@ def check_release_targets(workflow: dict[str, Any], manifest: dict[str, Any]) ->
             f"expected {sorted(expected_targets)}, found {observed_targets}"
         )
 
+    for entry in entries:
+        tgt = str(entry.get("target") or "")
+        if tgt in expected_runners and str(entry.get("os") or "") != expected_runners[tgt]:
+            errors.append(
+                f"target {tgt}: expected runner {expected_runners[tgt]!r}, found {entry.get('os')!r}"
+            )
+
     for bad in forbidden_targets:
         if bad in observed_targets:
             errors.append(f"forbidden target {bad!r} present in release matrix")
 
-    release_jobs = collect_release_jobs(workflow)
     serialized = json.dumps(release_jobs)
     for bad in forbidden_targets:
         if bad in serialized:
@@ -786,11 +852,12 @@ def check_build_and_archives(workflow: dict[str, Any], manifest: dict[str, Any])
     if not release_jobs:
         return ["workflow missing `jobs.release`"]
 
+    pkg_name = str(manifest.get("package") or "texure-server")
     release_job = release_jobs[0][1]
     entries = _extract_matrix_entries(release_job)
     by_target = {str(e.get("target")): e for e in entries if e.get("target")}
 
-    # Verify cargo build -p texure-server uses --release and --target ${{ matrix.target }} (no placeholder -p texure)
+    # Verify cargo build -p <package> uses --release and --target ${{ matrix.target }} (no placeholder -p texure)
     release_scripts = [run for jid, run in _job_run_scripts(release_jobs) if jid == "release"]
     joined_release_runs = "\n".join(release_scripts)
 
@@ -802,17 +869,64 @@ def check_build_and_archives(workflow: dict[str, Any], manifest: dict[str, Any])
     ]
     has_valid_build = any(
         "--release" in cmd
-        and re.search(r"(?:-p|--package)\s+texure-server\b", cmd)
+        and re.search(rf"(?:-p|--package)\s+{re.escape(pkg_name)}\b", cmd)
         and re.search(r"--target\s+\$\{\{\s*matrix\.target\s*\}\}", cmd)
         for cmd in build_cmds
     )
     if not has_valid_build:
         errors.append(
-            "release build step must invoke `cargo build --release --target ${{ matrix.target }} -p texure-server`"
+            f"release build step must invoke `cargo build --release --target ${{{{ matrix.target }}}} -p {pkg_name}`"
         )
 
     if re.search(r"-p\s+texure(?:\s|$)", joined_release_runs):
-        errors.append("release build step still references placeholder `-p texure` instead of `-p texure-server`")
+        errors.append(
+            f"release build step still references placeholder `-p texure` instead of `-p {pkg_name}`"
+        )
+
+    # Verify packaging steps (.tar.gz and .zip) and artifact transfer steps
+    if not re.search(r"\btar\b[^\n]*-c[^\n]*z[^\n]*f\b[^\n]*matrix\.asset_name", joined_release_runs):
+        errors.append("release job missing Linux `.tar.gz` packaging step (`tar ... -czf ... matrix.asset_name`)")
+    if not re.search(r"\bCompress-Archive\b[^\n]*matrix\.asset_name", joined_release_runs):
+        errors.append("release job missing Windows `.zip` packaging step (`Compress-Archive ... matrix.asset_name`)")
+
+    release_steps = [step for jid, step in _iter_job_steps(release_jobs) if jid == "release"]
+    has_upload_artifact = any(
+        str(step.get("uses") or "").startswith("actions/upload-artifact@")
+        and isinstance(step.get("with"), dict)
+        and "release-${{ matrix.target }}" in str(step["with"].get("name") or "")
+        and step["with"].get("overwrite") is True
+        for step in release_steps
+    )
+    if not has_upload_artifact:
+        errors.append(
+            "release job missing `actions/upload-artifact@v4` step with `name: release-${{ matrix.target }}` and `overwrite: true`"
+        )
+
+    if len(release_jobs) > 1:
+        publish_steps = [step for jid, step in _iter_job_steps(release_jobs) if jid != "release"]
+        has_download_artifact = any(
+            str(step.get("uses") or "").startswith("actions/download-artifact@")
+            and isinstance(step.get("with"), dict)
+            and str(step["with"].get("pattern") or "").startswith("release-")
+            for step in publish_steps
+        )
+        if not has_download_artifact:
+            errors.append(
+                "downstream release publish job missing `actions/download-artifact@v4` step with `pattern: release-*`"
+            )
+
+    jobs = workflow.get("jobs")
+    lint_job = jobs.get("lint") if isinstance(jobs, dict) else None
+    if not isinstance(lint_job, dict):
+        errors.append("workflow missing `jobs.lint`")
+    else:
+        lint_runs = "\n".join(
+            str(s.get("run") or "") for s in (lint_job.get("steps") or []) if isinstance(s, dict)
+        )
+        if "tools/release_contract.py" not in lint_runs or "unittest discover -s tools" not in lint_runs:
+            errors.append(
+                "`jobs.lint` must execute `tools/release_contract.py` and `unittest discover -s tools`"
+            )
 
     all_release_json = json.dumps(release_jobs)
     expected_binaries: dict[str, str] = manifest["binaries"]
@@ -841,7 +955,7 @@ def check_build_and_archives(workflow: dict[str, Any], manifest: dict[str, Any])
         asset_val = entry.get("asset_name") or entry.get("archive_name") or entry.get("asset")
         if asset_val is not None:
             asset_str = str(asset_val)
-            has_prefix = "texure-server-" in asset_str
+            has_prefix = f"{pkg_name}-" in asset_str
             has_tag_expr = any(
                 tok in asset_str
                 for tok in ("github.ref_name", "GITHUB_REF_NAME")
@@ -851,18 +965,18 @@ def check_build_and_archives(workflow: dict[str, Any], manifest: dict[str, Any])
             if not (has_prefix and has_tag_expr and has_target and has_ext):
                 errors.append(
                     f"target {target}: archive name {asset_str!r} must match "
-                    f"`texure-server-${{{{ github.ref_name }}}}-<target>{ext}`"
+                    f"`{pkg_name}-${{{{ github.ref_name }}}}-<target>{ext}`"
                 )
         else:
             # Allow dynamic construction in packaging step if not in matrix field
             has_pattern = (
-                "texure-server-" in all_release_json
+                f"{pkg_name}-" in all_release_json
                 and ext in all_release_json
                 and any(tok in all_release_json for tok in ("GITHUB_REF_NAME", "github.ref_name"))
             )
             if not has_pattern:
                 errors.append(
-                    f"target {target}: missing versioned archive pattern `texure-server-<tag>-<target>{ext}`"
+                    f"target {target}: missing versioned archive pattern `{pkg_name}-<tag>-<target>{ext}`"
                 )
 
     return errors
@@ -877,13 +991,18 @@ def check_checksum_step(workflow: dict[str, Any], manifest: dict[str, Any]) -> l
     checksum_file = manifest["checksum_file"]
     esc_file = re.escape(checksum_file)
     checksum_write_re = re.compile(
-        rf"(?:sha256sum|shasum\s+-a\s+256)\b[^>]*>\s*['\"]?(?:\./)?{esc_file}['\"]?"
-        rf"|Get-FileHash\b[^|\n]*\|[^\n]*(?:Out-File|Set-Content)\b[^\n]*{esc_file}"
+        rf"(?:sha256sum|shasum\s+-a\s+256)\b[^>]*>\s*['\"]?{esc_file}['\"]?(?:\s|$)"
+        rf"|Get-FileHash\b[^|\n]*\|[^\n]*(?:Out-File|Set-Content)\b[^\n]*\b{esc_file}\b"
     )
 
     found = False
     for _, run in _job_run_scripts(release_jobs):
-        for line in _strip_shell_comments(run):
+        lines = _strip_shell_comments(run)
+        joined = "\n".join(lines)
+        has_both_archive_globs = ".tar.gz" in joined and ".zip" in joined
+        if not has_both_archive_globs:
+            continue
+        for line in lines:
             if re.match(r"^(?:echo|printf)\b", line):
                 continue
             if checksum_write_re.search(line):
@@ -894,7 +1013,7 @@ def check_checksum_step(workflow: dict[str, Any], manifest: dict[str, Any]) -> l
 
     if not found:
         errors.append(
-            f"release pipeline missing checksum step writing `{checksum_file}` via sha256sum"
+            f"release pipeline missing checksum step writing `{checksum_file}` over both `.tar.gz` and `.zip` archives"
         )
     return errors
 
@@ -958,17 +1077,30 @@ def check_cargo_publish_and_pin(
         # Tuple: (job_id, step_idx, char_offset)
         publish_events: list[tuple[tuple[str, int, int], str]] = []
         upload_events: list[tuple[str, int, int]] = []
+        verify_tag_events: list[tuple[str, int, int]] = []
         steps_missing_token: list[str] = []
+        upload_jobs_missing_perms: list[str] = []
+
+        wf_perms = workflow.get("permissions")
+        wf_contents_write = isinstance(wf_perms, dict) and wf_perms.get("contents") == "write"
 
         for job_id, job_cfg in release_jobs:
+            job_perms = job_cfg.get("permissions")
+            job_contents_write = (
+                isinstance(job_perms, dict) and job_perms.get("contents") == "write"
+            )
+            job_has_gh_release = False
             for step_idx, step in enumerate(job_cfg.get("steps") or []):
                 if not isinstance(step, dict):
                     continue
                 run = step.get("run")
                 if not isinstance(run, str):
                     continue
+                for m in re.finditer(r"--verify-tag\b", run):
+                    verify_tag_events.append((job_id, step_idx, m.start()))
                 for m in re.finditer(r"\bgh\s+release\s+create\b", run):
                     upload_events.append((job_id, step_idx, m.start()))
+                    job_has_gh_release = True
                 if "cargo publish" in run:
                     step_has_publish = False
                     for m in re.finditer(r"cargo\s+publish\b([^\n]*)", run):
@@ -979,6 +1111,13 @@ def check_cargo_publish_and_pin(
                                 step_has_publish = True
                     if step_has_publish and not _effective_env_has(workflow, job_cfg, step, token_env):
                         steps_missing_token.append(f"{job_id}#step[{step_idx}]")
+            if job_has_gh_release and not (wf_contents_write or job_contents_write):
+                upload_jobs_missing_perms.append(job_id)
+
+        if upload_jobs_missing_perms:
+            errors.append(
+                f"job(s) creating GitHub Releases must set `permissions: contents: write`: {', '.join(upload_jobs_missing_perms)}"
+            )
 
         if steps_missing_token:
             errors.append(
@@ -994,6 +1133,15 @@ def check_cargo_publish_and_pin(
             if a[0] == b[0]:
                 return (a[1], a[2]) < (b[1], b[2])
             return a[0] in ancestors.get(b[0], set())
+
+        if not verify_tag_events:
+            errors.append(
+                "release pipeline missing `--verify-tag` guard asserting tag matches Cargo.toml versions"
+            )
+        elif upload_events and not any(
+            _precedes(v_pos, u_pos) for v_pos in verify_tag_events for u_pos in upload_events
+        ):
+            errors.append("`--verify-tag` guard must run before `gh release create`")
 
         if all(c in seen_crates for c in publish_order):
             first_pos = {c: next(pos for pos, name in publish_events if name == c) for c in publish_order}
@@ -1058,6 +1206,14 @@ def check_runbook_and_reference(
     repo_root: Path, ci_text: str, manifest: dict[str, Any]
 ) -> list[str]:
     errors: list[str] = []
+    if manifest.get("schema_version") != 1:
+        errors.append(f"manifest `schema_version` must be 1 (got {manifest.get('schema_version')!r})")
+
+    template_rel = str(manifest.get("release_body_template") or "")
+    template_path = repo_root / template_rel if template_rel else None
+    if template_rel and (template_path is None or not template_path.is_file()):
+        errors.append(f"release body template missing: `{template_rel}`")
+
     runbook_rel = manifest["runbook_path"]
     runbook_path = repo_root / runbook_rel
     if not runbook_path.is_file():
@@ -1138,6 +1294,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--manifest", type=Path, default=MANIFEST_PATH)
     parser.add_argument("--json", action="store_true", help="Emit JSON summary.")
     parser.add_argument(
+        "--verify-tag",
+        help="Verify release tag (vX.Y.Z) matches workspace and texure-contract versions.",
+    )
+    parser.add_argument(
         "--render-body",
         action="store_true",
         help="Render release body markdown from template and SHA256SUMS.txt.",
@@ -1164,6 +1324,17 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    manifest = load_manifest(args.manifest)
+
+    if args.verify_tag is not None:
+        tag_errs = verify_release_tag(args.verify_tag, args.repo_root, manifest)
+        if tag_errs:
+            for err in tag_errs:
+                print(f"ERROR: {err}", file=sys.stderr)
+            return 1
+        print(f"Tag {args.verify_tag.strip()} matches workspace and texure-contract versions.")
+        return 0
+
     if args.render_body:
         if not args.version or args.checksums_file is None:
             parser.error("--render-body requires --version and --checksums-file")
@@ -1179,7 +1350,6 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.write(rendered)
         return 0
 
-    manifest = load_manifest(args.manifest)
     report = evaluate_release_contract(args.repo_root, manifest)
 
     if args.json:

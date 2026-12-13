@@ -9,7 +9,7 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
 
 jobs:
   lint:
@@ -34,6 +34,16 @@ jobs:
 
       - name: Texure Custom Lint (P0 docs-gate & scenario DSL)
         run: cargo run -p texure-lint -- --report tmp/evidence/lint-report.json
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Release Contract Check (#165)
+        run: |
+          python3 tools/release_contract.py
+          python3 -m unittest discover -s tools -p "test_*.py" -v
 
   rust-test:
     name: Rust Tests (${{ matrix.os }})
@@ -98,7 +108,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             binary_name: texure-server
             asset_name: texure-server-${{ github.ref_name }}-x86_64-unknown-linux-gnu.tar.gz
@@ -148,6 +158,7 @@ jobs:
           name: release-${{ matrix.target }}
           path: dist/${{ matrix.asset_name }}
           if-no-files-found: error
+          overwrite: true
 
   release-publish:
     name: Publish Release & Crates (docs/release-runbook.md)
@@ -158,6 +169,15 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Verify tag matches workspace crate versions
+        shell: bash
+        run: python3 tools/release_contract.py --verify-tag "${{ github.ref_name }}"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -182,11 +202,6 @@ jobs:
           sha256sum "${archives[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
       - name: Render release body & create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -202,6 +217,17 @@ jobs:
             gh release upload "${{ github.ref_name }}" \
               dist/texure-server-*.tar.gz dist/texure-server-*.zip dist/SHA256SUMS.txt \
               --clobber
+            gh release view "${{ github.ref_name }}" --json body -q .body > dist/existing-body.md
+            python3 - <<'PY'
+          from pathlib import Path
+          new_top = Path("dist/release-body.md").read_text(encoding="utf-8").strip()
+          existing = Path("dist/existing-body.md").read_text(encoding="utf-8")
+          marker = "## What's Changed"
+          idx = existing.find(marker)
+          merged = f"{new_top}\n\n{existing[idx:].strip()}\n" if idx != -1 else f"{new_top}\n"
+          Path("dist/merged-body.md").write_text(merged, encoding="utf-8")
+          PY
+            gh release edit "${{ github.ref_name }}" --notes-file dist/merged-body.md
           else
             gh release create "${{ github.ref_name }}" \
               dist/texure-server-*.tar.gz dist/texure-server-*.zip dist/SHA256SUMS.txt \
@@ -214,31 +240,49 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          if [ -z "${CARGO_REGISTRY_TOKEN:-}" ]; then
+            echo "CARGO_REGISTRY_TOKEN secret is empty or unset." >&2
+            exit 1
+          fi
           tag_version="${GITHUB_REF_NAME#v}"
           crates_io_has() {
             local status
             status="$(curl -sS -o /dev/null -w '%{http_code}' -A 'texure-release-ci' "https://crates.io/api/v1/crates/$1/$2" || true)"
             [ "$status" = "200" ]
           }
-          if crates_io_has texure-contract "$tag_version"; then
-            echo "texure-contract ${tag_version} already published on crates.io; skipping."
-          else
+          contract_published=false
+          for attempt in 1 2 3; do
+            if crates_io_has texure-contract "$tag_version"; then
+              echo "texure-contract ${tag_version} already published on crates.io; skipping."
+              contract_published=true
+              break
+            fi
             log="$(mktemp)"
-            if ! cargo publish -p texure-contract 2>&1 | tee "$log"; then
-              if ! grep -q "is already uploaded" "$log" && ! crates_io_has texure-contract "$tag_version"; then
-                rm -f "$log"
-                exit 1
-              fi
+            if cargo publish -p texure-contract 2>&1 | tee "$log"; then
+              rm -f "$log"
+              contract_published=true
+              break
+            fi
+            if grep -q "is already uploaded" "$log" || crates_io_has texure-contract "$tag_version"; then
+              rm -f "$log"
+              echo "texure-contract ${tag_version} already published on crates.io; continuing."
+              contract_published=true
+              break
             fi
             rm -f "$log"
+            echo "cargo publish -p texure-contract attempt $attempt failed; retrying..."
+            sleep 10
+          done
+          if [ "$contract_published" != "true" ]; then
+            echo "Failed to publish texure-contract after 3 attempts" >&2
+            exit 1
           fi
-          # Wait for crates.io index propagation before publishing texure-server
-          for attempt in 1 2 3 4 5; do
+          # Wait briefly for crates.io index propagation after publishing texure-contract
+          for attempt in 1 2 3 4 5 6; do
             if crates_io_has texure-server "$tag_version"; then
               echo "texure-server ${tag_version} already published on crates.io; skipping."
               exit 0
             fi
-            sleep 15
             log="$(mktemp)"
             if cargo publish -p texure-server 2>&1 | tee "$log"; then
               rm -f "$log"
@@ -251,6 +295,7 @@ jobs:
             fi
             rm -f "$log"
             echo "cargo publish -p texure-server attempt $attempt failed; retrying after index wait..."
+            sleep 15
           done
-          echo "Failed to publish texure-server after 5 attempts" >&2
+          echo "Failed to publish texure-server after 6 attempts" >&2
           exit 1
