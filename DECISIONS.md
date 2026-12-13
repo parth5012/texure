@@ -572,3 +572,47 @@ Full LLD for Gradle plugin: [docs/lld-plugin.md](docs/lld-plugin.md).
   - *Passive banner only (no first-attach OS prompt) or hard-refusing startup on `NEARBY_WIFI_DEVICES` denial:* Rejected because users benefit from a one-time OS prompt without host-app code, and Android 13–15 static-IP/loopback LAN still works when only mDNS is denied.
   - *Reusing `OFFLINE`/`BRIDGE_STOPPED` or stopping the service with no HTTP listener on API 36+ denial:* Rejected because callers and Companion need a distinct, programmatic `LAN_PERMISSION_DENIED` (`403`) envelope rather than a generic connection refusal.
   - *Discovery-only fallback or diagnostic-only `url="auto"` failure:* Rejected because `transport_order = ["lan_direct", "reverse_ws"]` must also fail over when Android 16 LNP blocks a static LAN IP at call time.
+
+---
+
+## 2026-12-12 (Wayfinder Map 28 / #167, Issue #164: Release pipeline matrix, naming, checksums, changelog, crates.io publish, and runbook outline)
+
+**Ship 3 Rust server targets (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`) under `texure-server-<tag>-<target>.*`, combined `SHA256SUMS.txt`, `--generate-notes` + rendered checksum release body, automated CI `cargo publish`, and `docs/release-runbook.md`.**
+- **Context (HITL #164):**
+  - `.github/workflows/ci.yml` lines 92–128 had a placeholder `release` job checking for a nonexistent `"texure"` crate (`-p texure`) and listing `aarch64-apple-darwin` instead of Linux ARM64, while `crates/texure-server/Cargo.toml` defines package and binary `texure-server` with a path-only dependency on `texure-contract`.
+  - `docs/release-runbook.md` did not exist yet.
+- **Decision (all 6 HITL decisions agreed with user):**
+  1. **Target matrix (3 Rust server targets only):**
+     - `x86_64-unknown-linux-gnu` (`ubuntu-latest`)
+     - `aarch64-unknown-linux-gnu` (Linux ARM64)
+     - `x86_64-pc-windows-msvc` (`windows-latest`)
+     - Dropped `aarch64-apple-darwin` (macOS) from v1 release builds; Android bridge/gradle-plugin stays on `mavenLocal` + in-repo examples for v1, and `companion` stays out of this release pipeline.
+  2. **Package, binary, and archive naming convention:**
+     - Build `-p texure-server`; ship binary `texure-server` (Linux) / `texure-server.exe` (Windows).
+     - Archive names are versioned per tag (`<tag>` = `vX.Y.Z`, e.g. `v0.1.0`):
+       - `texure-server-<tag>-x86_64-unknown-linux-gnu.tar.gz`
+       - `texure-server-<tag>-aarch64-unknown-linux-gnu.tar.gz`
+       - `texure-server-<tag>-x86_64-pc-windows-msvc.zip`
+  3. **Checksum format:**
+     - Single combined `SHA256SUMS.txt` in standard GNU `sha256sum` format (`<hex>  <filename>`) covering all 3 archives, uploaded as a release asset and embedded in the release body.
+  4. **Changelog source & release body:**
+     - Rendered release body template containing release version, download/verify instructions, and embedded `SHA256SUMS.txt`, combined with GitHub's `--generate-notes` for changes since the previous tag. No mandatory `CHANGELOG.md` file.
+  5. **`cargo publish` scope (automated in CI on tag):**
+     - Automate `cargo publish` in the `release` pipeline (after GitHub Release asset upload succeeds) using `secrets.CARGO_REGISTRY_TOKEN`.
+     - Requires adding explicit `version` alongside `path` for `texure-contract` in `crates/texure-server/Cargo.toml` and publishing in dependency order (`texure-contract` first, then `texure-server`).
+  6. **Versioning & `docs/release-runbook.md` outline:**
+     - Location: `docs/release-runbook.md`.
+     - SemVer (`vX.Y.Z` tag synced with workspace `Cargo.toml`, `texure-contract` dep pin, and Android module versions; breaking MCP contract / `schema_version` change = major bump).
+     - Approved 7-section outline:
+       1. Overview & Release Matrix
+       2. Versioning & Contract Freeze Policy
+       3. Pre-flight Checklist (gates, `CARGO_REGISTRY_TOKEN`, crates.io name reservation)
+       4. Cut a Release (version sync, commit, tag `vX.Y.Z`, push)
+       5. Automated CI Pipeline (`release` + `cargo publish`)
+       6. Post-Release Verification & Android `mavenLocal` Note
+       7. Rollback & `cargo yank` Recovery
+- **Alternatives rejected:**
+  - *Keeping macOS (`aarch64-apple-darwin`) instead of Linux ARM64 (`aarch64-unknown-linux-gnu`), renaming `[[bin]]` to `texure`, or unversioned archive filenames:* Rejected per user decision to match `texure-server` crate naming, cover ARM64 Linux hosts, and avoid local filename collisions across versions.
+  - *Per-asset `.sha256` sidecars or maintaining a mandatory `CHANGELOG.md`:* Rejected in favor of a single `SHA256SUMS.txt` and GitHub `--generate-notes`.
+  - *Deferring `cargo publish` to manual-only:* Rejected per user decision to automate crates.io publishing in the tag pipeline right after binary verification/upload.
+

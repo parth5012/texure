@@ -22,12 +22,12 @@ Trigger order in the PR matrix — later jobs skip when earlier fail:
 
 ## OS targets per PR
 
-Two jobs: **ubuntu + windows**. Windows is the shipping platform for target devs (this PC is the dogfood host) — must run per PR, not at release. macOS runs only at release tag. PR feedback target: under ~5 min.
+Two jobs per PR: **ubuntu + windows**. Windows is the shipping platform for target devs (this PC is the dogfood host) — must run per PR, not at release. Release tags build Linux x64, Linux ARM64, and Windows x64 (`macOS` dropped from v1 release matrix per #164). PR feedback target: under ~5 min.
 
 ## Rust server distribution
 
-- **Prebuilt binaries** per tagged release: x86_64-pc-windows-msvc + x86_64-unknown-linux-gnu + aarch64-apple-darwin, uploaded to `gh release` with SHA256 checksums.
-- **`cargo install texure --locked`** as the secondary path for Rust-fluent devs.
+- **Prebuilt binaries** per tagged release (`texure-server-<tag>-<target>.tar.gz` / `.zip`): `x86_64-unknown-linux-gnu` + `aarch64-unknown-linux-gnu` + `x86_64-pc-windows-msvc`, uploaded to `gh release` with a combined `SHA256SUMS.txt`.
+- **`cargo install texure-server --locked`** as the secondary path for Rust-fluent devs.
 - Quickstart shows the prebuilt download first.
 
 ## Android bridge distribution (v1)
@@ -38,10 +38,10 @@ Two jobs: **ubuntu + windows**. Windows is the shipping platform for target devs
 
 ## Release recipe (tag → shipped)
 
-1. Tag `vX.Y.Z` → release workflow: cross-build the 3 targets, checksum, `gh release` upload.
-2. Binaries verified → `cargo publish` (crate + binaries from the same tag).
+1. Tag `vX.Y.Z` → release workflow: cross-build the 3 `texure-server` targets, generate `SHA256SUMS.txt`, create/upload `gh release` with rendered checksum body + `--generate-notes`.
+2. Release assets uploaded → `cargo publish` (`texure-contract` then `texure-server` from the same tag via `CARGO_REGISTRY_TOKEN`).
 3. Versioning: semver. **Breaking MCP-contract change = major bump**, contract doc update freezes in the same commit as the version bump.
-4. Playbook doc: `docs/release-runbook.md` (authored with issue #2, since the AAR ship step needs the plugin to exist).
+4. Playbook doc: `docs/release-runbook.md`.
 
 ## Nightly device runs
 
@@ -58,4 +58,4 @@ Two jobs: **ubuntu + windows**. Windows is the shipping platform for target devs
 ## Open questions
 
 - NIGHTLY-INVOCATION: exact T3 task shape (schedule interval + `desktop` vs headless) — decide when issue #3's P0 target actually runs on device; blocked by #1.
-- CARGO-CRATE-NAME: confirm `texure` is free on crates.io before the first `cargo publish` (check belongs in release runbook).
+- CARGO-CRATE-NAME: confirm `texure-contract` and `texure-server` are free/owned on crates.io and `CARGO_REGISTRY_TOKEN` is configured before the first `cargo publish` (check belongs in release runbook).
