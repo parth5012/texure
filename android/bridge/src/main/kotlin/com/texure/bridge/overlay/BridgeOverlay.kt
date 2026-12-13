@@ -337,7 +337,7 @@ class BridgeOverlay(
         }
 
         val statusText = if (portConflict) {
-            "Status: PORT_IN_USE (8765 occupied)\nToken: $token"
+            "Status: PORT_IN_USE (8765 occupied)$recordingStatus\nToken: $token"
         } else if (permStatus is LanPermissionChecker.LanPermissionStatus.LanBlocked && running) {
             "URL: http://127.0.0.1:8765 (Loopback only — ${BridgeError.LAN_PERMISSION_DENIED.name})\nToken: $token\nState: @$state$recordingStatus"
         } else if (running) {
