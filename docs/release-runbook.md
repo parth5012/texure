@@ -92,11 +92,11 @@ Pushing `refs/tags/v*` triggers `.github/workflows/ci.yml` (tag workflows have `
    - Builds `cargo build --release --target <target> -p texure-server` for the 3 matrix targets (`--locked` is omitted because `Cargo.lock` is gitignored).
    - Strips Linux binaries (`strip`), packages `.tar.gz` (Linux) and `.zip` (Windows) as `texure-server-<tag>-<target>.<ext>`, and uploads per-target artifacts via `actions/upload-artifact@v4` (`overwrite: true`).
 3. **`release-publish`** (`needs: [release]`, `permissions: contents: write`):
-   - Sets up Python 3.12 and verifies `python3 tools/release_contract.py --verify-tag "${{ github.ref_name }}"` (ensuring `^vX.Y.Z` tag format matches `Cargo.toml` and `crates/texure-server/Cargo.toml` before touching GitHub Releases or crates.io).
+   - Sets up Python 3.12 and verifies `python3 tools/release_contract.py --verify-tag "$GITHUB_REF_NAME"` (ensuring `^vX.Y.Z` tag format matches `Cargo.toml` and `crates/texure-server/Cargo.toml` before touching GitHub Releases or crates.io).
    - Downloads all 3 archives into `dist/` via `actions/download-artifact@v4` (`merge-multiple: true`).
    - Generates deterministic `SHA256SUMS.txt` (`LC_ALL=C` sorted `sha256sum` across the 3 archives).
-   - Renders `tools/fixtures/release_body_template.md` via `python3 tools/release_contract.py --render-body --version "${{ github.ref_name }}" --checksums-file dist/SHA256SUMS.txt --output dist/release-body.md`.
-   - Creates the GitHub Release and uploads the 3 archives + `SHA256SUMS.txt` via `gh release create "${{ github.ref_name }}" ... --generate-notes --notes-file dist/release-body.md` (`GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}`), or on retry uploads with `--clobber` and refreshes the release body if needed.
+   - Renders `tools/fixtures/release_body_template.md` via `python3 tools/release_contract.py --render-body --version "$GITHUB_REF_NAME" --checksums-file dist/SHA256SUMS.txt --output dist/release-body.md`.
+   - Creates the GitHub Release and uploads the 3 archives + `SHA256SUMS.txt` via `gh release create "$GITHUB_REF_NAME" ... --generate-notes --notes-file dist/release-body.md` (`GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}`); on retry, skips replacement if the published release already holds all 4 assets, or repairs incomplete/draft releases under `--draft=true` before re-publishing with managed notes preserved outside rollback notices.
    - Verifies `CARGO_REGISTRY_TOKEN` is non-empty and publishes crates in dependency order: skips any crate version already present on crates.io, retries `cargo publish -p texure-contract` on transient errors, then publishes `texure-server` with backoff retries for crates.io index propagation.
 
 ## 6. Post-Release Verification & Android `mavenLocal` Note
@@ -111,6 +111,7 @@ Pushing `refs/tags/v*` triggers `.github/workflows/ci.yml` (tag workflows have `
    ```powershell
    Get-FileHash .\texure-server-vX.Y.Z-x86_64-pc-windows-msvc.zip -Algorithm SHA256
    ```
+   (Compare the printed `Hash` case-insensitively against the `texure-server-vX.Y.Z-x86_64-pc-windows-msvc.zip` entry in `SHA256SUMS.txt`, and stop if the hashes differ.)
 2. **Smoke-test the binary**:
    Extract the archive for your host and run `./texure-server --help` (or send an MCP `initialize` request over stdio).
 3. **Verify crates.io install**:
@@ -138,12 +139,9 @@ Crates.io publishes are immutable and cannot be overwritten or deleted.
    - Never delete or force-move a published `vX.Y.Z` tag once crates or binaries have been fetched externally.
    - Mark the release as pre-release and prepend a warning notice without overwriting checksums or generated notes:
      ```sh
-     {
-       echo "> **WARNING:** yanked due to <reason>. Upgrade to vX.Y.(Z+1)."
-       echo ""
-       gh release view vX.Y.Z --json body -q .body
-     } > /tmp/release-warning.md
-     gh release edit vX.Y.Z --prerelease --notes-file /tmp/release-warning.md
+     body="$(gh release view vX.Y.Z --json body -q .body)" && [ -n "$body" ] &&
+       printf '%s\n\n%s\n' '> **WARNING:** yanked due to <reason>. Upgrade to vX.Y.(Z+1).' "$body" > /tmp/release-warning.md &&
+       gh release edit vX.Y.Z --prerelease --notes-file /tmp/release-warning.md
      ```
 3. **Fix forward**:
    Land the fix on `main`, bump to `vX.Y.(Z+1)` following Sections 3–4, and publish the patch release.

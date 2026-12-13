@@ -546,6 +546,40 @@ _SEMVER_TAG_RE = re.compile(
     r"(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$"
 )
 _SHA256_LINE_RE = re.compile(r"^[0-9a-fA-F]{64}  \S+$")
+RELEASE_BODY_START = "<!-- texure-release-body:start -->"
+RELEASE_BODY_END = "<!-- texure-release-body:end -->"
+
+
+def merge_release_body(existing_body: str, managed_body: str) -> str:
+    """Replace only the managed release-body section, keeping rollback notices and generated notes."""
+    managed = managed_body.strip()
+    existing = existing_body or ""
+    if not existing.strip():
+        return f"{managed}\n"
+
+    s_idx = existing.find(RELEASE_BODY_START)
+    e_idx = existing.find(RELEASE_BODY_END)
+    if s_idx != -1 and e_idx != -1 and e_idx > s_idx:
+        prefix = existing[:s_idx].rstrip()
+        suffix = existing[e_idx + len(RELEASE_BODY_END) :].lstrip()
+        parts = [p for p in (prefix, managed, suffix) if p]
+        return "\n\n".join(parts) + "\n"
+
+    heading_idx = existing.find("## texure-server ")
+    notes_idx = existing.find("## What's Changed")
+    if heading_idx != -1 and (notes_idx == -1 or heading_idx < notes_idx):
+        prefix = existing[:heading_idx].rstrip()
+        suffix = existing[notes_idx:].lstrip() if notes_idx != -1 else ""
+        parts = [p for p in (prefix, managed, suffix) if p]
+        return "\n\n".join(parts) + "\n"
+
+    if notes_idx != -1:
+        prefix = existing[:notes_idx].rstrip()
+        suffix = existing[notes_idx:].lstrip()
+        parts = [p for p in (prefix, managed, suffix) if p]
+        return "\n\n".join(parts) + "\n"
+
+    return f"{existing.rstrip()}\n\n{managed}\n"
 
 
 def render_release_body(template_text: str, version: str, sha256sums: str) -> str:
@@ -804,10 +838,13 @@ def check_release_targets(workflow: dict[str, Any], manifest: dict[str, Any]) ->
         )
     else:
         cancel_expr = concurrency.get("cancel-in-progress")
-        cancel_ok = isinstance(cancel_expr, str) and bool(
-            re.fullmatch(
-                r"(?:\$\{\{\s*)?!\s*startsWith\(\s*github\.ref\s*,\s*['\"]refs/tags/v['\"]\s*\)(?:\s*\}\})?",
-                cancel_expr.strip(),
+        cancel_ok = cancel_expr is False or (
+            isinstance(cancel_expr, str)
+            and bool(
+                re.fullmatch(
+                    r"(?:\$\{\{\s*)?!\s*startsWith\(\s*github\.ref\s*,\s*['\"]refs/tags/v['\"]\s*\)(?:\s*\}\})?",
+                    cancel_expr.strip(),
+                )
             )
         )
         if cancel_expr is True or not cancel_ok:
@@ -1022,20 +1059,26 @@ def check_checksum_step(workflow: dict[str, Any], manifest: dict[str, Any]) -> l
             if ".tar.gz" in cmd_text and ".zip" in cmd_text:
                 found = True
                 break
-            # If checksum uses a shell array variable (e.g. "${archives[@]}"), verify its assignment line
+            # If checksum uses a shell array variable (e.g. "${archives[@]}"), verify the latest write reaches sha256sum
             var_match = re.search(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\[@\]\}?", cmd_text)
             if var_match:
                 var_name = var_match.group(1)
-                if any(
-                    (
-                        re.search(rf"\bmapfile\b[^\n]*\b{re.escape(var_name)}\b", prev)
-                        or re.search(rf"\b{re.escape(var_name)}=", prev)
-                    )
-                    and ".tar.gz" in prev
-                    and ".zip" in prev
-                    for prev in lines[:idx_line]
-                ):
-                    found = True
+                esc_var = re.escape(var_name)
+                assign_re = re.compile(
+                    rf"\b(?:mapfile|readarray)\b[^\n]*\b{esc_var}\b"
+                    rf"|\b{esc_var}\s*="
+                )
+                mutate_re = re.compile(
+                    rf"\b(?:mapfile|readarray)\b[^\n]*\b{esc_var}\b"
+                    rf"|\b{esc_var}(?:\[[^\]]*\])?\+?="
+                    rf"|\bunset\b[^\n]*\b{esc_var}\b"
+                )
+                for prev in reversed(lines[:idx_line]):
+                    if mutate_re.search(prev):
+                        if assign_re.search(prev) and ".tar.gz" in prev and ".zip" in prev:
+                            found = True
+                        break
+                if found:
                     break
         if found:
             break
@@ -1065,6 +1108,7 @@ def check_upload_step(workflow: dict[str, Any], manifest: dict[str, Any]) -> lis
         return errors
 
     create_cmds = [c for c in gh_cmds if re.search(r"\bgh\s+release\s+create\b", c)]
+    upload_cmds = [c for c in gh_cmds if re.search(r"\bgh\s+release\s+upload\b", c)]
     if not create_cmds:
         errors.append("upload step must create GitHub release with `gh release create`")
     else:
@@ -1074,15 +1118,31 @@ def check_upload_step(workflow: dict[str, Any], manifest: dict[str, Any]) -> lis
         if "--notes-file" not in combined_create and "--notes " not in combined_create:
             errors.append("upload step must pass rendered release body (`--notes-file` or `--notes`)")
 
-    combined_gh_cmds = "\n".join(gh_cmds)
-    if checksum_file not in combined_gh_cmds:
-        errors.append(f"upload step must upload `{checksum_file}` as a release asset")
-    if ".tar.gz" not in combined_gh_cmds or ".zip" not in combined_gh_cmds:
-        errors.append("upload step must upload both `.tar.gz` and `.zip` release archives")
-    if "texure-server-" not in combined_gh_cmds:
-        errors.append("upload step must reference `texure-server-` release archives")
+    for label, path_cmds in (("gh release create", create_cmds), ("gh release upload", upload_cmds)):
+        for cmd in path_cmds:
+            if checksum_file not in cmd:
+                errors.append(f"`{label}` must upload `{checksum_file}` as a release asset")
+            if ".tar.gz" not in cmd or ".zip" not in cmd:
+                errors.append(f"`{label}` must upload both `.tar.gz` and `.zip` release archives")
+            if "texure-server-" not in cmd:
+                errors.append(f"`{label}` must reference `texure-server-` release archives")
 
     return errors
+
+
+def _step_always_runs_in_job(step: dict[str, Any]) -> bool:
+    """Return True only when step `if` cannot skip execution during a normal job run."""
+    if "if" not in step or step["if"] is None:
+        return True
+    cond = step["if"]
+    if cond is True:
+        return True
+    if not isinstance(cond, str):
+        return False
+    stripped = cond.strip()
+    return stripped in ("true", "success()", "${{ true }}", "${{ success() }}") or bool(
+        _POSITIVE_TAG_IF_RE.fullmatch(stripped)
+    )
 
 
 def check_cargo_publish_and_pin(
@@ -1111,7 +1171,9 @@ def check_cargo_publish_and_pin(
         upload_jobs_missing_perms: list[str] = []
 
         wf_perms = workflow.get("permissions")
-        wf_contents_write = isinstance(wf_perms, dict) and wf_perms.get("contents") == "write"
+        wf_contents_write = wf_perms == "write-all" or (
+            isinstance(wf_perms, dict) and wf_perms.get("contents") == "write"
+        )
 
         for job_id, job_cfg in release_jobs:
             job_perms = job_cfg.get("permissions")
@@ -1132,8 +1194,14 @@ def check_cargo_publish_and_pin(
                 if not isinstance(run, str):
                     continue
                 stripped_run = "\n".join(_strip_shell_comments(run))
-                for m in re.finditer(r"--verify-tag\b", stripped_run):
-                    verify_tag_events.append((job_id, step_idx, m.start()))
+                if re.search(r"--verify-tag\b", stripped_run):
+                    if _step_always_runs_in_job(step):
+                        for m in re.finditer(r"--verify-tag\b", stripped_run):
+                            verify_tag_events.append((job_id, step_idx, m.start()))
+                    else:
+                        errors.append(
+                            f"`--verify-tag` guard step `{job_id}#step[{step_idx}]` must not be conditional (`if: {step.get('if')!r}`)"
+                        )
                 for m in re.finditer(r"\bgh\s+release\s+create\b", stripped_run):
                     upload_events.append((job_id, step_idx, m.start()))
                     job_has_gh_release = True
@@ -1360,6 +1428,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Template markdown path for --render-body.",
     )
     parser.add_argument(
+        "--existing-body",
+        type=Path,
+        help="Optional existing release body markdown to merge managed sections into during --render-body.",
+    )
+    parser.add_argument(
         "--output",
         type=Path,
         help="Output markdown path for --render-body (defaults to stdout).",
@@ -1383,6 +1456,9 @@ def main(argv: list[str] | None = None) -> int:
         template_text = args.template.read_text(encoding="utf-8")
         sha256sums = args.checksums_file.read_text(encoding="utf-8")
         rendered = render_release_body(template_text, args.version, sha256sums)
+        if args.existing_body is not None:
+            existing = args.existing_body.read_text(encoding="utf-8")
+            rendered = merge_release_body(existing, rendered)
         if not rendered.endswith("\n"):
             rendered += "\n"
         if args.output is not None:

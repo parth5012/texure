@@ -1,3 +1,4 @@
+<!-- texure-release-body:start -->
 ## texure-server {{VERSION}}
 
 Prebuilt MCP stdio server binaries for Linux (`x86_64`, `aarch64`) and Windows (`x86_64`).
@@ -22,7 +23,7 @@ Linux (download your target `.tar.gz` and `SHA256SUMS.txt`, and confirm the line
 sha256sum --ignore-missing -c SHA256SUMS.txt
 ```
 
-Windows (PowerShell):
+Windows (PowerShell — compare the printed `Hash` case-insensitively against the `texure-server-{{VERSION}}-x86_64-pc-windows-msvc.zip` entry in `SHA256SUMS.txt`, and stop if the hashes differ):
 
 ```powershell
 Get-FileHash .\texure-server-{{VERSION}}-x86_64-pc-windows-msvc.zip -Algorithm SHA256
@@ -35,3 +36,4 @@ Get-FileHash .\texure-server-{{VERSION}}-x86_64-pc-windows-msvc.zip -Algorithm S
 ```
 
 See [docs/release-runbook.md](https://github.com/parth5012/texure/blob/{{VERSION}}/docs/release-runbook.md) for the release and verification playbook.
+<!-- texure-release-body:end -->

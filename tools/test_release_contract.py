@@ -33,6 +33,7 @@ from release_contract import (  # noqa: E402
     evaluate_release_contract,
     load_manifest,
     main as release_contract_main,
+    merge_release_body,
     parse_yaml_subset,
     render_release_body,
     verify_release_tag,
@@ -567,7 +568,7 @@ class TestReleaseFixturesAndValidator(unittest.TestCase):
             self.assertTrue(any("upload-artifact" in m for m in tar_report.checks["build_and_archives"]))
             self.assertTrue(any("jobs.lint" in m for m in tar_report.checks["build_and_archives"]))
 
-            # 12. Narrow tag filter, negated release `if`, echo checksum, missing --target, literal `version`, and missing repo-map entry
+            # 12. Narrow tag filter, negated release `if`, echo checksum, missing --target, and missing repo-map entry
             bad_targets_ci = SAMPLE_COMPLIANT_CI_YML.replace(
                 "tags: ['v*']", "tags: ['v0.1.0']"
             ).replace(
@@ -576,9 +577,6 @@ class TestReleaseFixturesAndValidator(unittest.TestCase):
             ).replace(
                 "cargo build --release --target ${{ matrix.target }} -p texure-server",
                 "cargo build --release -p texure-server",
-            ).replace(
-                "texure-server-${{ github.ref_name }}-x86_64-unknown-linux-gnu.tar.gz",
-                "texure-server-version-x86_64-unknown-linux-gnu.tar.gz",
             ).replace(
                 "sha256sum texure-server-*.tar.gz texure-server-*.zip > SHA256SUMS.txt",
                 'echo "sha256sum > SHA256SUMS.txt"',
@@ -590,6 +588,81 @@ class TestReleaseFixturesAndValidator(unittest.TestCase):
             self.assertTrue(multi_fail.checks["build_and_archives"])
             self.assertTrue(multi_fail.checks["checksum_step"])
             self.assertTrue(multi_fail.checks["runbook_and_reference"])
+
+            # 13. Literal archive name isolated (keeping --target) still fails archive-name check
+            bad_archive_ci = SAMPLE_COMPLIANT_CI_YML.replace(
+                "texure-server-${{ github.ref_name }}-x86_64-unknown-linux-gnu.tar.gz",
+                "texure-server-version-x86_64-unknown-linux-gnu.tar.gz",
+            )
+            (root / ".github" / "workflows" / "ci.yml").write_text(bad_archive_ci, encoding="utf-8")
+            bad_archive_errs = check_build_and_archives(parse_yaml_subset(bad_archive_ci), manifest)
+            self.assertTrue(any("archive name" in m for m in bad_archive_errs))
+
+            # 14. Boolean `cancel-in-progress: false` is accepted alongside `!startsWith(...)`
+            bool_false_ci = SAMPLE_COMPLIANT_CI_YML.replace(
+                "cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}",
+                "cancel-in-progress: false",
+            )
+            self.assertEqual(check_release_targets(parse_yaml_subset(bool_false_ci), manifest), [])
+
+            # 15. Filtered/overwritten `archives` array after mapfile fails checksum check independently
+            filtered_array_ci = SAMPLE_COMPLIANT_CI_YML.replace(
+                "sha256sum texure-server-*.tar.gz texure-server-*.zip > SHA256SUMS.txt",
+                (
+                    "mapfile -t archives < <(printf '%s\\n' texure-server-*.tar.gz texure-server-*.zip)\n"
+                    "          archives=(texure-server-*.tar.gz)\n"
+                    '          sha256sum "${archives[@]}" > SHA256SUMS.txt'
+                ),
+            )
+            filtered_errs = check_checksum_step(parse_yaml_subset(filtered_array_ci), manifest)
+            self.assertTrue(filtered_errs)
+
+            # 16. Each gh release path (`create` vs `upload`) must independently carry SHA256SUMS.txt
+            split_release_ci = SAMPLE_COMPLIANT_CI_YML.replace(
+                '          gh release create "${{ github.ref_name }}" \\\n'
+                '            texure-server-*.tar.gz texure-server-*.zip SHA256SUMS.txt \\\n'
+                "            --generate-notes --notes-file release-body.md",
+                (
+                    '          gh release upload "${{ github.ref_name }}" \\\n'
+                    "            texure-server-*.tar.gz texure-server-*.zip SHA256SUMS.txt --clobber\n"
+                    '          gh release create "${{ github.ref_name }}" \\\n'
+                    "            texure-server-*.tar.gz texure-server-*.zip \\\n"
+                    "            --generate-notes --notes-file release-body.md"
+                ),
+            )
+            split_errs = check_upload_step(parse_yaml_subset(split_release_ci), manifest)
+            self.assertTrue(any("gh release create" in m and "SHA256SUMS.txt" in m for m in split_errs))
+
+            # 17. Conditional `if: false` on `--verify-tag` step is rejected and cannot satisfy ordering
+            skipped_verify_ci = SAMPLE_COMPLIANT_CI_YML.replace(
+                "      - name: Verify tag matches workspace crate versions\n",
+                "      - name: Verify tag matches workspace crate versions\n        if: false\n",
+            )
+            (root / ".github" / "workflows" / "ci.yml").write_text(skipped_verify_ci, encoding="utf-8")
+            skipped_report = evaluate_release_contract(root, manifest)
+            self.assertTrue(any("--verify-tag" in m for m in skipped_report.checks["cargo_publish_and_pin"]))
+
+    def test_merge_release_body_preserves_rollback_warning_and_notes(self) -> None:
+        manifest = load_manifest()
+        sums = (
+            "a" * 64 + "  texure-server-v0.1.0-aarch64-unknown-linux-gnu.tar.gz\n"
+            + "b" * 64 + "  texure-server-v0.1.0-x86_64-pc-windows-msvc.zip\n"
+            + "c" * 64 + "  texure-server-v0.1.0-x86_64-unknown-linux-gnu.tar.gz\n"
+        )
+        new_body = render_release_body(DEFAULT_TEMPLATE_PATH.read_text(encoding="utf-8"), "v0.1.0", sums)
+        existing = (
+            "> **WARNING:** yanked due to crash. Upgrade to v0.1.1.\n\n"
+            "<!-- texure-release-body:start -->\nstale managed text\n<!-- texure-release-body:end -->\n\n"
+            "## What's Changed\n* Fix pipeline\n"
+        )
+        merged = merge_release_body(existing, new_body)
+        self.assertIn("> **WARNING:** yanked due to crash. Upgrade to v0.1.1.", merged)
+        self.assertIn("## What's Changed\n* Fix pipeline", merged)
+        self.assertIn("a" * 64, merged)
+        self.assertNotIn("stale managed text", merged)
+        self.assertIn("Get-FileHash", merged)
+        self.assertIn("stop if the hashes differ", merged)
+        self.assertFalse(check_upload_step(parse_yaml_subset(SAMPLE_COMPLIANT_CI_YML), manifest))
 
 
 class TestLiveRepoReleaseContract(unittest.TestCase):

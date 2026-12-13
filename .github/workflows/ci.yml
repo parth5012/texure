@@ -177,7 +177,7 @@ jobs:
 
       - name: Verify tag matches workspace crate versions
         shell: bash
-        run: python3 tools/release_contract.py --verify-tag "${{ github.ref_name }}"
+        run: python3 tools/release_contract.py --verify-tag "$GITHUB_REF_NAME"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -211,18 +211,28 @@ jobs:
           set -euo pipefail
           python3 tools/release_contract.py \
             --render-body \
-            --version "${{ github.ref_name }}" \
+            --version "$GITHUB_REF_NAME" \
             --checksums-file dist/SHA256SUMS.txt \
             --output dist/release-body.md
-          if gh release view "${{ github.ref_name }}" >/dev/null 2>&1; then
-            gh release upload "${{ github.ref_name }}" \
-              dist/texure-server-*.tar.gz dist/texure-server-*.zip dist/SHA256SUMS.txt \
-              --clobber
-            gh release view "${{ github.ref_name }}" --json body -q .body > dist/existing-body.md
-            python3 -c 'from pathlib import Path; top = Path("dist/release-body.md").read_text(encoding="utf-8").strip(); existing = Path("dist/existing-body.md").read_text(encoding="utf-8"); marker = "## What\x27s Changed"; idx = existing.find(marker); merged = f"{top}\n\n{existing[idx:].strip()}\n" if idx != -1 else f"{top}\n"; Path("dist/merged-body.md").write_text(merged, encoding="utf-8")'
-            gh release edit "${{ github.ref_name }}" --draft=false --notes-file dist/merged-body.md
+          if gh release view "$GITHUB_REF_NAME" --json isDraft,assets,body > dist/existing-release.json 2>/dev/null; then
+            repair_mode="$(python3 -c 'import json; from pathlib import Path; d = json.loads(Path("dist/existing-release.json").read_text(encoding="utf-8")); Path("dist/existing-body.md").write_text(d.get("body") or "", encoding="utf-8"); exp = {p.name for p in Path("dist").glob("texure-server-*") if p.suffix in (".gz", ".zip")} | {"SHA256SUMS.txt"}; got = {a.get("name") for a in (d.get("assets") or []) if isinstance(a, dict)}; print("skip" if (not d.get("isDraft") and exp.issubset(got)) else "repair")')"
+            if [ "$repair_mode" = "repair" ]; then
+              gh release edit "$GITHUB_REF_NAME" --draft=true
+              gh release upload "$GITHUB_REF_NAME" \
+                dist/texure-server-*.tar.gz dist/texure-server-*.zip dist/SHA256SUMS.txt \
+                --clobber
+              python3 tools/release_contract.py \
+                --render-body \
+                --version "$GITHUB_REF_NAME" \
+                --checksums-file dist/SHA256SUMS.txt \
+                --existing-body dist/existing-body.md \
+                --output dist/merged-body.md
+              gh release edit "$GITHUB_REF_NAME" --draft=false --notes-file dist/merged-body.md
+            else
+              echo "GitHub Release $GITHUB_REF_NAME already published with all 4 expected assets; skipping replacement."
+            fi
           else
-            gh release create "${{ github.ref_name }}" \
+            gh release create "$GITHUB_REF_NAME" \
               dist/texure-server-*.tar.gz dist/texure-server-*.zip dist/SHA256SUMS.txt \
               --generate-notes --notes-file dist/release-body.md
           fi
