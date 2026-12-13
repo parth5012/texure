@@ -1,0 +1,137 @@
+# Texure Release Runbook
+
+Release procedure for `texure` (`texure-contract`, `texure-server`, and v1 `mavenLocal` Android distribution), aligned with `DECISIONS.md` (#164) and `docs/lld-ci.md`.
+
+## 1. Overview & Release Matrix
+
+Tagged releases (`vX.Y.Z`) build and publish the Rust MCP stdio server (`texure-server`) prebuilt binaries and the Rust crates (`texure-contract` and `texure-server`) on crates.io.
+
+### Target Matrix (v1)
+
+| Target Triple | Runner | Binary | Release Archive |
+|---|---|---|---|
+| `x86_64-unknown-linux-gnu` | `ubuntu-latest` | `texure-server` | `texure-server-<tag>-x86_64-unknown-linux-gnu.tar.gz` |
+| `aarch64-unknown-linux-gnu` | `ubuntu-24.04-arm` | `texure-server` | `texure-server-<tag>-aarch64-unknown-linux-gnu.tar.gz` |
+| `x86_64-pc-windows-msvc` | `windows-latest` | `texure-server.exe` | `texure-server-<tag>-x86_64-pc-windows-msvc.zip` |
+
+### Release Assets & Scope Notes
+
+- **Checksums**: A single combined `SHA256SUMS.txt` (`<sha256>  <filename>`) covering all 3 archives is uploaded to the GitHub Release and embedded in the release body.
+- **Release Notes**: Rendered from `tools/fixtures/release_body_template.md` (via `python3 tools/release_contract.py --render-body`) combined with GitHub's `--generate-notes`. No standalone `CHANGELOG.md` is maintained.
+- **Out of scope in v1**:
+  - `aarch64-apple-darwin` (macOS dropped from the v1 release matrix).
+  - `companion` (Tauri desktop/Android app is not part of this tag pipeline).
+  - Maven Central / Gradle Plugin Portal publishing (`android/bridge` and `android/gradle-plugin` are distributed via `mavenLocal` in v1).
+
+## 2. Versioning & Contract Freeze Policy
+
+- **SemVer**: Releases use `vX.Y.Z` Git tags matching workspace crate version `X.Y.Z`.
+- **Breaking changes**: Any breaking change to the MCP tool schemas, bridge HTTP routes, or `schema_version` (`1`) requires:
+  1. Updating `docs/bridge-contract.md` and `docs/behavior-spec.md` before code.
+  2. Recording a `DECISIONS.md` entry.
+  3. Bumping the major version (`X+1.0.0`).
+- **Frozen tool surface**: The 6 MCP tools (`device_tree`, `tap`, `type`, `keypress`, `screenshot`, `wait_for`) remain frozen per `docs/guardrails.md` (G7) unless explicitly changed with a `DECISIONS.md` entry.
+- **Version locations kept in sync**:
+  - `Cargo.toml` (`[workspace.package].version`)
+  - `crates/texure-server/Cargo.toml` (`texure-contract = { path = "../texure-contract", version = "X.Y.Z" }`)
+  - `android/bridge/build.gradle.kts` (`version = "X.Y.Z"`)
+  - `android/gradle-plugin/build.gradle.kts` (`version = "X.Y.Z"`)
+  - `android/gradle-plugin/src/main/kotlin/com/texure/gradle/TexureBridgePlugin.kt` (`BRIDGE_VERSION = "X.Y.Z"`)
+
+## 3. Pre-flight Checklist
+
+Run and verify all gates on a clean checkout of `main` before tagging:
+
+1. **Rust & lint gates**:
+   ```sh
+   cargo fmt --all -- --check
+   cargo clippy -p texure-contract -p texure-lint -p texure-server -p texure-blackbox -p companion --all-targets -- -D warnings
+   cargo run -p texure-lint
+   cargo test --workspace
+   cargo run -p texure-blackbox -- --target mcp-fake
+   ```
+2. **Release contract & packaging checks**:
+   ```sh
+   python3 tools/release_contract.py
+   python3 -m unittest discover -s tools -p "test_*.py" -v
+   cargo package --no-verify -p texure-contract
+   ```
+3. **Android build & release-leak probe**:
+   ```sh
+   cd android && ./gradlew :gradle-plugin:publishToMavenLocal :bridge:publishToMavenLocal assembleDebug assembleRelease --no-daemon
+   ```
+4. **Credentials & crates.io ownership**:
+   - Confirm the repository secret `CARGO_REGISTRY_TOKEN` is configured in GitHub Actions with publish permissions.
+   - Before the first publish of a crate name, confirm `texure-contract` and `texure-server` are owned/available on crates.io (`docs/lld-ci.md` `CARGO-CRATE-NAME`).
+
+## 4. Cut a Release
+
+1. Ensure all release PRs are merged and `main` is green:
+   ```sh
+   git checkout main
+   git pull --ff-only origin main
+   ```
+2. If cutting a new version `X.Y.Z`, update the synced version locations listed in Section 2, verify `python3 tools/release_contract.py` and the Section 3 checks pass, and merge the version-bump commit to `main`.
+3. Create an annotated tag and push it to GitHub:
+   ```sh
+   git tag -a vX.Y.Z -m "Release vX.Y.Z"
+   git push origin vX.Y.Z
+   ```
+
+## 5. Automated CI Pipeline
+
+Pushing `refs/tags/v*` triggers `.github/workflows/ci.yml`:
+
+1. **`lint` → `rust-test` & `android-build`**: Standard PR/push quality gates run first across Linux and Windows.
+2. **`release`** (`if: startsWith(github.ref, 'refs/tags/v')`, `needs: [rust-test, android-build]`):
+   - Builds `cargo build --release --target <target> -p texure-server` for the 3 matrix targets (`--locked` is omitted because `Cargo.lock` is gitignored).
+   - Strips Linux binaries (`strip`), packages `.tar.gz` (Linux) and `.zip` (Windows) as `texure-server-<tag>-<target>.<ext>`, and uploads per-target artifacts via `actions/upload-artifact@v4`.
+3. **`release-publish`** (`needs: [release]`, `permissions: contents: write`):
+   - Downloads all 3 artifacts into `dist/` via `actions/download-artifact@v4` (`merge-multiple: true`).
+   - Generates deterministic `SHA256SUMS.txt` (`LC_ALL=C` sorted `sha256sum` across the 3 archives).
+   - Renders `tools/fixtures/release_body_template.md` via `python3 tools/release_contract.py --render-body --version "${{ github.ref_name }}" --checksums-file dist/SHA256SUMS.txt --output dist/release-body.md`.
+   - Creates the GitHub Release and uploads the 3 archives + `SHA256SUMS.txt` via `gh release create "${{ github.ref_name }}" ... --generate-notes --notes-file dist/release-body.md` (`GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}`).
+   - Publishes crates in dependency order via `CARGO_REGISTRY_TOKEN`: `cargo publish -p texure-contract`, then retries `cargo publish -p texure-server` after waiting for crates.io index propagation.
+
+## 6. Post-Release Verification & Android `mavenLocal` Note
+
+1. **Verify GitHub Release assets**:
+   Download the 3 archives and `SHA256SUMS.txt` from the GitHub Release page and verify checksums:
+   ```sh
+   sha256sum -c SHA256SUMS.txt
+   ```
+   On Windows PowerShell:
+   ```powershell
+   Get-FileHash .\texure-server-vX.Y.Z-x86_64-pc-windows-msvc.zip -Algorithm SHA256
+   ```
+2. **Smoke-test the binary**:
+   Extract the archive for your host and run `./texure-server --help` (or send an MCP `initialize` request over stdio).
+3. **Verify crates.io install**:
+   ```sh
+   cargo install texure-server --version X.Y.Z --locked
+   ```
+4. **Android `mavenLocal` note (v1)**:
+   Android artifacts (`com.texure:bridge` and Gradle plugin `com.texure.bridge`) are not published to Maven Central or Gradle Plugin Portal in v1. Target-app developers install them locally from the tagged checkout:
+   ```sh
+   git checkout vX.Y.Z
+   cd android && ./gradlew :gradle-plugin:publishToMavenLocal :bridge:publishToMavenLocal --no-daemon
+   ```
+
+## 7. Rollback & `cargo yank` Recovery
+
+Crates.io publishes are immutable and cannot be overwritten or deleted.
+
+1. **Yank broken crates.io versions** (prevents new builds from resolving the broken version):
+   ```sh
+   cargo yank --version X.Y.Z texure-server
+   cargo yank --version X.Y.Z texure-contract
+   ```
+   (Only yank `texure-contract` if `texure-contract` itself is defective; otherwise yank `texure-server` only.)
+2. **Mitigate the GitHub Release**:
+   - Never delete or force-move a published `vX.Y.Z` tag once crates or binaries have been fetched externally.
+   - Mark the release as pre-release and prepend a warning notice:
+     ```sh
+     gh release edit vX.Y.Z --prerelease --notes "WARNING: yanked due to <reason>. Upgrade to vX.Y.(Z+1)."
+     ```
+3. **Fix forward**:
+   Land the fix on `main`, bump to `vX.Y.(Z+1)` following Sections 3–4, and publish the patch release.

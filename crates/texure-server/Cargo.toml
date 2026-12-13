@@ -11,7 +11,7 @@ name = "texure-server"
 path = "src/main.rs"
 
 [dependencies]
-texure-contract = { path = "../texure-contract" }
+texure-contract = { path = "../texure-contract", version = "0.1.0" }
 tokio = { version = "1.40", features = ["full"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 tokio-tungstenite = { version = "0.24", features = ["rustls-pki-types"] }

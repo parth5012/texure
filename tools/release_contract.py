@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-WRITE_FIRST: bool = True
+WRITE_FIRST: bool = False
 
 TOOLS_DIR = Path(__file__).resolve().parent
 DEFAULT_REPO_ROOT = TOOLS_DIR.parent
@@ -961,11 +961,53 @@ def evaluate_release_contract(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Validate texure release pipeline contract.")
+    parser = argparse.ArgumentParser(
+        description="Validate texure release pipeline contract or render release body."
+    )
     parser.add_argument("--repo-root", type=Path, default=DEFAULT_REPO_ROOT)
     parser.add_argument("--manifest", type=Path, default=MANIFEST_PATH)
     parser.add_argument("--json", action="store_true", help="Emit JSON summary.")
+    parser.add_argument(
+        "--render-body",
+        action="store_true",
+        help="Render release body markdown from template and SHA256SUMS.txt.",
+    )
+    parser.add_argument(
+        "--version",
+        help="Release tag/version for --render-body (e.g. v0.1.0).",
+    )
+    parser.add_argument(
+        "--checksums-file",
+        type=Path,
+        help="Path to SHA256SUMS.txt for --render-body.",
+    )
+    parser.add_argument(
+        "--template",
+        type=Path,
+        default=DEFAULT_TEMPLATE_PATH,
+        help="Template markdown path for --render-body.",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        help="Output markdown path for --render-body (defaults to stdout).",
+    )
     args = parser.parse_args(argv)
+
+    if args.render_body:
+        if not args.version or args.checksums_file is None:
+            parser.error("--render-body requires --version and --checksums-file")
+        template_text = args.template.read_text(encoding="utf-8")
+        sha256sums = args.checksums_file.read_text(encoding="utf-8")
+        rendered = render_release_body(template_text, args.version, sha256sums)
+        if not rendered.endswith("\n"):
+            rendered += "\n"
+        if args.output is not None:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(rendered, encoding="utf-8")
+        else:
+            sys.stdout.write(rendered)
+        return 0
 
     manifest = load_manifest(args.manifest)
     report = evaluate_release_contract(args.repo_root, manifest)

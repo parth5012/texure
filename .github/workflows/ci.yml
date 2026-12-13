@@ -100,16 +100,16 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            binary_name: texure
-            asset_name: texure-x86_64-unknown-linux-gnu.tar.gz
+            binary_name: texure-server
+            asset_name: texure-server-${{ github.ref_name }}-x86_64-unknown-linux-gnu.tar.gz
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            binary_name: texure-server
+            asset_name: texure-server-${{ github.ref_name }}-aarch64-unknown-linux-gnu.tar.gz
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            binary_name: texure.exe
-            asset_name: texure-x86_64-pc-windows-msvc.zip
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            binary_name: texure
-            asset_name: texure-aarch64-apple-darwin.tar.gz
+            binary_name: texure-server.exe
+            asset_name: texure-server-${{ github.ref_name }}-x86_64-pc-windows-msvc.zip
     steps:
       - uses: actions/checkout@v4
 
@@ -118,11 +118,99 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      - name: Build Binary (placeholder until texure crate lands)
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build texure-server
+        run: cargo build --release --target ${{ matrix.target }} -p texure-server
+
+      - name: Package Linux archive (.tar.gz)
+        if: endsWith(matrix.asset_name, '.tar.gz')
         shell: bash
         run: |
-          if cargo metadata --format-version 1 | grep -q '"name":"texure"'; then
-            cargo build --release --target ${{ matrix.target }} -p texure
-          else
-            echo "Crate 'texure' not yet present in workspace. Skipping release artifact packaging."
+          set -euo pipefail
+          mkdir -p dist stage
+          cp "target/${{ matrix.target }}/release/${{ matrix.binary_name }}" "stage/${{ matrix.binary_name }}"
+          strip "stage/${{ matrix.binary_name }}"
+          tar -C stage -czf "dist/${{ matrix.asset_name }}" "${{ matrix.binary_name }}"
+
+      - name: Package Windows archive (.zip)
+        if: endsWith(matrix.asset_name, '.zip')
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist, stage | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.binary_name }}" "stage/${{ matrix.binary_name }}"
+          Compress-Archive -Path "stage/${{ matrix.binary_name }}" -DestinationPath "dist/${{ matrix.asset_name }}" -Force
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/${{ matrix.asset_name }}
+          if-no-files-found: error
+
+  release-publish:
+    name: Publish Release & Crates (docs/release-runbook.md)
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [release]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Download release archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate combined SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          mapfile -t archives < <(printf '%s\n' texure-server-*.tar.gz texure-server-*.zip | LC_ALL=C sort)
+          if [ "${#archives[@]}" -ne 3 ]; then
+            echo "Expected 3 release archives, found ${#archives[@]}: ${archives[*]}" >&2
+            exit 1
           fi
+          sha256sum "${archives[@]}" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Render release body & create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/release_contract.py \
+            --render-body \
+            --version "${{ github.ref_name }}" \
+            --checksums-file dist/SHA256SUMS.txt \
+            --output dist/release-body.md
+          gh release create "${{ github.ref_name }}" \
+            dist/texure-server-*.tar.gz dist/texure-server-*.zip dist/SHA256SUMS.txt \
+            --generate-notes --notes-file dist/release-body.md
+
+      - name: Publish crates to crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo publish -p texure-contract
+          # Wait for crates.io index propagation before publishing texure-server
+          for attempt in 1 2 3 4 5; do
+            sleep 15
+            if cargo publish -p texure-server; then
+              exit 0
+            fi
+            echo "cargo publish -p texure-server attempt $attempt failed; retrying after index wait..."
+          done
+          echo "Failed to publish texure-server after 5 attempts" >&2
+          exit 1
