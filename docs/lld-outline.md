@@ -34,7 +34,7 @@ Things to nail down when we start LLD. Resolve in order.
    - Android side: `android/bridge`, `android/sample`, `android/gradle-plugin`.
 
 
-8. **CI/CD + distribution (surface D)** — **RESOLVED (2026-10-30, grilling round 5; matrix & publish updated 2026-12-12 in Map 28 / #164)**, see `docs/lld-ci.md`:
+8. **CI/CD + distribution (surface D)** — **RESOLVED (2026-10-30, grilling round 5; matrix & publish updated 2026-12-12 in Map 28 / #167, Issue #164)**, see `docs/lld-ci.md`:
     - Merge gates: lint → rust-test are PR gates; android-build becomes a gate once plugin code lands; nightly device runs never gate.
     - OS targets: ubuntu + windows per PR (windows = ship platform); release tags build `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and `x86_64-pc-windows-msvc` (macOS dropped from v1 matrix in #164).
     - Rust dist: prebuilt gh-release binaries (`texure-server-<tag>-<target>.tar.gz` / `.zip`) + combined `SHA256SUMS.txt`; `cargo install texure-server --locked` secondary.

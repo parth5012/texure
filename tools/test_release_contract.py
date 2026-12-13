@@ -11,6 +11,7 @@ import contextlib
 import io
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -296,6 +297,12 @@ class TestReleaseFixturesAndValidator(unittest.TestCase):
         with self.assertRaises(ValueError):
             render_release_body(template_text, "version1", sample_sums)
         with self.assertRaises(ValueError):
+            render_release_body(template_text, "v01.02.03", sample_sums)
+        with self.assertRaises(ValueError):
+            render_release_body(template_text, "v1.2.3-01", sample_sums)
+        with self.assertRaises(ValueError):
+            render_release_body(template_text, "v1.2.3-alpha..1", sample_sums)
+        with self.assertRaises(ValueError):
             render_release_body(template_text, sample_version, "   ")
         with self.assertRaises(ValueError):
             render_release_body(template_text, sample_version, "not-a-sha256  file.tar.gz")
@@ -307,12 +314,17 @@ class TestReleaseFixturesAndValidator(unittest.TestCase):
             )
 
     def test_verify_release_tag_matches_and_rejects_mismatch(self) -> None:
-        self.assertEqual(verify_release_tag("v0.1.0", DEFAULT_REPO_ROOT), [])
-        self.assertTrue(verify_release_tag("v0.2.0", DEFAULT_REPO_ROOT))
-        self.assertTrue(verify_release_tag("0.1.0", DEFAULT_REPO_ROOT))
-        self.assertEqual(release_contract_main(["--verify-tag", "v0.1.0"]), 0)
+        ws_data = tomllib.loads((DEFAULT_REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8"))
+        ws_ver = str(ws_data["workspace"]["package"]["version"])
+        expected_tag = f"v{ws_ver}"
+        mismatch_tag = "v99.99.99" if ws_ver != "99.99.99" else "v0.0.1"
+
+        self.assertEqual(verify_release_tag(expected_tag, DEFAULT_REPO_ROOT), [])
+        self.assertTrue(verify_release_tag(mismatch_tag, DEFAULT_REPO_ROOT))
+        self.assertTrue(verify_release_tag(ws_ver, DEFAULT_REPO_ROOT))
+        self.assertEqual(release_contract_main(["--verify-tag", expected_tag]), 0)
         with contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(release_contract_main(["--verify-tag", "v0.2.0"]), 1)
+            self.assertEqual(release_contract_main(["--verify-tag", mismatch_tag]), 1)
 
     def test_render_body_cli_writes_output_file(self) -> None:
         sample_sums = "\n".join(
@@ -490,22 +502,25 @@ class TestReleaseFixturesAndValidator(unittest.TestCase):
                 any("after `gh release create`" in msg for msg in evaluate_release_contract(root, manifest).checks["cargo_publish_and_pin"])
             )
 
-            # 10. Negated `if` on release-publish, unconditional concurrency, wrong runner, missing permissions, missing --verify-tag
+            # 10. Negated `if` on release-publish, inverted concurrency (no `!`), wrong runner, job permissions override, commented --verify-tag, empty step env override
             neg_pub_if = SAMPLE_COMPLIANT_CI_YML.replace(
                 "  release-publish:\n    name: Publish Release & Crates (docs/release-runbook.md)\n    if: startsWith(github.ref, 'refs/tags/v')",
                 "  release-publish:\n    name: Publish Release & Crates (docs/release-runbook.md)\n    if: ${{ !startsWith(github.ref, 'refs/tags/v') }}",
             ).replace(
                 "cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}",
-                "cancel-in-progress: true",
+                "cancel-in-progress: ${{ startsWith(github.ref, 'refs/tags/v') }}",
             ).replace(
                 "os: ubuntu-24.04-arm",
                 "os: ubuntu-latest",
             ).replace(
+                "name: CI\n",
+                "name: CI\npermissions:\n  contents: write\n",
+            ).replace(
                 "    permissions:\n      contents: write\n",
-                "",
+                "    permissions:\n      contents: read\n",
             ).replace(
                 "      - name: Verify tag matches workspace crate versions\n        run: python3 tools/release_contract.py --verify-tag \"${{ github.ref_name }}\"\n",
-                "",
+                "      - name: Verify tag matches workspace crate versions\n        run: \"# --verify-tag\"\n",
             )
             (root / ".github" / "workflows" / "ci.yml").write_text(neg_pub_if, encoding="utf-8")
             neg_report = evaluate_release_contract(root, manifest)
@@ -515,10 +530,26 @@ class TestReleaseFixturesAndValidator(unittest.TestCase):
             self.assertTrue(any("permissions: contents: write" in m for m in neg_report.checks["cargo_publish_and_pin"]))
             self.assertTrue(any("--verify-tag" in m for m in neg_report.checks["cargo_publish_and_pin"]))
 
-            # 11. Tar-only checksum, /tmp checksum path, missing lint ratchet, missing packaging/upload-artifact/download-artifact
+            # Missing concurrency entirely & empty step-level env override over job-level env
+            no_conc_ci = SAMPLE_COMPLIANT_CI_YML.replace(
+                "concurrency:\n  group: ${{ github.workflow }}-${{ github.ref }}\n  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}\n",
+                "",
+            ).replace(
+                "  release-publish:\n",
+                "  release-publish:\n    env:\n      CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}\n",
+            ).replace(
+                "      - name: Publish crates to crates.io\n        env:\n          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}",
+                "      - name: Publish crates to crates.io\n        env:\n          CARGO_REGISTRY_TOKEN: \"\"",
+            )
+            (root / ".github" / "workflows" / "ci.yml").write_text(no_conc_ci, encoding="utf-8")
+            no_conc_report = evaluate_release_contract(root, manifest)
+            self.assertTrue(any("concurrency" in m for m in no_conc_report.checks["targets"]))
+            self.assertTrue(any("effective `CARGO_REGISTRY_TOKEN`" in m for m in no_conc_report.checks["cargo_publish_and_pin"]))
+
+            # 11. Tar-only checksum even with stray `echo .zip`, missing lint ratchet, missing packaging/upload-artifact
             tar_only_ci = SAMPLE_COMPLIANT_CI_YML.replace(
                 "sha256sum texure-server-*.tar.gz texure-server-*.zip > SHA256SUMS.txt",
-                "sha256sum texure-server-*.tar.gz > /tmp/SHA256SUMS.txt",
+                "echo texure-server-*.zip\n          sha256sum texure-server-*.tar.gz > SHA256SUMS.txt",
             ).replace(
                 "          python3 tools/release_contract.py\n          python3 -m unittest discover -s tools -p \"test_*.py\"",
                 "          echo skipped",

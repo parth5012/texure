@@ -541,7 +541,10 @@ def parse_yaml_subset(text: str) -> Any:
 # ---------------------------------------------------------------------------
 
 
-_SEMVER_TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$")
+_SEMVER_TAG_RE = re.compile(
+    r"^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
+    r"(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$"
+)
 _SHA256_LINE_RE = re.compile(r"^[0-9a-fA-F]{64}  \S+$")
 
 
@@ -746,11 +749,14 @@ def _extract_gh_release_cmds(script: str) -> list[str]:
 def _effective_env_has(
     workflow: dict[str, Any], job_cfg: dict[str, Any], step: dict[str, Any], var_name: str
 ) -> bool:
+    """Resolve effective env with step > job > workflow precedence (empty inner overrides)."""
+    effective: str | None = None
     for container in (workflow, job_cfg, step):
         env_map = container.get("env")
-        if isinstance(env_map, dict) and var_name in env_map and str(env_map[var_name]).strip():
-            return True
-    return False
+        if isinstance(env_map, dict) and var_name in env_map:
+            val = env_map[var_name]
+            effective = "" if val is None else str(val).strip()
+    return bool(effective)
 
 
 def _job_ancestors(jobs: dict[str, Any]) -> dict[str, set[str]]:
@@ -792,13 +798,21 @@ def check_release_targets(workflow: dict[str, Any], manifest: dict[str, Any]) ->
             )
 
     concurrency = workflow.get("concurrency")
-    if isinstance(concurrency, dict):
+    if not isinstance(concurrency, dict):
+        errors.append(
+            "workflow missing `concurrency` mapping with tag-protected `cancel-in-progress`"
+        )
+    else:
         cancel_expr = concurrency.get("cancel-in-progress")
-        if cancel_expr is True or (
-            isinstance(cancel_expr, str) and "refs/tags/v" not in cancel_expr
-        ):
+        cancel_ok = isinstance(cancel_expr, str) and bool(
+            re.fullmatch(
+                r"(?:\$\{\{\s*)?!\s*startsWith\(\s*github\.ref\s*,\s*['\"]refs/tags/v['\"]\s*\)(?:\s*\}\})?",
+                cancel_expr.strip(),
+            )
+        )
+        if cancel_expr is True or not cancel_ok:
             errors.append(
-                "`concurrency.cancel-in-progress` must be false on `refs/tags/v*` so tag releases are never aborted mid-publish"
+                "`concurrency.cancel-in-progress` must be `!startsWith(github.ref, 'refs/tags/v')` (or false) so tag releases are never aborted mid-publish"
             )
 
     jobs = workflow.get("jobs")
@@ -998,16 +1012,31 @@ def check_checksum_step(workflow: dict[str, Any], manifest: dict[str, Any]) -> l
     found = False
     for _, run in _job_run_scripts(release_jobs):
         lines = _strip_shell_comments(run)
-        joined = "\n".join(lines)
-        has_both_archive_globs = ".tar.gz" in joined and ".zip" in joined
-        if not has_both_archive_globs:
-            continue
-        for line in lines:
+        for idx_line, line in enumerate(lines):
             if re.match(r"^(?:echo|printf)\b", line):
                 continue
-            if checksum_write_re.search(line):
+            m = checksum_write_re.search(line)
+            if not m:
+                continue
+            cmd_text = m.group(0)
+            if ".tar.gz" in cmd_text and ".zip" in cmd_text:
                 found = True
                 break
+            # If checksum uses a shell array variable (e.g. "${archives[@]}"), verify its assignment line
+            var_match = re.search(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\[@\]\}?", cmd_text)
+            if var_match:
+                var_name = var_match.group(1)
+                if any(
+                    (
+                        re.search(rf"\bmapfile\b[^\n]*\b{re.escape(var_name)}\b", prev)
+                        or re.search(rf"\b{re.escape(var_name)}=", prev)
+                    )
+                    and ".tar.gz" in prev
+                    and ".zip" in prev
+                    for prev in lines[:idx_line]
+                ):
+                    found = True
+                    break
         if found:
             break
 
@@ -1086,9 +1115,15 @@ def check_cargo_publish_and_pin(
 
         for job_id, job_cfg in release_jobs:
             job_perms = job_cfg.get("permissions")
-            job_contents_write = (
-                isinstance(job_perms, dict) and job_perms.get("contents") == "write"
-            )
+            # GitHub job-level `permissions` overrides workflow-level `permissions` when defined.
+            if isinstance(job_perms, dict):
+                effective_contents_write = job_perms.get("contents") == "write"
+            elif job_perms == "write-all":
+                effective_contents_write = True
+            elif job_perms is not None:
+                effective_contents_write = False
+            else:
+                effective_contents_write = wf_contents_write
             job_has_gh_release = False
             for step_idx, step in enumerate(job_cfg.get("steps") or []):
                 if not isinstance(step, dict):
@@ -1096,14 +1131,15 @@ def check_cargo_publish_and_pin(
                 run = step.get("run")
                 if not isinstance(run, str):
                     continue
-                for m in re.finditer(r"--verify-tag\b", run):
+                stripped_run = "\n".join(_strip_shell_comments(run))
+                for m in re.finditer(r"--verify-tag\b", stripped_run):
                     verify_tag_events.append((job_id, step_idx, m.start()))
-                for m in re.finditer(r"\bgh\s+release\s+create\b", run):
+                for m in re.finditer(r"\bgh\s+release\s+create\b", stripped_run):
                     upload_events.append((job_id, step_idx, m.start()))
                     job_has_gh_release = True
-                if "cargo publish" in run:
+                if "cargo publish" in stripped_run:
                     step_has_publish = False
-                    for m in re.finditer(r"cargo\s+publish\b([^\n]*)", run):
+                    for m in re.finditer(r"cargo\s+publish\b([^\n]*)", stripped_run):
                         cmd = m.group(1)
                         for crate in publish_order:
                             if re.search(rf"(?:-p|--package)\s+{re.escape(crate)}\b", cmd):
@@ -1111,7 +1147,7 @@ def check_cargo_publish_and_pin(
                                 step_has_publish = True
                     if step_has_publish and not _effective_env_has(workflow, job_cfg, step, token_env):
                         steps_missing_token.append(f"{job_id}#step[{step_idx}]")
-            if job_has_gh_release and not (wf_contents_write or job_contents_write):
+            if job_has_gh_release and not effective_contents_write:
                 upload_jobs_missing_perms.append(job_id)
 
         if upload_jobs_missing_perms:
@@ -1138,10 +1174,16 @@ def check_cargo_publish_and_pin(
             errors.append(
                 "release pipeline missing `--verify-tag` guard asserting tag matches Cargo.toml versions"
             )
-        elif upload_events and not any(
-            _precedes(v_pos, u_pos) for v_pos in verify_tag_events for u_pos in upload_events
-        ):
-            errors.append("`--verify-tag` guard must run before `gh release create`")
+        else:
+            if upload_events and not any(
+                _precedes(v_pos, u_pos) for v_pos in verify_tag_events for u_pos in upload_events
+            ):
+                errors.append("`--verify-tag` guard must run before `gh release create`")
+            if publish_events and not all(
+                any(_precedes(v_pos, p_pos) for v_pos in verify_tag_events)
+                for p_pos, _ in publish_events
+            ):
+                errors.append("`--verify-tag` guard must run before `cargo publish`")
 
         if all(c in seen_crates for c in publish_order):
             first_pos = {c: next(pos for pos, name in publish_events if name == c) for c in publish_order}
