@@ -615,4 +615,3 @@ Full LLD for Gradle plugin: [docs/lld-plugin.md](docs/lld-plugin.md).
   - *Keeping macOS (`aarch64-apple-darwin`) instead of Linux ARM64 (`aarch64-unknown-linux-gnu`), renaming `[[bin]]` to `texure`, or unversioned archive filenames:* Rejected per user decision to match `texure-server` crate naming, cover ARM64 Linux hosts, and avoid local filename collisions across versions.
   - *Per-asset `.sha256` sidecars or maintaining a mandatory `CHANGELOG.md`:* Rejected in favor of a single `SHA256SUMS.txt` and GitHub `--generate-notes`.
   - *Deferring `cargo publish` to manual-only:* Rejected per user decision to automate crates.io publishing in the tag pipeline right after binary verification/upload.
-

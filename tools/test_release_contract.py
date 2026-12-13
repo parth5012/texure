@@ -34,6 +34,7 @@ from release_contract import (  # noqa: E402
     main as release_contract_main,
     parse_yaml_subset,
     render_release_body,
+    verify_release_tag,
 )
 
 
@@ -43,8 +44,20 @@ on:
   push:
     branches: [main]
     tags: ['v*']
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
 jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Release Contract Check (#165)
+        run: |
+          python3 tools/release_contract.py
+          python3 -m unittest discover -s tools -p "test_*.py"
   rust-test:
+    needs: [lint]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -57,11 +70,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             binary_name: texure-server
             asset_name: texure-server-${{ github.ref_name }}-x86_64-unknown-linux-gnu.tar.gz
-          - os: ubuntu-latest
+          - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             binary_name: texure-server
             asset_name: texure-server-${{ github.ref_name }}-aarch64-unknown-linux-gnu.tar.gz
@@ -72,13 +85,36 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Build texure-server
-        run: cargo build --release --locked --target ${{ matrix.target }} -p texure-server
+        run: cargo build --release --target ${{ matrix.target }} -p texure-server
+      - name: Package Linux archive (.tar.gz)
+        if: endsWith(matrix.asset_name, '.tar.gz')
+        run: tar -C stage -czf "dist/${{ matrix.asset_name }}" "${{ matrix.binary_name }}"
+      - name: Package Windows archive (.zip)
+        if: endsWith(matrix.asset_name, '.zip')
+        run: Compress-Archive -Path "stage/${{ matrix.binary_name }}" -DestinationPath "dist/${{ matrix.asset_name }}" -Force
+      - name: Upload release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/${{ matrix.asset_name }}
+          overwrite: true
   release-publish:
     name: Publish Release & Crates (docs/release-runbook.md)
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [release]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
+      - uses: actions/checkout@v4
+      - name: Verify tag matches workspace crate versions
+        run: python3 tools/release_contract.py --verify-tag "${{ github.ref_name }}"
+      - name: Download release archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
       - name: Generate SHA256SUMS.txt
         run: |
           sha256sum texure-server-*.tar.gz texure-server-*.zip > SHA256SUMS.txt
@@ -94,8 +130,8 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: |
-          cargo publish -p texure-contract --locked
-          cargo publish -p texure-server --locked
+          cargo publish -p texure-contract
+          cargo publish -p texure-server
 """
 
 
@@ -204,6 +240,12 @@ steps:
         with self.assertRaises(YamlParseError):
             parse_yaml_subset("jobs:\n\tlint:\n\t\truns-on: ubuntu-latest\n")
 
+    def test_rejects_trailing_unconsumed_yaml(self) -> None:
+        with self.assertRaises(YamlParseError):
+            parse_yaml_subset("jobs:\n  release: {}\n bad_indent: 1\n")
+        with self.assertRaises(YamlParseError):
+            parse_yaml_subset("a: 1\n  nested_under_scalar: 2\n")
+
 
 class TestReleaseFixturesAndValidator(unittest.TestCase):
     """Unit tests for fixtures, template rendering, and contract validator logic."""
@@ -250,9 +292,27 @@ class TestReleaseFixturesAndValidator(unittest.TestCase):
         with self.assertRaises(ValueError):
             render_release_body(template_text, "", sample_sums)
         with self.assertRaises(ValueError):
+            render_release_body(template_text, "0.1.0", sample_sums)
+        with self.assertRaises(ValueError):
+            render_release_body(template_text, "version1", sample_sums)
+        with self.assertRaises(ValueError):
             render_release_body(template_text, sample_version, "   ")
         with self.assertRaises(ValueError):
+            render_release_body(template_text, sample_version, "not-a-sha256  file.tar.gz")
+        with self.assertRaises(ValueError):
             render_release_body("## {{VERSION}} {{CRATE_VERSION}}", sample_version, sample_sums)
+        with self.assertRaises(ValueError):
+            render_release_body(
+                template_text + "\n{{FOO BAR}}\n", sample_version, sample_sums
+            )
+
+    def test_verify_release_tag_matches_and_rejects_mismatch(self) -> None:
+        self.assertEqual(verify_release_tag("v0.1.0", DEFAULT_REPO_ROOT), [])
+        self.assertTrue(verify_release_tag("v0.2.0", DEFAULT_REPO_ROOT))
+        self.assertTrue(verify_release_tag("0.1.0", DEFAULT_REPO_ROOT))
+        self.assertEqual(release_contract_main(["--verify-tag", "v0.1.0"]), 0)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(release_contract_main(["--verify-tag", "v0.2.0"]), 1)
 
     def test_render_body_cli_writes_output_file(self) -> None:
         sample_sums = "\n".join(
@@ -298,6 +358,10 @@ class TestReleaseFixturesAndValidator(unittest.TestCase):
             (root / ".github" / "workflows").mkdir(parents=True)
             (root / "crates" / "texure-server").mkdir(parents=True)
             (root / "docs").mkdir(parents=True)
+            (root / "tools" / "fixtures").mkdir(parents=True)
+            (root / "tools" / "fixtures" / "release_body_template.md").write_text(
+                DEFAULT_TEMPLATE_PATH.read_text(encoding="utf-8"), encoding="utf-8"
+            )
 
             (root / ".github" / "workflows" / "ci.yml").write_text(
                 SAMPLE_COMPLIANT_CI_YML, encoding="utf-8"
@@ -321,8 +385,8 @@ class TestReleaseFixturesAndValidator(unittest.TestCase):
 
             # 1. Reversed cargo publish order alone
             reversed_ci = SAMPLE_COMPLIANT_CI_YML.replace(
-                "cargo publish -p texure-contract --locked\n          cargo publish -p texure-server --locked",
-                "cargo publish -p texure-server --locked\n          cargo publish -p texure-contract --locked",
+                "cargo publish -p texure-contract\n          cargo publish -p texure-server",
+                "cargo publish -p texure-server\n          cargo publish -p texure-contract",
             )
             (root / ".github" / "workflows" / "ci.yml").write_text(reversed_ci, encoding="utf-8")
             rev_report = evaluate_release_contract(root, manifest)
@@ -361,8 +425,8 @@ class TestReleaseFixturesAndValidator(unittest.TestCase):
 
             # 4. Separate-step cargo publish ordering passes
             multi_step_ci = SAMPLE_COMPLIANT_CI_YML.replace(
-                "        run: |\n          cargo publish -p texure-contract --locked\n          cargo publish -p texure-server --locked",
-                "        run: cargo publish -p texure-contract --locked\n      - name: Publish server\n        env:\n          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}\n        run: cargo publish -p texure-server --locked",
+                "        run: |\n          cargo publish -p texure-contract\n          cargo publish -p texure-server",
+                "        run: cargo publish -p texure-contract\n      - name: Publish server\n        env:\n          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}\n        run: cargo publish -p texure-server",
             )
             (root / ".github" / "workflows" / "ci.yml").write_text(multi_step_ci, encoding="utf-8")
             self.assertTrue(evaluate_release_contract(root, manifest).passed)
@@ -385,9 +449,9 @@ class TestReleaseFixturesAndValidator(unittest.TestCase):
             # 7. Publish before gh release create fails
             early_publish_ci = SAMPLE_COMPLIANT_CI_YML.replace(
                 "      - name: Render release body & create GitHub Release",
-                "      - name: Publish crates early\n        env:\n          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}\n        run: |\n          cargo publish -p texure-contract --locked\n          cargo publish -p texure-server --locked\n      - name: Render release body & create GitHub Release",
+                "      - name: Publish crates early\n        env:\n          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}\n        run: |\n          cargo publish -p texure-contract\n          cargo publish -p texure-server\n      - name: Render release body & create GitHub Release",
             ).replace(
-                "      - name: Publish crates to crates.io\n        env:\n          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}\n        run: |\n          cargo publish -p texure-contract --locked\n          cargo publish -p texure-server --locked\n",
+                "      - name: Publish crates to crates.io\n        env:\n          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}\n        run: |\n          cargo publish -p texure-contract\n          cargo publish -p texure-server\n",
                 "",
             )
             (root / ".github" / "workflows" / "ci.yml").write_text(early_publish_ci, encoding="utf-8")
@@ -395,7 +459,7 @@ class TestReleaseFixturesAndValidator(unittest.TestCase):
                 any("after `gh release create`" in msg for msg in evaluate_release_contract(root, manifest).checks["cargo_publish_and_pin"])
             )
 
-            # 8. Token on wrong step (release step instead of publish step) fails
+            # 8. Token on wrong step or inline empty `CARGO_REGISTRY_TOKEN=` fails
             wrong_token_ci = SAMPLE_COMPLIANT_CI_YML.replace(
                 "          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}",
                 "          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}\n          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}",
@@ -407,26 +471,80 @@ class TestReleaseFixturesAndValidator(unittest.TestCase):
             self.assertTrue(
                 any("effective `CARGO_REGISTRY_TOKEN`" in msg for msg in evaluate_release_contract(root, manifest).checks["cargo_publish_and_pin"])
             )
+            spoof_token_ci = wrong_token_ci.replace(
+                "cargo publish -p texure-contract",
+                "CARGO_REGISTRY_TOKEN= cargo publish -p texure-contract",
+            )
+            (root / ".github" / "workflows" / "ci.yml").write_text(spoof_token_ci, encoding="utf-8")
+            self.assertTrue(
+                any("effective `CARGO_REGISTRY_TOKEN`" in msg for msg in evaluate_release_contract(root, manifest).checks["cargo_publish_and_pin"])
+            )
 
             # 9. Sibling jobs without `needs` dependency fail publish-order check
             sibling_jobs_ci = SAMPLE_COMPLIANT_CI_YML.replace(
                 "      - name: Publish crates to crates.io",
-                "  publish-crates:\n    needs: [release]\n    runs-on: ubuntu-latest\n    steps:\n      - name: Publish crates to crates.io",
+                "  publish-crates:\n    if: startsWith(github.ref, 'refs/tags/v')\n    needs: [release]\n    runs-on: ubuntu-latest\n    steps:\n      - name: Publish crates to crates.io",
             )
             (root / ".github" / "workflows" / "ci.yml").write_text(sibling_jobs_ci, encoding="utf-8")
             self.assertTrue(
                 any("after `gh release create`" in msg for msg in evaluate_release_contract(root, manifest).checks["cargo_publish_and_pin"])
             )
 
-            # 10. Negated `if`, narrow tag filter, echo checksum, missing --target, literal `version`, and missing repo-map entry
+            # 10. Negated `if` on release-publish, unconditional concurrency, wrong runner, missing permissions, missing --verify-tag
+            neg_pub_if = SAMPLE_COMPLIANT_CI_YML.replace(
+                "  release-publish:\n    name: Publish Release & Crates (docs/release-runbook.md)\n    if: startsWith(github.ref, 'refs/tags/v')",
+                "  release-publish:\n    name: Publish Release & Crates (docs/release-runbook.md)\n    if: ${{ !startsWith(github.ref, 'refs/tags/v') }}",
+            ).replace(
+                "cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}",
+                "cancel-in-progress: true",
+            ).replace(
+                "os: ubuntu-24.04-arm",
+                "os: ubuntu-latest",
+            ).replace(
+                "    permissions:\n      contents: write\n",
+                "",
+            ).replace(
+                "      - name: Verify tag matches workspace crate versions\n        run: python3 tools/release_contract.py --verify-tag \"${{ github.ref_name }}\"\n",
+                "",
+            )
+            (root / ".github" / "workflows" / "ci.yml").write_text(neg_pub_if, encoding="utf-8")
+            neg_report = evaluate_release_contract(root, manifest)
+            self.assertTrue(any("jobs.release-publish.if" in m for m in neg_report.checks["targets"]))
+            self.assertTrue(any("cancel-in-progress" in m for m in neg_report.checks["targets"]))
+            self.assertTrue(any("ubuntu-24.04-arm" in m for m in neg_report.checks["targets"]))
+            self.assertTrue(any("permissions: contents: write" in m for m in neg_report.checks["cargo_publish_and_pin"]))
+            self.assertTrue(any("--verify-tag" in m for m in neg_report.checks["cargo_publish_and_pin"]))
+
+            # 11. Tar-only checksum, /tmp checksum path, missing lint ratchet, missing packaging/upload-artifact/download-artifact
+            tar_only_ci = SAMPLE_COMPLIANT_CI_YML.replace(
+                "sha256sum texure-server-*.tar.gz texure-server-*.zip > SHA256SUMS.txt",
+                "sha256sum texure-server-*.tar.gz > /tmp/SHA256SUMS.txt",
+            ).replace(
+                "          python3 tools/release_contract.py\n          python3 -m unittest discover -s tools -p \"test_*.py\"",
+                "          echo skipped",
+            ).replace(
+                "run: Compress-Archive -Path \"stage/${{ matrix.binary_name }}\" -DestinationPath \"dist/${{ matrix.asset_name }}\" -Force",
+                "run: echo nozip",
+            ).replace(
+                "overwrite: true",
+                "overwrite: false",
+            )
+            (root / ".github" / "workflows" / "ci.yml").write_text(tar_only_ci, encoding="utf-8")
+            tar_report = evaluate_release_contract(root, manifest)
+            self.assertTrue(tar_report.checks["checksum_step"])
+            self.assertTrue(any("Compress-Archive" in m for m in tar_report.checks["build_and_archives"]))
+            self.assertTrue(any("upload-artifact" in m for m in tar_report.checks["build_and_archives"]))
+            self.assertTrue(any("jobs.lint" in m for m in tar_report.checks["build_and_archives"]))
+
+            # 12. Narrow tag filter, negated release `if`, echo checksum, missing --target, literal `version`, and missing repo-map entry
             bad_targets_ci = SAMPLE_COMPLIANT_CI_YML.replace(
                 "tags: ['v*']", "tags: ['v0.1.0']"
             ).replace(
-                "if: startsWith(github.ref, 'refs/tags/v')",
-                "if: ${{ !startsWith(github.ref, 'refs/tags/v') }}",
+                "  release:\n    name: Release Assets\n    if: startsWith(github.ref, 'refs/tags/v')",
+                "  release:\n    name: Release Assets\n    if: ${{ !startsWith(github.ref, 'refs/tags/v') }}",
             ).replace(
-                "cargo build --release --locked --target ${{ matrix.target }} -p texure-server",
-                "cargo build --release --locked -p texure-server",
+                "cargo build --release --target ${{ matrix.target }} -p texure-server",
+                "cargo build --release -p texure-server",
             ).replace(
                 "texure-server-${{ github.ref_name }}-x86_64-unknown-linux-gnu.tar.gz",
                 "texure-server-version-x86_64-unknown-linux-gnu.tar.gz",

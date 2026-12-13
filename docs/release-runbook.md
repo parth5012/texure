@@ -10,8 +10,8 @@ Tagged releases (`vX.Y.Z`) build and publish the Rust MCP stdio server (`texure-
 
 | Target Triple | Runner | Binary | Release Archive |
 |---|---|---|---|
-| `x86_64-unknown-linux-gnu` | `ubuntu-latest` | `texure-server` | `texure-server-<tag>-x86_64-unknown-linux-gnu.tar.gz` |
-| `aarch64-unknown-linux-gnu` | `ubuntu-24.04-arm` | `texure-server` | `texure-server-<tag>-aarch64-unknown-linux-gnu.tar.gz` |
+| `x86_64-unknown-linux-gnu` | `ubuntu-22.04` (glibc >= 2.35) | `texure-server` | `texure-server-<tag>-x86_64-unknown-linux-gnu.tar.gz` |
+| `aarch64-unknown-linux-gnu` | `ubuntu-24.04-arm` (glibc >= 2.39) | `texure-server` | `texure-server-<tag>-aarch64-unknown-linux-gnu.tar.gz` |
 | `x86_64-pc-windows-msvc` | `windows-latest` | `texure-server.exe` | `texure-server-<tag>-x86_64-pc-windows-msvc.zip` |
 
 ### Release Assets & Scope Notes
@@ -53,9 +53,12 @@ Run and verify all gates on a clean checkout of `main` before tagging:
 2. **Release contract & packaging checks (requires Python >= 3.11 for stdlib `tomllib`)**:
    ```sh
    python3 tools/release_contract.py
+   python3 tools/release_contract.py --verify-tag vX.Y.Z
    python3 -m unittest discover -s tools -p "test_*.py" -v
-   cargo package --no-verify -p texure-contract
+   cargo publish --dry-run -p texure-contract
+   cargo package --list --allow-dirty -p texure-server
    ```
+   *(Note: full `cargo package -p texure-server` verification against crates.io only succeeds after `texure-contract` of that version is published; `--list` verifies `Cargo.lock` and `assets/inspect.html` inclusion pre-publish.)*
 3. **Android build & release-leak probe**:
    ```sh
    cd android && ./gradlew :gradle-plugin:publishToMavenLocal :bridge:publishToMavenLocal assembleDebug assembleRelease --no-daemon
@@ -82,18 +85,19 @@ Run and verify all gates on a clean checkout of `main` before tagging:
 
 ## 5. Automated CI Pipeline
 
-Pushing `refs/tags/v*` triggers `.github/workflows/ci.yml`:
+Pushing `refs/tags/v*` triggers `.github/workflows/ci.yml` (tag workflows have `cancel-in-progress: false` so an in-flight publish is never aborted mid-release):
 
-1. **`lint` → `rust-test` & `android-build`**: Standard PR/push quality gates run first across Linux and Windows.
+1. **`lint` → `rust-test` & `android-build`**: Standard PR/push quality gates run first across Linux and Windows, including `tools/release_contract.py` and `tools/test_release_contract.py`.
 2. **`release`** (`if: startsWith(github.ref, 'refs/tags/v')`, `needs: [rust-test, android-build]`):
    - Builds `cargo build --release --target <target> -p texure-server` for the 3 matrix targets (`--locked` is omitted because `Cargo.lock` is gitignored).
-   - Strips Linux binaries (`strip`), packages `.tar.gz` (Linux) and `.zip` (Windows) as `texure-server-<tag>-<target>.<ext>`, and uploads per-target artifacts via `actions/upload-artifact@v4`.
+   - Strips Linux binaries (`strip`), packages `.tar.gz` (Linux) and `.zip` (Windows) as `texure-server-<tag>-<target>.<ext>`, and uploads per-target artifacts via `actions/upload-artifact@v4` (`overwrite: true`).
 3. **`release-publish`** (`needs: [release]`, `permissions: contents: write`):
+   - Sets up Python 3.12 and verifies `python3 tools/release_contract.py --verify-tag "${{ github.ref_name }}"` (ensuring `^vX.Y.Z` tag format matches `Cargo.toml` and `crates/texure-server/Cargo.toml` before touching GitHub Releases or crates.io).
    - Downloads all 3 archives into `dist/` via `actions/download-artifact@v4` (`merge-multiple: true`).
    - Generates deterministic `SHA256SUMS.txt` (`LC_ALL=C` sorted `sha256sum` across the 3 archives).
-   - Sets up Python 3.12 and renders `tools/fixtures/release_body_template.md` via `python3 tools/release_contract.py --render-body --version "${{ github.ref_name }}" --checksums-file dist/SHA256SUMS.txt --output dist/release-body.md`.
-   - Creates the GitHub Release and uploads the 3 archives + `SHA256SUMS.txt` via `gh release create "${{ github.ref_name }}" ... --generate-notes --notes-file dist/release-body.md` (`GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}`), or uploads with `--clobber` if the release already exists on a job retry.
-   - Publishes crates in dependency order via `CARGO_REGISTRY_TOKEN`: skips any crate version already present on crates.io so retries resume cleanly, publishing `texure-contract` then retrying `texure-server` after waiting for crates.io index propagation.
+   - Renders `tools/fixtures/release_body_template.md` via `python3 tools/release_contract.py --render-body --version "${{ github.ref_name }}" --checksums-file dist/SHA256SUMS.txt --output dist/release-body.md`.
+   - Creates the GitHub Release and uploads the 3 archives + `SHA256SUMS.txt` via `gh release create "${{ github.ref_name }}" ... --generate-notes --notes-file dist/release-body.md` (`GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}`), or on retry uploads with `--clobber` and refreshes the release body if needed.
+   - Verifies `CARGO_REGISTRY_TOKEN` is non-empty and publishes crates in dependency order: skips any crate version already present on crates.io, retries `cargo publish -p texure-contract` on transient errors, then publishes `texure-server` with backoff retries for crates.io index propagation.
 
 ## 6. Post-Release Verification & Android `mavenLocal` Note
 
@@ -132,9 +136,14 @@ Crates.io publishes are immutable and cannot be overwritten or deleted.
    (Only yank `texure-contract` if `texure-contract` itself is defective; otherwise yank `texure-server` only.)
 2. **Mitigate the GitHub Release**:
    - Never delete or force-move a published `vX.Y.Z` tag once crates or binaries have been fetched externally.
-   - Mark the release as pre-release and prepend a warning notice:
+   - Mark the release as pre-release and prepend a warning notice without overwriting checksums or generated notes:
      ```sh
-     gh release edit vX.Y.Z --prerelease --notes "WARNING: yanked due to <reason>. Upgrade to vX.Y.(Z+1)."
+     {
+       echo "> **WARNING:** yanked due to <reason>. Upgrade to vX.Y.(Z+1)."
+       echo ""
+       gh release view vX.Y.Z --json body -q .body
+     } > /tmp/release-warning.md
+     gh release edit vX.Y.Z --prerelease --notes-file /tmp/release-warning.md
      ```
 3. **Fix forward**:
    Land the fix on `main`, bump to `vX.Y.(Z+1)` following Sections 3–4, and publish the patch release.
