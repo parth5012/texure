@@ -1,7 +1,9 @@
 package com.texure.bridge
 
 import android.app.Activity
+import android.app.ApplicationExitInfo
 import com.texure.bridge.crash.BridgeCrashHandler
+import com.texure.bridge.crash.MainLooperWatchdog
 import com.texure.bridge.server.BridgeServer
 import com.texure.bridge.storage.BridgeTokenManager
 import fi.iki.elonen.NanoHTTPD
@@ -33,7 +35,12 @@ class CrashHandlerTest {
         val tokenManager = BridgeTokenManager(activity)
         tokenManager.saveToken(testToken)
 
-        crashHandler = BridgeCrashHandler(activity)
+        crashHandler = BridgeCrashHandler(activity) {
+            JSONObject().apply {
+                put("rev", 7)
+                put("window", "TestWindow")
+            }
+        }
         crashHandler.clearCrash()
 
         server = BridgeServer(
@@ -107,5 +114,36 @@ class CrashHandlerTest {
         assertTrue(json.has("last_tree"))
         assertTrue(json.has("last_actions"))
         assertTrue(json.has("build_info"))
+    }
+
+    @Test
+    fun testRecordAnrWritesBundleWithMainThreadStackAndTree() {
+        val stack = RuntimeException("main looper frozen").stackTrace.toList()
+        crashHandler.recordAnr(
+            MainLooperWatchdog.AnrSnapshot(stackTrace = stack, blockedMs = 4_120)
+        )
+
+        val (code, body) = sendRequest("GET", "/last-crash")
+        assertEquals(200, code)
+        val json = JSONObject(body)
+        assertEquals("anr", json.getString("kind"))
+        assertEquals(4_120, json.getLong("blocked_ms"))
+        assertTrue(json.getString("stack_trace").contains("main looper frozen"))
+        assertFalse(json.isNull("last_tree"))
+        assertEquals(7, json.getJSONObject("last_tree").getInt("rev"))
+        assertTrue(json.has("timestamp"))
+        assertTrue(json.has("build_info"))
+    }
+
+    @Test
+    fun testExitReasonMapping() {
+        assertEquals("anr", BridgeCrashHandler.exitKindForReason(ApplicationExitInfo.REASON_ANR))
+        assertEquals("crash", BridgeCrashHandler.exitKindForReason(ApplicationExitInfo.REASON_CRASH))
+        assertEquals(
+            "crash",
+            BridgeCrashHandler.exitKindForReason(ApplicationExitInfo.REASON_CRASH_NATIVE)
+        )
+        assertNull(BridgeCrashHandler.exitKindForReason(ApplicationExitInfo.REASON_USER_REQUESTED))
+        assertNull(BridgeCrashHandler.exitKindForReason(ApplicationExitInfo.REASON_EXIT_SELF))
     }
 }

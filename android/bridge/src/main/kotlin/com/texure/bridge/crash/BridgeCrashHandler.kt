@@ -89,6 +89,14 @@ class BridgeCrashHandler(
         crashFile.writeText(bundle.toString(2))
     }
 
+    /**
+     * Persist a true-ANR bundle. Write-first stub for #228; the real capture
+     * (main-thread stack, UI tree, logcat, network failures) lands with #229/#230.
+     */
+    fun recordAnr(snapshot: MainLooperWatchdog.AnrSnapshot) {
+        // TODO(#229): write the ANR bundle to last_crash.json.
+    }
+
     fun getLastCrash(): JSONObject? {
         val crashFile = File(File(context.filesDir, CRASH_DIR_NAME), CRASH_FILE_NAME)
         if (!crashFile.exists()) return null
@@ -109,5 +117,11 @@ class BridgeCrashHandler(
     companion object {
         const val CRASH_DIR_NAME = "texure_crash"
         const val CRASH_FILE_NAME = "last_crash.json"
+
+        /**
+         * Maps an `ApplicationExitInfo` reason to a bundle kind, or null when
+         * the process ended normally. Write-first stub for #228.
+         */
+        fun exitKindForReason(reason: Int): String? = null
     }
 }
