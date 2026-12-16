@@ -109,6 +109,7 @@ Returns the newest debug crash/ANR bundle exported to app-private storage (ticke
 ```json
 {
   "timestamp": 1730370000000,
+  "kind": "exception",
   "stack_trace": "java.lang.RuntimeException: Sample crash\n\tat com.texure.sample.MainActivity...",
   "last_tree": { "rev": 42, "window": "com.texure.sample/.MainActivity", "nodes": [] },
   "last_actions": [
@@ -121,6 +122,8 @@ Returns the newest debug crash/ANR bundle exported to app-private storage (ticke
   }
 }
 ```
+
+`kind` is `exception` (uncaught Java/Kotlin exception), `anr` (main looper frozen for ≥4s, detected by the in-process watchdog; adds `blocked_ms`), or `exit_info` (post-mortem `ApplicationExitInfo` harvest on Android 11+, adds `exit_reason`). ANR and exit-info bundles reuse the same file and shape; the newest bundle wins.
 
 If no crash bundle exists, returns HTTP 404 with standard error envelope (`{ "error": { "code": "NOT_FOUND", "message": "no crash bundle available" } }`). Bearer auth required.
 

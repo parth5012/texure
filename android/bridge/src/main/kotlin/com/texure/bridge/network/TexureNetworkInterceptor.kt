@@ -46,28 +46,28 @@ object TexureNetworkInterceptor : Interceptor {
 
         // 1. If mocking is enabled, check for matching rule
         val matchingRule = findAndConsumeMatchingRule(request.method, request.url.toString())
-            if (matchingRule != null) {
-                if (matchingRule.delayMs > 0) {
-                    try {
-                        Thread.sleep(matchingRule.delayMs)
-                    } catch (_: InterruptedException) {
-                        Thread.currentThread().interrupt()
-                    }
+        if (matchingRule != null) {
+            if (matchingRule.delayMs > 0) {
+                try {
+                    Thread.sleep(matchingRule.delayMs)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
                 }
-                val latencyMs = System.currentTimeMillis() - startTime
-                val response = buildSyntheticResponse(request, matchingRule)
-                recordHistory(
-                    CapturedRequest(
-                        url = request.url.toString(),
-                        method = request.method,
-                        status = matchingRule.status,
-                        requestBody = requestBody,
-                        latencyMs = latencyMs,
-                        timestamp = startTime,
-                    ),
-                )
-                return response
             }
+            val latencyMs = System.currentTimeMillis() - startTime
+            val response = buildSyntheticResponse(request, matchingRule)
+            recordHistory(
+                CapturedRequest(
+                    url = request.url.toString(),
+                    method = request.method,
+                    status = matchingRule.status,
+                    requestBody = requestBody,
+                    latencyMs = latencyMs,
+                    timestamp = startTime,
+                ),
+            )
+            return response
+        }
 
         // 2. Passthrough: execute real network call
         val response: Response

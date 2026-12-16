@@ -21,6 +21,8 @@ import com.texure.bridge.storage.BridgeTokenManager
 import com.texure.bridge.tree.BridgeTreeExtractor
 import com.texure.bridge.worker.BridgeWorker
 import fi.iki.elonen.NanoHTTPD
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.IOException
 import java.net.InetAddress
 import java.net.NetworkInterface
@@ -64,7 +66,7 @@ class BridgeService : Service() {
         super.onCreate()
         createNotificationChannel()
         tokenManager = BridgeTokenManager(this)
-        crashHandler = BridgeCrashHandler(this).apply { install() }
+        crashHandler = BridgeCrashHandler(this) { captureTreeSnapshot() }.apply { install() }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -176,8 +178,28 @@ class BridgeService : Service() {
         }
     }
 
-    fun stopBridge(preserveRecording: Boolean = false) {
-        unregisterMdns()
+    /**
+     * Best-effort UI snapshot for crash/ANR bundles. Runs on the watchdog
+     * thread while the main looper may be frozen, so it traverses the view
+     * hierarchy directly and never posts to the main thread.
+     */
+    private fun captureTreeSnapshot(): JSONObject? {
+        val activity = activeActivity ?: return null
+        return try {
+            val extracted = treeExtractor.extractTree(activity)
+            JSONObject().apply {
+                put("rev", extracted.rev)
+                put("window", extracted.window)
+                put("nodes", JSONArray().apply {
+                    extracted.nodes.forEach { put(it.toJson()) }
+                })
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    fun stopBridge(preserveRecording: Boolean = false) {        unregisterMdns()
         logcatReader?.stop()
         logcatReader = null
         server?.stop(preserveRecording)
@@ -331,6 +353,7 @@ class BridgeService : Service() {
 
     override fun onDestroy() {
         stopBridge(preserveRecording = preserveRecordingOnDestroy)
+        crashHandler?.uninstall()
         super.onDestroy()
     }
 

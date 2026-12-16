@@ -35,6 +35,9 @@ class TexureInitProvider : ContentProvider() {
         if (!isDebuggable) return true
 
         try {
+            // Post-mortem first: the previous process may have died from a
+            // system ANR whose trace is only available through exit info.
+            BridgeCrashHandler(app).harvestExitInfo()
             BridgeCrashHandler(app).install()
         } catch (_: Exception) {}
 

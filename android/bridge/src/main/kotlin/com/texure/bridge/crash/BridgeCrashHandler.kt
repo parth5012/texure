@@ -1,11 +1,16 @@
 package com.texure.bridge.crash
 
+import android.app.ActivityManager
+import android.app.ApplicationExitInfo
 import android.content.Context
+import android.os.Build
+import android.os.Looper
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.io.StringWriter
+import java.io.InputStream
 import java.io.PrintWriter
+import java.io.StringWriter
 import java.util.concurrent.ConcurrentLinkedQueue
 
 class BridgeCrashHandler(
@@ -19,11 +24,17 @@ class BridgeCrashHandler(
     private val recentActions = ConcurrentLinkedQueue<String>()
     private val maxActions = 20
 
+    private val watchdog = MainLooperWatchdog(onAnr = { snapshot ->
+        recordAnr(snapshot)
+    })
+
     fun install() {
         Thread.setDefaultUncaughtExceptionHandler(this)
+        watchdog.start()
     }
 
     fun uninstall() {
+        watchdog.stop()
         if (Thread.getDefaultUncaughtExceptionHandler() == this) {
             Thread.setDefaultUncaughtExceptionHandler(previousHandler)
         }
@@ -59,8 +70,76 @@ class BridgeCrashHandler(
     ) {
         val sw = StringWriter()
         throwable.printStackTrace(PrintWriter(sw))
-        val stackTrace = sw.toString()
 
+        val bundle = baseBundle(kind = "exception").apply {
+            put("thread_name", thread.name)
+            put("stack_trace", sw.toString())
+            put("last_tree", lastTree ?: JSONObject.NULL)
+            put("last_actions", actionsJson(recentActions))
+        }
+        writeBundle(bundle)
+    }
+
+    /**
+     * Persist a true-ANR bundle captured by [MainLooperWatchdog]: the frozen
+     * main thread's stack, how long it was blocked, and the last UI tree.
+     */
+    fun recordAnr(snapshot: MainLooperWatchdog.AnrSnapshot) {
+        val stackTrace = snapshot.stackTrace.joinToString("\n") { "\tat $it" }
+        val bundle = baseBundle(kind = "anr").apply {
+            put("thread_name", "main")
+            put("blocked_ms", snapshot.blockedMs)
+            put("stack_trace", stackTrace.ifEmpty { "main looper unresponsive (no stack captured)" })
+            put("last_tree", safeTree() ?: JSONObject.NULL)
+            put("last_actions", actionsJson(recentActions.toList()))
+        }
+        writeBundle(bundle)
+    }
+
+    /**
+     * Post-mortem harvest of the previous process death (Android 11+). On a
+     * system ANR the OS trace is the only evidence left after the process is
+     * gone, so read it back into the same bundle file.
+     *
+     * Returns true when a bundle was written.
+     */
+    fun harvestExitInfo(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return false
+        return try {
+            val am = context.getSystemService(ActivityManager::class.java) ?: return false
+            val info = am.getHistoricalProcessExitReasons(context.packageName, 0, 1)
+                .firstOrNull() ?: return false
+            val kind = exitKindForReason(info.reason) ?: return false
+            // Only the newest evidence wins: never overwrite a fresh bundle
+            // with an older exit record on every app start.
+            val existing = getLastCrash()?.optLong("timestamp", 0L) ?: 0L
+            if (info.timestamp <= existing) return false
+
+            val trace = try {
+                info.traceInputStream?.use { readTrace(it) }.orEmpty()
+            } catch (_: Exception) {
+                ""
+            }
+            val bundle = baseBundle(kind = "exit_info").apply {
+                put("timestamp", info.timestamp)
+                put("thread_name", "main")
+                put("exit_reason", info.reason)
+                put("exit_kind", kind)
+                put(
+                    "stack_trace",
+                    trace.ifEmpty { "process exited with reason ${info.reason} (no system trace available)" }
+                )
+                put("last_tree", safeTree() ?: JSONObject.NULL)
+                put("last_actions", actionsJson(recentActions.toList()))
+            }
+            writeBundle(bundle)
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun baseBundle(kind: String): JSONObject {
         val buildInfo = JSONObject().apply {
             put("application_id", context.packageName)
             try {
@@ -71,30 +150,33 @@ class BridgeCrashHandler(
             }
             put("bridge_rev", "0.1.0")
         }
-
-        val actionsArray = JSONArray()
-        recentActions.forEach { actionsArray.put(it) }
-
-        val bundle = JSONObject().apply {
+        return JSONObject().apply {
             put("timestamp", System.currentTimeMillis())
-            put("thread_name", thread.name)
-            put("stack_trace", stackTrace)
-            put("last_tree", lastTree ?: JSONObject.NULL)
-            put("last_actions", actionsArray)
+            put("kind", kind)
             put("build_info", buildInfo)
         }
-
-        val crashDir = File(context.filesDir, CRASH_DIR_NAME).apply { mkdirs() }
-        val crashFile = File(crashDir, CRASH_FILE_NAME)
-        crashFile.writeText(bundle.toString(2))
     }
 
-    /**
-     * Persist a true-ANR bundle. Write-first stub for #228; the real capture
-     * (main-thread stack, UI tree, logcat, network failures) lands with #229/#230.
-     */
-    fun recordAnr(snapshot: MainLooperWatchdog.AnrSnapshot) {
-        // TODO(#229): write the ANR bundle to last_crash.json.
+    private fun actionsJson(actions: List<String>): JSONArray = JSONArray().apply {
+        actions.forEach { put(it) }
+    }
+
+    private fun safeTree(): JSONObject? = try {
+        treeProvider()
+    } catch (_: Throwable) {
+        null
+    }
+
+    private fun writeBundle(bundle: JSONObject) {
+        val crashDir = File(context.filesDir, CRASH_DIR_NAME).apply { mkdirs() }
+        val crashFile = File(crashDir, CRASH_FILE_NAME)
+        // Write-then-rename so a reader never sees a half-written bundle.
+        val tempFile = File(crashDir, "$CRASH_FILE_NAME.tmp")
+        tempFile.writeText(bundle.toString(2))
+        if (!tempFile.renameTo(crashFile)) {
+            crashFile.writeText(bundle.toString(2))
+            tempFile.delete()
+        }
     }
 
     fun getLastCrash(): JSONObject? {
@@ -118,10 +200,30 @@ class BridgeCrashHandler(
         const val CRASH_DIR_NAME = "texure_crash"
         const val CRASH_FILE_NAME = "last_crash.json"
 
+        /** Upper bound for a system ANR trace kept in the bundle. */
+        const val MAX_TRACE_CHARS = 256 * 1024
+
         /**
          * Maps an `ApplicationExitInfo` reason to a bundle kind, or null when
-         * the process ended normally. Write-first stub for #228.
+         * the process ended normally (user request, self exit, low memory kill
+         * without a crash).
          */
-        fun exitKindForReason(reason: Int): String? = null
+        fun exitKindForReason(reason: Int): String? = when (reason) {
+            ApplicationExitInfo.REASON_ANR -> "anr"
+            ApplicationExitInfo.REASON_CRASH,
+            ApplicationExitInfo.REASON_CRASH_NATIVE,
+            ApplicationExitInfo.REASON_INITIALIZATION_FAILURE -> "crash"
+            else -> null
+        }
+
+        /** Read a system trace stream, bounded by [MAX_TRACE_CHARS]. */
+        fun readTrace(stream: InputStream): String {
+            val text = stream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            return if (text.length > MAX_TRACE_CHARS) {
+                text.substring(0, MAX_TRACE_CHARS) + "\n... [trace truncated]"
+            } else {
+                text
+            }
+        }
     }
 }
