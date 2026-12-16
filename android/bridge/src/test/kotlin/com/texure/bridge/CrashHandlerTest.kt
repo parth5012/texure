@@ -128,11 +128,19 @@ class CrashHandlerTest {
         val json = JSONObject(body)
         assertEquals("anr", json.getString("kind"))
         assertEquals(4_120, json.getLong("blocked_ms"))
-        assertTrue(json.getString("stack_trace").contains("main looper frozen"))
+        assertTrue(json.getString("stack_trace").contains("CrashHandlerTest"))
         assertFalse(json.isNull("last_tree"))
         assertEquals(7, json.getJSONObject("last_tree").getInt("rev"))
         assertTrue(json.has("timestamp"))
         assertTrue(json.has("build_info"))
+    }
+
+    @Test
+    fun testReadTraceBoundsHugeSystemTrace() {
+        val huge = "x".repeat(BridgeCrashHandler.MAX_TRACE_CHARS + 10)
+        val text = BridgeCrashHandler.readTrace(huge.byteInputStream())
+        assertTrue(text.endsWith("[trace truncated]"))
+        assertTrue(text.length <= BridgeCrashHandler.MAX_TRACE_CHARS + 32)
     }
 
     @Test
