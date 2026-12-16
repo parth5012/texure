@@ -4,6 +4,9 @@ import android.app.Activity
 import android.app.ApplicationExitInfo
 import com.texure.bridge.crash.BridgeCrashHandler
 import com.texure.bridge.crash.MainLooperWatchdog
+import com.texure.bridge.logcat.LogEntry
+import com.texure.bridge.logcat.LogLevel
+import com.texure.bridge.network.CapturedRequest
 import com.texure.bridge.server.BridgeServer
 import com.texure.bridge.storage.BridgeTokenManager
 import fi.iki.elonen.NanoHTTPD
@@ -35,12 +38,39 @@ class CrashHandlerTest {
         val tokenManager = BridgeTokenManager(activity)
         tokenManager.saveToken(testToken)
 
-        crashHandler = BridgeCrashHandler(activity) {
-            JSONObject().apply {
-                put("rev", 7)
-                put("window", "TestWindow")
+        crashHandler = BridgeCrashHandler(
+            activity,
+            treeProvider = {
+                JSONObject().apply {
+                    put("rev", 7)
+                    put("window", "TestWindow")
+                }
+            },
+            logcatProvider = {
+                listOf(
+                    LogEntry(
+                        timestamp = 10L,
+                        pid = 1,
+                        tid = 2,
+                        level = LogLevel.ERROR,
+                        tag = "CrashTag",
+                        message = "boom before crash"
+                    )
+                )
+            },
+            networkFailuresProvider = {
+                listOf(
+                    CapturedRequest(
+                        url = "https://api.example.com/fail",
+                        method = "POST",
+                        status = 503,
+                        requestBody = "{}",
+                        latencyMs = 12,
+                        timestamp = 11L
+                    )
+                )
             }
-        }
+        )
         crashHandler.clearCrash()
 
         server = BridgeServer(
@@ -133,6 +163,10 @@ class CrashHandlerTest {
         assertEquals(7, json.getJSONObject("last_tree").getInt("rev"))
         assertTrue(json.has("timestamp"))
         assertTrue(json.has("build_info"))
+        assertEquals(1, json.getJSONArray("recent_logcat").length())
+        assertEquals("CrashTag", json.getJSONArray("recent_logcat").getJSONObject(0).getString("tag"))
+        assertEquals(1, json.getJSONArray("failed_requests").length())
+        assertEquals(503, json.getJSONArray("failed_requests").getJSONObject(0).getInt("status"))
     }
 
     @Test

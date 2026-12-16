@@ -376,6 +376,43 @@ class TexureNetworkInterceptorTest {
         assertEquals(0, TexureNetworkInterceptor.getHistory().size)
     }
 
+    @Test
+    fun testRecentFailuresReturnsLastFiveFailuresOnly() {
+        val statuses = listOf(200, 500, 404, 201, 503, 418)
+        for (status in statuses) {
+            val request = Request.Builder().url("https://api.example.com/$status").build()
+            val chain = createTestChain(request) { req ->
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(status)
+                    .message("status")
+                    .body("".toResponseBody(null))
+                    .build()
+            }
+            TexureNetworkInterceptor.intercept(chain)
+        }
+
+        val failures = TexureNetworkInterceptor.recentFailures(5)
+        assertEquals(listOf(500, 404, 503, 418), failures.map { it.status })
+    }
+
+    @Test
+    fun testRecentFailuresIncludesTransportErrors() {
+        val request = Request.Builder().url("https://api.example.com/down").build()
+        val chain = createTestChain(request) { throw java.io.IOException("socket closed") }
+        try {
+            TexureNetworkInterceptor.intercept(chain)
+        } catch (_: java.io.IOException) {
+            // expected: passthrough rethrows
+        }
+
+        val failures = TexureNetworkInterceptor.recentFailures(5)
+        assertEquals(1, failures.size)
+        assertEquals(0, failures[0].status)
+        assertEquals("https://api.example.com/down", failures[0].url)
+    }
+
     private fun createTestChain(
         request: Request,
         onProceed: (Request) -> Response,

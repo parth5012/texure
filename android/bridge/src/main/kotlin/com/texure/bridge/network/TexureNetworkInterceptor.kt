@@ -255,4 +255,15 @@ object TexureNetworkInterceptor : Interceptor {
             requestHistory.clear()
         }
     }
+
+    /**
+     * Last [n] requests that failed, either at the transport level (status 0)
+     * or with an HTTP error status. Used by the crash flight recorder.
+     */
+    fun recentFailures(n: Int = 5): List<CapturedRequest> {
+        if (n <= 0) return emptyList()
+        synchronized(historyLock) {
+            return requestHistory.filter { it.status == 0 || it.status >= 400 }.takeLast(n)
+        }
+    }
 }

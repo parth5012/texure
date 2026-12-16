@@ -15,6 +15,7 @@ import com.texure.bridge.crash.BridgeCrashHandler
 import com.texure.bridge.logcat.BridgeLogcatReader
 import com.texure.bridge.model.BridgeError
 import com.texure.bridge.model.BridgeState
+import com.texure.bridge.network.TexureNetworkInterceptor
 import com.texure.bridge.recording.RecordingController
 import com.texure.bridge.server.BridgeServer
 import com.texure.bridge.storage.BridgeTokenManager
@@ -66,7 +67,12 @@ class BridgeService : Service() {
         super.onCreate()
         createNotificationChannel()
         tokenManager = BridgeTokenManager(this)
-        crashHandler = BridgeCrashHandler(this) { captureTreeSnapshot() }.apply { install() }
+        crashHandler = BridgeCrashHandler(
+            this,
+            treeProvider = { captureTreeSnapshot() },
+            logcatProvider = { logcatReader?.ringBuffer?.snapshotLast(50) ?: emptyList() },
+            networkFailuresProvider = { TexureNetworkInterceptor.recentFailures(5) }
+        ).apply { install() }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -89,7 +95,12 @@ class BridgeService : Service() {
         if (server != null) return
 
         val tm = tokenManager ?: BridgeTokenManager(this).also { tokenManager = it }
-        val ch = crashHandler ?: BridgeCrashHandler(this).also { crashHandler = it }
+        val ch = crashHandler ?: BridgeCrashHandler(
+            this,
+            treeProvider = { captureTreeSnapshot() },
+            logcatProvider = { logcatReader?.ringBuffer?.snapshotLast(50) ?: emptyList() },
+            networkFailuresProvider = { TexureNetworkInterceptor.recentFailures(5) }
+        ).also { crashHandler = it }
         val lr = logcatReader ?: BridgeLogcatReader().also { logcatReader = it }
         lr.start()
 

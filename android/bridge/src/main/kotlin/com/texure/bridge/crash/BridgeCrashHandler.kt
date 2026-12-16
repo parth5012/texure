@@ -15,7 +15,9 @@ import java.util.concurrent.ConcurrentLinkedQueue
 
 class BridgeCrashHandler(
     private val context: Context,
-    private val treeProvider: () -> JSONObject? = { null }
+    private val treeProvider: () -> JSONObject? = { null },
+    private val logcatProvider: () -> List<com.texure.bridge.logcat.LogEntry> = { emptyList() },
+    private val networkFailuresProvider: () -> List<com.texure.bridge.network.CapturedRequest> = { emptyList() }
 ) : Thread.UncaughtExceptionHandler {
 
     private val previousHandler: Thread.UncaughtExceptionHandler? =
@@ -76,6 +78,7 @@ class BridgeCrashHandler(
             put("stack_trace", sw.toString())
             put("last_tree", lastTree ?: JSONObject.NULL)
             put("last_actions", actionsJson(recentActions))
+            putFlightRecorderContext()
         }
         writeBundle(bundle)
     }
@@ -92,6 +95,7 @@ class BridgeCrashHandler(
             put("stack_trace", stackTrace.ifEmpty { "main looper unresponsive (no stack captured)" })
             put("last_tree", safeTree() ?: JSONObject.NULL)
             put("last_actions", actionsJson(recentActions.toList()))
+            putFlightRecorderContext()
         }
         writeBundle(bundle)
     }
@@ -131,6 +135,7 @@ class BridgeCrashHandler(
                 )
                 put("last_tree", safeTree() ?: JSONObject.NULL)
                 put("last_actions", actionsJson(recentActions.toList()))
+                putFlightRecorderContext()
             }
             writeBundle(bundle)
             true
@@ -159,6 +164,26 @@ class BridgeCrashHandler(
 
     private fun actionsJson(actions: List<String>): JSONArray = JSONArray().apply {
         actions.forEach { put(it) }
+    }
+
+    /**
+     * Flight-recorder context: the last 50 logcat entries and the last 5
+     * failed HTTP requests, so an agent sees what led to the crash without a
+     * human pulling logcat. Provider failures must never break the bundle.
+     */
+    private fun JSONObject.putFlightRecorderContext() {
+        put("recent_logcat", JSONArray().apply {
+            try {
+                logcatProvider().forEach { put(it.toJson()) }
+            } catch (_: Throwable) {
+            }
+        })
+        put("failed_requests", JSONArray().apply {
+            try {
+                networkFailuresProvider().forEach { put(it.toJson()) }
+            } catch (_: Throwable) {
+            }
+        })
     }
 
     private fun safeTree(): JSONObject? = try {

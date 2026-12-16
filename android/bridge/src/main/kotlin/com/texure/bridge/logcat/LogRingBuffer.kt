@@ -35,8 +35,14 @@ class LogRingBuffer(val capacity: Int = DEFAULT_CAPACITY) {
         buffer.toList()
     }
 
-    fun query(
-        level: LogLevel? = null,
+    /** Newest [n] entries in chronological order (for crash bundles). */
+    fun snapshotLast(n: Int): List<LogEntry> = synchronized(lock) {
+        if (n <= 0 || buffer.isEmpty()) return emptyList()
+        val from = (buffer.size - n).coerceAtLeast(0)
+        buffer.drop(from)
+    }
+
+    fun query(        level: LogLevel? = null,
         tag: String? = null,
         since: Long? = null,
         limit: Int = 100
