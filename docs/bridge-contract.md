@@ -125,6 +125,8 @@ Returns the newest debug crash/ANR bundle exported to app-private storage (ticke
 
 `kind` is `exception` (uncaught Java/Kotlin exception), `anr` (main looper frozen for ≥4s, detected by the in-process watchdog; adds `blocked_ms`), or `exit_info` (post-mortem `ApplicationExitInfo` harvest on Android 11+, adds `exit_reason`). ANR and exit-info bundles reuse the same file and shape; the newest bundle wins.
 
+Every bundle also carries flight-recorder context when the bridge has it: `recent_logcat` (last 50 parsed logcat entries, same object shape as `GET /logs`) and `failed_requests` (last 5 HTTP requests with status `0` or `>= 400`, same shape as `GET /network/history`). Both are arrays and may be empty.
+
 If no crash bundle exists, returns HTTP 404 with standard error envelope (`{ "error": { "code": "NOT_FOUND", "message": "no crash bundle available" } }`). Bearer auth required.
 
 ### Workflow recording (LLD record/replay, map #6 ticket #23)

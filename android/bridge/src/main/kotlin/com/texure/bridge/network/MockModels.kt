@@ -1,5 +1,7 @@
 package com.texure.bridge.network
 
+import org.json.JSONObject
+
 /**
  * An active mock rule registered with Texure network mocking.
  */
@@ -33,4 +35,13 @@ data class CapturedRequest(
     val requestBody: String?,
     val latencyMs: Long,
     val timestamp: Long,
-)
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("url", url)
+        put("method", method)
+        put("status", status)
+        put("request_body", requestBody ?: JSONObject.NULL)
+        put("latency_ms", latencyMs)
+        put("timestamp", timestamp)
+    }
+}
