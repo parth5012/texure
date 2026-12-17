@@ -19,7 +19,7 @@
     ]
   },
   "last_actions": [
-    { "action": "GET /tap", "rev": 42, "result": "ok" }
+    "GET /tap"
   ],
   "build_info": {
     "application_id": "com.velavoice",

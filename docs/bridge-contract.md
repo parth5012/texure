@@ -113,7 +113,7 @@ Returns the newest debug crash/ANR bundle exported to app-private storage (ticke
   "stack_trace": "java.lang.RuntimeException: Sample crash\n\tat com.texure.sample.MainActivity...",
   "last_tree": { "rev": 42, "window": "com.texure.sample/.MainActivity", "nodes": [] },
   "last_actions": [
-    { "action": "tap", "node": 3, "rev": 42, "result": "ok" }
+    "GET /tap"
   ],
   "build_info": {
     "application_id": "com.texure.sample",

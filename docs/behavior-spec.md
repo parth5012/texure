@@ -113,7 +113,7 @@ NODE_OUTDATED: tree refreshed since reference; re-run device_tree
 
 | Behavior | Test ID | Spec |
 |---|---|---|
-| Crash surfacing (map #223, #231) | BB-B2 | A dropped direct call (`OFFLINE`/`BRIDGE_STOPPED`) or a dropped live `/ws` socket marks a pending crash check. On the next call the server queries `GET /last-crash` before executing anything; a bundle newer than the last surfaced one becomes a one-line `APP_CRASHED` tool error (verbose adds the full bundle: stack trace, last UI tree, recent logcat, failed requests). Each bundle surfaces once; a 404, an older bundle or an unreachable bridge leaves the call unchanged (a failed check retries on a later call). BB-B2 covers the transport-failure trigger; `APP_CRASHED` formatting and dedupe are covered by L1 unit `test_check_crash_surfaces_once_per_bundle_and_verbose_carries_bundle`. |
+| Crash surfacing (map #223, #231) | BB-B2 | A dropped direct call (`OFFLINE`/`BRIDGE_STOPPED`), a dropped live `/ws` socket, or a failed tunnel call marks a pending crash check. On the next call over a direct bridge transport the server queries `GET /last-crash` before executing anything; a bundle newer than the last surfaced one becomes a one-line `APP_CRASHED` tool error (verbose adds the full bundle: stack trace, last UI tree, recent logcat, failed requests). Each bundle surfaces once; a 404 or an older bundle clears the check, and only a network-failed check retries on a later call. The companion tunnel has no `/last-crash` RPC yet, so the check runs when a direct transport is selected. BB-B2 covers the `OFFLINE` transport surface; the drop → check → `APP_CRASHED` wiring is covered by L1 integration `test_call_tool_surfaces_app_crashed_after_socket_drop`. |
 
 Server daemon NEVER dies from tool errors; it dies only if the harness kills it.
 
@@ -273,7 +273,7 @@ All 28 error codes (+ 1 non-error `WAIT_TIMEOUT` row) are defined in `docs/bridg
 | `ACTIVITY_NOT_FOUND` | bridge | 400 | `BB-D1` (`deep_link_intent.json`, L2 `mcp-fake`) | `error_activity_not_found.json` |
 | `NOTIFICATIONS_DISABLED` | bridge | 403 | `BB-E4` (`notification_permissions.json`, L2 `mcp-fake`) | `error_notifications_disabled.json` |
 | `LAN_PERMISSION_DENIED` | bridge | 403 | `BB-R18` (`lan_permission_denied.json`, L2 `mcp-fake` + `mcp-real`) | `error_lan_permission_denied.json` |
-| `APP_CRASHED` | mcp | — | `BB-B2` (transport-failure trigger); `APP_CRASHED` formatting/dedupe by L1 unit `test_check_crash_surfaces_once_per_bundle_and_verbose_carries_bundle` | `error_app_crashed.json` |
+| `APP_CRASHED` | mcp | — | `BB-B2` (`OFFLINE` transport surface); wiring covered by L1 integration `test_call_tool_surfaces_app_crashed_after_socket_drop` | `error_app_crashed.json` |
 | `WAIT_TIMEOUT` *(non-error)* | mcp | — | `BB-C2` (`slow_screen.json`, `mcp`) | — (`{ "ok": false, "last_rev": N }`) |
 
 Route-level `BAD_REQUEST` input-validation errors are documented per-route outside the 28-code `ErrorCode` freeze.

@@ -4,7 +4,6 @@ import android.app.ActivityManager
 import android.app.ApplicationExitInfo
 import android.content.Context
 import android.os.Build
-import android.os.Looper
 import android.util.Log
 import com.texure.bridge.logcat.LogEntry
 import com.texure.bridge.network.CapturedRequest
@@ -71,6 +70,17 @@ class BridgeCrashHandler(
     /** Stop only the ANR watchdog; the exception handler stays installed. */
     fun stopWatchdog() {
         watchdog.stop()
+    }
+
+    /**
+     * Drop references to the service's live sources when it is destroyed:
+     * the handler is a process singleton, so its lambdas would otherwise keep
+     * the destroyed service reachable forever.
+     */
+    fun clearProviders() {
+        treeProvider = { null }
+        logcatProvider = { emptyList() }
+        networkFailuresProvider = { emptyList() }
     }
 
     fun recordAction(action: String) {
@@ -145,16 +155,35 @@ class BridgeCrashHandler(
             val info = am.getHistoricalProcessExitReasons(context.packageName, 0, 1)
                 .firstOrNull() ?: return false
             val kind = exitKindForReason(info.reason) ?: return false
-            // Only the newest evidence wins: never overwrite a fresh bundle
-            // with an older exit record on every app start.
-            val existing = getLastCrash()?.optLong("timestamp", 0L) ?: 0L
-            if (info.timestamp <= existing) return false
+            val existing = getLastCrash()
+            val existingTs = existing?.optLong("timestamp", 0L) ?: 0L
+            if (info.timestamp <= existingTs) return false
 
             val trace = try {
                 info.traceInputStream?.use { readTrace(it) }.orEmpty()
             } catch (_: Exception) {
                 ""
             }
+
+            // The in-process handler writes its bundle moments BEFORE the
+            // process dies, so the OS exit record is always newer for the
+            // same event. Do not replace a richer in-process bundle with a
+            // context-less exit_info one: merge the OS trace into it.
+            val sameEvent = existing != null && shouldMergeExitInfo(
+                existingKind = existing.optString("kind", "").ifEmpty { null },
+                existingTs = existingTs,
+                exitTs = info.timestamp
+            )
+            if (sameEvent && existing != null) {
+                existing.put("exit_reason", info.reason)
+                existing.put("exit_kind", kind)
+                if (trace.isNotEmpty() && !existing.has("system_trace")) {
+                    existing.put("system_trace", trace)
+                }
+                writeBundle(existing)
+                return true
+            }
+
             val bundle = baseBundle(kind = "exit_info").apply {
                 put("timestamp", info.timestamp)
                 put("thread_name", "main")
@@ -287,6 +316,12 @@ class BridgeCrashHandler(
         const val MAX_TRACE_CHARS = 256 * 1024
 
         /**
+         * An in-process bundle written this close to the OS exit record is
+         * the same event; the OS trace is merged into it, not written over it.
+         */
+        const val SAME_EVENT_WINDOW_MS = 5 * 60_000L
+
+        /**
          * Maps an `ApplicationExitInfo` reason to a bundle kind, or null when
          * the process ended normally (user request, self exit, low memory kill
          * without a crash).
@@ -299,13 +334,43 @@ class BridgeCrashHandler(
             else -> null
         }
 
+        /**
+         * Whether an OS exit record belongs to the same event as an existing
+         * in-process bundle. The in-process bundle is written before the
+         * process dies, so the exit record is newer; a close timestamp means
+         * same event. An existing exit_info bundle is always replaced.
+         */
+        fun shouldMergeExitInfo(existingKind: String?, existingTs: Long, exitTs: Long): Boolean =
+            existingKind != null &&
+                existingKind != "exit_info" &&
+                existingTs > 0 &&
+                exitTs > existingTs &&
+                exitTs - existingTs <= SAME_EVENT_WINDOW_MS
+
         /** Read a system trace stream, bounded by [MAX_TRACE_CHARS]. */
         fun readTrace(stream: InputStream): String {
-            val text = stream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            return if (text.length > MAX_TRACE_CHARS) {
-                text.substring(0, MAX_TRACE_CHARS) + "\n... [trace truncated]"
+            val reader = stream.bufferedReader(Charsets.UTF_8)
+            val buffer = CharArray(8 * 1024)
+            val out = StringBuilder()
+            var truncated = false
+            while (true) {
+                val read = reader.read(buffer)
+                if (read < 0) break
+                val remaining = MAX_TRACE_CHARS - out.length
+                if (remaining <= 0) {
+                    truncated = true
+                    break
+                }
+                out.append(buffer, 0, minOf(read, remaining))
+                if (read > remaining) {
+                    truncated = true
+                    break
+                }
+            }
+            return if (truncated) {
+                out.toString() + "\n... [trace truncated]"
             } else {
-                text
+                out.toString()
             }
         }
     }

@@ -400,6 +400,12 @@ impl McpServer {
                     Ok(result) => return Ok(result),
                     Err(RouteError::Tool(result)) => return Ok(result),
                     Err(RouteError::Transport(error)) => {
+                        // The app may have crashed behind the tunnel: the
+                        // direct /last-crash route is checked on the next
+                        // direct call (the companion has no crash RPC yet).
+                        if matches!(error.code(), ErrorCode::Offline | ErrorCode::BridgeStopped) {
+                            self.pending_crash_check.store(true, Ordering::SeqCst);
+                        }
                         // A timeout means the companion may have executed the
                         // call before its reply was lost. Only retry on a
                         // target with a revision guard (tap/type) or a
@@ -502,7 +508,15 @@ impl McpServer {
                                     Ok(result) | Err(RouteError::Tool(result)) => {
                                         return Ok(result);
                                     }
-                                    Err(RouteError::Transport(_)) => continue,
+                                    Err(RouteError::Transport(error)) => {
+                                        if matches!(
+                                            error.code(),
+                                            ErrorCode::Offline | ErrorCode::BridgeStopped
+                                        ) {
+                                            self.pending_crash_check.store(true, Ordering::SeqCst);
+                                        }
+                                        continue;
+                                    }
                                 }
                             }
                             SelectedTransport::Direct(fb_client) => {
@@ -581,7 +595,12 @@ impl McpServer {
         let task = ws.spawn();
         // Config is re-read per call, so a target change must not leave the
         // old supervisor's infinite reconnect loop dialing the stale URL.
-        if let Some((_, _, old_task)) = guard.replace((client.clone(), ws.clone(), task)) {
+        if let Some((_, old_ws, old_task)) = guard.replace((client.clone(), ws.clone(), task)) {
+            // A drop on the old target must not be lost when the supervisor
+            // is replaced: carry it into the pending crash check.
+            if old_ws.take_disconnected() {
+                self.pending_crash_check.store(true, Ordering::SeqCst);
+            }
             old_task.abort();
         }
         (client, ws)
@@ -1328,6 +1347,108 @@ mod tests {
             assert_eq!(parsed["crash_bundle"]["kind"], "anr");
             assert_eq!(parsed["crash_bundle"]["blocked_ms"], 4120);
 
+            task.abort();
+        });
+    }
+
+    #[test]
+    fn test_call_tool_surfaces_app_crashed_after_socket_drop() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let _env = crate::test_env_lock::lock();
+        std::env::remove_var("TEXURE_URL");
+        std::env::remove_var("TEXURE_TOKEN");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let port = listener.local_addr().expect("addr").port();
+            let tree_calls = std::sync::Arc::new(AtomicUsize::new(0));
+            let tree_calls_srv = std::sync::Arc::clone(&tree_calls);
+            let bundle = include_str!("../../../contract/fixtures/crash_bundle.json").to_string();
+            let tree_body = include_str!("../../../contract/fixtures/ui_tree.json").to_string();
+            let task = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]);
+                    let path = request
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("")
+                        .to_string();
+                    let (status, body, drop_connection) = if path.starts_with("/ui-tree") {
+                        if tree_calls_srv.fetch_add(1, Ordering::SeqCst) == 0 {
+                            // First call: the app "crashes" mid-action.
+                            ("", String::new(), true)
+                        } else {
+                            ("200 OK", tree_body.clone(), false)
+                        }
+                    } else if path.starts_with("/last-crash") {
+                        ("200 OK", bundle.clone(), false)
+                    } else {
+                        ("404 Not Found", "{}".to_string(), false)
+                    };
+                    if drop_connection {
+                        continue;
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            });
+
+            std::env::set_var("TEXURE_URL", format!("http://127.0.0.1:{port}"));
+            std::env::set_var("TEXURE_TOKEN", "council-token");
+
+            let server = McpServer::new(None, None);
+            let call = || serde_json::json!({"name": "device_tree", "arguments": {}});
+
+            // 1. The bridge drops the socket.
+            let first = server.call_tool(call()).await.expect("tool result");
+            assert_eq!(first.is_error, Some(true));
+            let first_text = match &first.content[0] {
+                texure_contract::tools::McpContent::Text { text } => text.clone(),
+                _ => panic!("expected text"),
+            };
+            assert!(
+                first_text.starts_with("BRIDGE_STOPPED: ") || first_text.starts_with("OFFLINE: "),
+                "first call was: {first_text}"
+            );
+
+            // 2. The next call surfaces the bundle instead of executing.
+            let second = server.call_tool(call()).await.expect("tool result");
+            assert_eq!(second.is_error, Some(true));
+            let second_text = match &second.content[0] {
+                texure_contract::tools::McpContent::Text { text } => text.clone(),
+                _ => panic!("expected text"),
+            };
+            assert!(
+                second_text.starts_with("APP_CRASHED: "),
+                "second call was: {second_text}"
+            );
+            assert_eq!(
+                tree_calls.load(Ordering::SeqCst),
+                1,
+                "the crash check must run before the tool"
+            );
+
+            // 3. The bundle is surfaced once: the next call executes.
+            let third = server.call_tool(call()).await.expect("tool result");
+            assert_ne!(third.is_error, Some(true));
+            assert_eq!(tree_calls.load(Ordering::SeqCst), 2);
+
+            std::env::remove_var("TEXURE_URL");
+            std::env::remove_var("TEXURE_TOKEN");
             task.abort();
         });
     }
