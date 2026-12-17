@@ -207,7 +207,8 @@ class BridgeService : Service() {
         }
     }
 
-    fun stopBridge(preserveRecording: Boolean = false) {        unregisterMdns()
+    fun stopBridge(preserveRecording: Boolean = false) {
+        unregisterMdns()
         logcatReader?.stop()
         logcatReader = null
         server?.stop(preserveRecording)

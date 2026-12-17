@@ -1449,6 +1449,10 @@ mod tests {
 
             std::env::remove_var("TEXURE_URL");
             std::env::remove_var("TEXURE_TOKEN");
+            // The cached WS supervisor would keep redialing after the test.
+            if let Some((_, _, ws_task)) = server.bridge.lock().await.take() {
+                ws_task.abort();
+            }
             task.abort();
         });
     }
