@@ -59,6 +59,9 @@ class MainLooperWatchdog(
                 val now = clock()
                 if (pendingSeq > lastRunSeq.get() && now - pendingAt >= timeoutMs) {
                     val blockedMs = now - pendingAt
+                    // Release the flag before the callback: the ANR consumer
+                    // may restart the watchdog from inside onAnr.
+                    running.set(false)
                     val stack = try {
                         mainThreadProvider().stackTrace.toList()
                     } catch (_: Throwable) {

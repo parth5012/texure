@@ -816,3 +816,9 @@ FLIPS: BB-C4
 - Environment: port 8765 was held by an external `python -m http.server`; stopped with user approval before the full Android run.
 - VERIFY: L0 pass (`cargo fmt --check`, `cargo clippy -D warnings`, `texure-lint`, `:bridge:lintDebug`) · L1 pass (`cargo test --workspace`, `:bridge:testDebugUnitTest`) · L3 not run (no device).
 - PR: #549 (`https://github.com/parth5012/texure/pull/549`) updated, NOT MERGED.
+
+## 2026-12-17 (session) — Map #223 council Round 2 (PR #549)
+- Council R2 on `f8308ca`: SubQ Savant 1.4 Free 9/10 SATISFIED, no blocking findings. Hy4 Flash Free, DeepSeek V4.1 Flash Free and Muse Ember 1.1 Free failed with free-usage limits; Seaglass Alpha Free remains unavailable. No substitution.
+- R2 polish: watchdog releases `running` before `onAnr` (restart from inside the callback cannot race the finally block); integration test aborts the cached WS supervisor; two style line joins fixed.
+- VERIFY: L0 pass (`cargo fmt --check`, clippy, `texure-lint`, `:bridge:lintDebug`) · L1 pass (`cargo test --workspace`, `:bridge:testDebugUnitTest`) · L3 not run (no device).
+- PR: #549 updated, NOT MERGED.

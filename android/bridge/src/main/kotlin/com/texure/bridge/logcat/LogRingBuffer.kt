@@ -42,7 +42,8 @@ class LogRingBuffer(val capacity: Int = DEFAULT_CAPACITY) {
         buffer.drop(from)
     }
 
-    fun query(        level: LogLevel? = null,
+    fun query(
+        level: LogLevel? = null,
         tag: String? = null,
         since: Long? = null,
         limit: Int = 100
