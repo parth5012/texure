@@ -5,6 +5,9 @@ import android.app.ApplicationExitInfo
 import android.content.Context
 import android.os.Build
 import android.os.Looper
+import android.util.Log
+import com.texure.bridge.logcat.LogEntry
+import com.texure.bridge.network.CapturedRequest
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -15,10 +18,19 @@ import java.util.concurrent.ConcurrentLinkedQueue
 
 class BridgeCrashHandler(
     private val context: Context,
-    private val treeProvider: () -> JSONObject? = { null },
-    private val logcatProvider: () -> List<com.texure.bridge.logcat.LogEntry> = { emptyList() },
-    private val networkFailuresProvider: () -> List<com.texure.bridge.network.CapturedRequest> = { emptyList() }
+    treeProvider: () -> JSONObject? = { null },
+    logcatProvider: () -> List<LogEntry> = { emptyList() },
+    networkFailuresProvider: () -> List<CapturedRequest> = { emptyList() }
 ) : Thread.UncaughtExceptionHandler {
+
+    @Volatile
+    private var treeProvider: () -> JSONObject? = treeProvider
+
+    @Volatile
+    private var logcatProvider: () -> List<LogEntry> = logcatProvider
+
+    @Volatile
+    private var networkFailuresProvider: () -> List<CapturedRequest> = networkFailuresProvider
 
     private val previousHandler: Thread.UncaughtExceptionHandler? =
         Thread.getDefaultUncaughtExceptionHandler()
@@ -30,16 +42,35 @@ class BridgeCrashHandler(
         recordAnr(snapshot)
     })
 
+    /**
+     * Replace the flight-recorder sources. The service owns the live logcat
+     * buffer and network history; the provider-created handler does not.
+     */
+    fun updateProviders(
+        treeProvider: () -> JSONObject?,
+        logcatProvider: () -> List<LogEntry>,
+        networkFailuresProvider: () -> List<CapturedRequest>
+    ) {
+        this.treeProvider = treeProvider
+        this.logcatProvider = logcatProvider
+        this.networkFailuresProvider = networkFailuresProvider
+    }
+
     fun install() {
         Thread.setDefaultUncaughtExceptionHandler(this)
         watchdog.start()
     }
 
     fun uninstall() {
-        watchdog.stop()
+        stopWatchdog()
         if (Thread.getDefaultUncaughtExceptionHandler() == this) {
             Thread.setDefaultUncaughtExceptionHandler(previousHandler)
         }
+    }
+
+    /** Stop only the ANR watchdog; the exception handler stays installed. */
+    fun stopWatchdog() {
+        watchdog.stop()
     }
 
     fun recordAction(action: String) {
@@ -195,11 +226,22 @@ class BridgeCrashHandler(
     private fun writeBundle(bundle: JSONObject) {
         val crashDir = File(context.filesDir, CRASH_DIR_NAME).apply { mkdirs() }
         val crashFile = File(crashDir, CRASH_FILE_NAME)
-        // Write-then-rename so a reader never sees a half-written bundle.
-        val tempFile = File(crashDir, "$CRASH_FILE_NAME.tmp")
-        tempFile.writeText(bundle.toString(2))
-        if (!tempFile.renameTo(crashFile)) {
-            crashFile.writeText(bundle.toString(2))
+        // Unique temp file per writer: two handlers (exception + watchdog)
+        // must never rename a file the other is still filling.
+        val tempFile = try {
+            File.createTempFile("$CRASH_FILE_NAME.", ".tmp", crashDir)
+        } catch (_: Exception) {
+            return
+        }
+        try {
+            tempFile.writeText(bundle.toString(2))
+            if (!tempFile.renameTo(crashFile)) {
+                // Never publish partial content over a complete bundle:
+                // keep the previous one and drop this write.
+                Log.w("TexureBridge", "Crash bundle rename failed; keeping the previous bundle")
+                tempFile.delete()
+            }
+        } catch (_: Exception) {
             tempFile.delete()
         }
     }
@@ -224,6 +266,22 @@ class BridgeCrashHandler(
     companion object {
         const val CRASH_DIR_NAME = "texure_crash"
         const val CRASH_FILE_NAME = "last_crash.json"
+
+        @Volatile
+        private var sharedInstance: BridgeCrashHandler? = null
+
+        /**
+         * One process-level handler. The init provider installs it first with
+         * empty providers; the bridge service then attaches the live tree,
+         * logcat and network sources through [updateProviders]. Installing
+         * two handlers would chain them and the second would overwrite the
+         * first's context-rich bundle with an empty one.
+         */
+        fun shared(context: Context): BridgeCrashHandler =
+            sharedInstance ?: synchronized(this) {
+                sharedInstance ?: BridgeCrashHandler(context.applicationContext)
+                    .also { sharedInstance = it }
+            }
 
         /** Upper bound for a system ANR trace kept in the bundle. */
         const val MAX_TRACE_CHARS = 256 * 1024

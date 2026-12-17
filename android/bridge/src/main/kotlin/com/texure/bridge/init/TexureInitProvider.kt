@@ -37,8 +37,9 @@ class TexureInitProvider : ContentProvider() {
         try {
             // Post-mortem first: the previous process may have died from a
             // system ANR whose trace is only available through exit info.
-            BridgeCrashHandler(app).harvestExitInfo()
-            BridgeCrashHandler(app).install()
+            val handler = BridgeCrashHandler.shared(app)
+            handler.harvestExitInfo()
+            handler.install()
         } catch (_: Exception) {}
 
         app.registerActivityLifecycleCallbacks(object : Application.ActivityLifecycleCallbacks {

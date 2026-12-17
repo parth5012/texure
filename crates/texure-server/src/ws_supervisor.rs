@@ -106,7 +106,6 @@ impl WsSupervisor {
                     Ok(Ok((ws_stream, _))) => {
                         info!("Connected to bridge WebSocket at {ws_url}");
                         connected.store(true, Ordering::SeqCst);
-                        disconnected.store(false, Ordering::SeqCst);
                         backoff = Duration::from_secs(1);
 
                         let (_, mut read) = ws_stream.split();
