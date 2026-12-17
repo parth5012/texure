@@ -17,6 +17,11 @@ class MainActivity : AppCompatActivity() {
         if (BuildConfig.DEBUG && intent?.data?.path == "/crash") {
             throw RuntimeException("Texure sample debug crash")
         }
+        if (BuildConfig.DEBUG && intent?.data?.path == "/anr") {
+            // Freeze the main looper long enough for the ANR watchdog (4s
+            // budget) to capture a true-ANR bundle, then recover.
+            Thread.sleep(10_000)
+        }
         setContentView(R.layout.activity_main)
 
         val btnTest = findViewById<Button>(R.id.btn_test)
