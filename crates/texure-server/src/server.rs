@@ -518,8 +518,7 @@ impl McpServer {
                                         ) =>
                                     {
                                         if fb_err.code == ErrorCode::Offline {
-                                            self.pending_crash_check
-                                                .store(true, Ordering::SeqCst);
+                                            self.pending_crash_check.store(true, Ordering::SeqCst);
                                         }
                                         continue;
                                     }
@@ -528,8 +527,7 @@ impl McpServer {
                                             fb_err.code,
                                             ErrorCode::Offline | ErrorCode::BridgeStopped
                                         ) {
-                                            self.pending_crash_check
-                                                .store(true, Ordering::SeqCst);
+                                            self.pending_crash_check.store(true, Ordering::SeqCst);
                                         }
                                         return Ok(fb_err.to_mcp_result(
                                             verbose,
