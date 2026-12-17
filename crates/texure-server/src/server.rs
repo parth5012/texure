@@ -458,11 +458,7 @@ impl McpServer {
         }
 
         match execute_direct_call(&parsed, &bridge, &ws, verbose).await {
-            Ok(res) => {
-                // The bridge answered: any pending crash check is resolved.
-                self.pending_crash_check.store(false, Ordering::SeqCst);
-                Ok(res)
-            }
+            Ok(res) => Ok(res),
             Err(err) => {
                 if matches!(err.code, ErrorCode::Offline | ErrorCode::BridgeStopped) {
                     // The app may have crashed: check on the next call, after
@@ -521,9 +517,20 @@ impl McpServer {
                                             ErrorCode::Offline | ErrorCode::LanPermissionDenied
                                         ) =>
                                     {
+                                        if fb_err.code == ErrorCode::Offline {
+                                            self.pending_crash_check
+                                                .store(true, Ordering::SeqCst);
+                                        }
                                         continue;
                                     }
                                     Err(fb_err) => {
+                                        if matches!(
+                                            fb_err.code,
+                                            ErrorCode::Offline | ErrorCode::BridgeStopped
+                                        ) {
+                                            self.pending_crash_check
+                                                .store(true, Ordering::SeqCst);
+                                        }
                                         return Ok(fb_err.to_mcp_result(
                                             verbose,
                                             &fb_bridge.config.url,

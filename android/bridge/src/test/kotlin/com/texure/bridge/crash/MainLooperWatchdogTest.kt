@@ -40,13 +40,16 @@ class MainLooperWatchdogTest {
 
         watchdog.start()
         try {
-            // Block the main thread: queued pings cannot run, like a real ANR.
-            Thread.sleep(timeoutMs * 3)
+            // Awaiting on the main thread keeps the looper blocked, like a
+            // real ANR; the bounded await is the only synchronization.
+            assertTrue(
+                "watchdog must fire on a frozen looper",
+                latch.await(2, TimeUnit.SECONDS)
+            )
         } finally {
             watchdog.stop()
         }
 
-        assertTrue("watchdog must fire on a frozen looper", latch.await(2, TimeUnit.SECONDS))
         val snapshot = captured.get()
         assertNotNull(snapshot)
         assertTrue("ANR must carry the main thread stack", snapshot!!.stackTrace.isNotEmpty())

@@ -67,12 +67,14 @@ class BridgeService : Service() {
         super.onCreate()
         createNotificationChannel()
         tokenManager = BridgeTokenManager(this)
-        crashHandler = BridgeCrashHandler(
-            this,
-            treeProvider = { captureTreeSnapshot() },
-            logcatProvider = { logcatReader?.ringBuffer?.snapshotLast(50) ?: emptyList() },
-            networkFailuresProvider = { TexureNetworkInterceptor.recentFailures(5) }
-        ).apply { install() }
+        crashHandler = BridgeCrashHandler.shared(this).apply {
+            updateProviders(
+                treeProvider = { captureTreeSnapshot() },
+                logcatProvider = { logcatReader?.ringBuffer?.snapshotLast(50) ?: emptyList() },
+                networkFailuresProvider = { TexureNetworkInterceptor.recentFailures(5) }
+            )
+            install()
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -95,12 +97,7 @@ class BridgeService : Service() {
         if (server != null) return
 
         val tm = tokenManager ?: BridgeTokenManager(this).also { tokenManager = it }
-        val ch = crashHandler ?: BridgeCrashHandler(
-            this,
-            treeProvider = { captureTreeSnapshot() },
-            logcatProvider = { logcatReader?.ringBuffer?.snapshotLast(50) ?: emptyList() },
-            networkFailuresProvider = { TexureNetworkInterceptor.recentFailures(5) }
-        ).also { crashHandler = it }
+        val ch = crashHandler ?: BridgeCrashHandler.shared(this).also { crashHandler = it }
         val lr = logcatReader ?: BridgeLogcatReader().also { logcatReader = it }
         lr.start()
 
@@ -364,7 +361,7 @@ class BridgeService : Service() {
 
     override fun onDestroy() {
         stopBridge(preserveRecording = preserveRecordingOnDestroy)
-        crashHandler?.uninstall()
+        crashHandler?.stopWatchdog()
         super.onDestroy()
     }
 

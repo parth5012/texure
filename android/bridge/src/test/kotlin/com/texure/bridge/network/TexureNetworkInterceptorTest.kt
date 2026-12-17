@@ -12,6 +12,7 @@ import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -401,11 +402,10 @@ class TexureNetworkInterceptorTest {
     fun testRecentFailuresIncludesTransportErrors() {
         val request = Request.Builder().url("https://api.example.com/down").build()
         val chain = createTestChain(request) { throw java.io.IOException("socket closed") }
-        try {
+        val thrown = assertThrows(java.io.IOException::class.java) {
             TexureNetworkInterceptor.intercept(chain)
-        } catch (_: java.io.IOException) {
-            // expected: passthrough rethrows
         }
+        assertEquals("socket closed", thrown.message)
 
         val failures = TexureNetworkInterceptor.recentFailures(5)
         assertEquals(1, failures.size)
