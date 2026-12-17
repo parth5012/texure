@@ -615,3 +615,18 @@ Full LLD for Gradle plugin: [docs/lld-plugin.md](docs/lld-plugin.md).
   - *Keeping macOS (`aarch64-apple-darwin`) instead of Linux ARM64 (`aarch64-unknown-linux-gnu`), renaming `[[bin]]` to `texure`, or unversioned archive filenames:* Rejected per user decision to match `texure-server` crate naming, cover ARM64 Linux hosts, and avoid local filename collisions across versions.
   - *Per-asset `.sha256` sidecars or maintaining a mandatory `CHANGELOG.md`:* Rejected in favor of a single `SHA256SUMS.txt` and GitHub `--generate-notes`.
   - *Deferring `cargo publish` to manual-only:* Rejected per user decision to automate crates.io publishing in the tag pipeline right after binary verification/upload.
+
+---
+
+## 2026-12-16 (Wayfinder Map 42 / #223: ANR watchdog, exit-info harvester & flight recorder)
+
+**What:** True-ANR capture in the Android bridge plus agent-facing crash surfacing in the Rust MCP server.
+
+1. **ANR detection = in-process watchdog + post-mortem exit info.** A daemon ticker posts a ping to the main looper every 2s; a ping still queued after 4s means the looper is frozen. The watchdog then dumps the main-thread stack, the last UI tree, the last 50 logcat entries and the last 5 failed HTTP requests. On Android 11+, `TexureInitProvider` also reads `ActivityManager.getHistoricalProcessExitReasons` and the system `traceInputStream`, because a system ANR may kill the process before the in-process watchdog can write.
+   - *Why:* an ANR is not a thrown exception, so `Thread.UncaughtExceptionHandler` never sees it.
+   - *Alternatives rejected:* polling `ActivityManager` from a service only (misses in-process evidence and needs device permissions); relying on exit info alone (Android 11+ only, no UI tree or network context).
+2. **One bundle file, discriminated by `kind`.** `exception`, `anr` and `exit_info` all write `last_crash.json`; `GET /last-crash` returns the newest. The map text mentioned a separate `anr_bundle.json`, but a second file would make "newest bundle wins" ambiguous.
+3. **New server-origin error code `APP_CRASHED` (28th code).** After a dropped direct call, the server checks `GET /last-crash` on reconnect and returns `APP_CRASHED` once per bundle timestamp, before executing the next call (no side effects). `APP_CRASHED` has no HTTP status because it is synthesized by the MCP server, like `OFFLINE` and `NO_CONFIG`. The bridge's 27 wire codes are unchanged.
+   - *Why:* agents can self-diagnose without a human reading logcat.
+   - *Alternatives rejected:* folding the crash into `OFFLINE` (loses the bundle and the actionable hint); pushing an unsolicited MCP notification (MCP has no server-initiated tool result).
+4. **`schema_version` stays 1.** All bundle fields are additive and optional (`kind`, `blocked_ms`, `exit_reason`, `recent_logcat`, `failed_requests`); `last_tree` becomes nullable because a frozen looper may not yield a tree.

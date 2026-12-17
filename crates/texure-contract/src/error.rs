@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;
 
-/// The 27 frozen error codes from docs/bridge-contract.md §Error shape.
+/// The 28 frozen error codes from docs/bridge-contract.md §Error shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ErrorCode {
@@ -33,11 +33,12 @@ pub enum ErrorCode {
     ActivityNotFound,
     NotificationsDisabled,
     LanPermissionDenied,
+    AppCrashed,
 }
 
 impl ErrorCode {
-    /// All 27 frozen error codes in specification order.
-    pub const ALL: [ErrorCode; 27] = [
+    /// All 28 frozen error codes in specification order.
+    pub const ALL: [ErrorCode; 28] = [
         ErrorCode::NoConfig,
         ErrorCode::Offline,
         ErrorCode::AuthFailed,
@@ -65,6 +66,7 @@ impl ErrorCode {
         ErrorCode::ActivityNotFound,
         ErrorCode::NotificationsDisabled,
         ErrorCode::LanPermissionDenied,
+        ErrorCode::AppCrashed,
     ];
 
     /// String identifier for the error code (uppercase snake case).
@@ -97,6 +99,7 @@ impl ErrorCode {
             Self::ActivityNotFound => "ACTIVITY_NOT_FOUND",
             Self::NotificationsDisabled => "NOTIFICATIONS_DISABLED",
             Self::LanPermissionDenied => "LAN_PERMISSION_DENIED",
+            Self::AppCrashed => "APP_CRASHED",
         }
     }
 
@@ -130,6 +133,7 @@ impl ErrorCode {
             Self::ActivityNotFound => "verify activity filter or URI scheme",
             Self::NotificationsDisabled => "grant POST_NOTIFICATIONS runtime permission",
             Self::LanPermissionDenied => "grant ACCESS_LOCAL_NETWORK (Android 17+) or NEARBY_WIFI_DEVICES (Android 13-16) in Settings, or use companion tunnel",
+            Self::AppCrashed => "read the crash bundle (stack, last tree, logcat), fix the cause, relaunch the app",
         }
     }
 
@@ -165,6 +169,7 @@ impl ErrorCode {
             Self::LanPermissionDenied => {
                 "local network permission denied (ACCESS_LOCAL_NETWORK / NEARBY_WIFI_DEVICES)"
             }
+            Self::AppCrashed => "app crashed or ANR'd during the last action",
         }
     }
 
@@ -277,8 +282,8 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn test_all_27_error_codes_roundtrip() {
-        assert_eq!(ErrorCode::ALL.len(), 27);
+    fn test_all_28_error_codes_roundtrip() {
+        assert_eq!(ErrorCode::ALL.len(), 28);
         let mut seen = HashSet::new();
         for code in &ErrorCode::ALL {
             assert!(seen.insert(code.as_str()), "duplicate code: {code}");
@@ -310,7 +315,7 @@ mod tests {
     }
 
     #[test]
-    fn test_all_26_error_fixtures_deserialize() {
+    fn test_all_27_error_fixtures_deserialize() {
         let fixtures_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contract/fixtures");
         let mut fixture_paths: Vec<_> = std::fs::read_dir(&fixtures_dir)
             .expect("read contract/fixtures")
@@ -328,8 +333,8 @@ mod tests {
 
         assert_eq!(
             fixture_paths.len(),
-            26,
-            "expected 26 error_*.json fixtures, found {}",
+            27,
+            "expected 27 error_*.json fixtures, found {}",
             fixture_paths.len()
         );
 
@@ -402,8 +407,8 @@ mod tests {
             seen_codes.insert(envelope.error.code);
         }
 
-        // All 27 error codes except device-only PORT_IN_USE have a fixture.
-        assert_eq!(seen_codes.len(), 26);
+        // All 28 error codes except device-only PORT_IN_USE have a fixture.
+        assert_eq!(seen_codes.len(), 27);
         assert!(!seen_codes.contains(&ErrorCode::PortInUse));
     }
 }

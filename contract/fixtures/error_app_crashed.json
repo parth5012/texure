@@ -1,0 +1,7 @@
+{
+  "error": {
+    "code": "APP_CRASHED",
+    "message": "app crashed or ANR'd during the last action",
+    "hint": "read the crash bundle (stack, last tree, logcat), fix the cause, relaunch the app"
+  }
+}

@@ -17,6 +17,7 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Clone)]
 pub struct WsSupervisor {
     connected: Arc<AtomicBool>,
+    disconnected: Arc<AtomicBool>,
     sender: broadcast::Sender<TreeChangedEvent>,
     config: ResolvedDeviceConfig,
 }
@@ -26,6 +27,7 @@ impl WsSupervisor {
         let (sender, _) = broadcast::channel(64);
         Self {
             connected: Arc::new(AtomicBool::new(false)),
+            disconnected: Arc::new(AtomicBool::new(false)),
             sender,
             config,
         }
@@ -34,6 +36,12 @@ impl WsSupervisor {
     /// Whether the background WebSocket connection is currently active.
     pub fn is_connected(&self) -> bool {
         self.connected.load(Ordering::SeqCst)
+    }
+
+    /// Consume a "the live socket dropped" signal. The MCP server uses it to
+    /// check `GET /last-crash` after an app crash (map #223, #231).
+    pub fn take_disconnected(&self) -> bool {
+        self.disconnected.swap(false, Ordering::SeqCst)
     }
 
     /// Subscribe to incoming tree_changed events.
@@ -52,6 +60,7 @@ impl WsSupervisor {
     /// Spawn the background supervisor loop.
     pub fn spawn(&self) -> tokio::task::JoinHandle<()> {
         let connected = Arc::clone(&self.connected);
+        let disconnected = Arc::clone(&self.disconnected);
         let sender = self.sender.clone();
         let config = self.config.clone();
 
@@ -97,6 +106,7 @@ impl WsSupervisor {
                     Ok(Ok((ws_stream, _))) => {
                         info!("Connected to bridge WebSocket at {ws_url}");
                         connected.store(true, Ordering::SeqCst);
+                        disconnected.store(false, Ordering::SeqCst);
                         backoff = Duration::from_secs(1);
 
                         let (_, mut read) = ws_stream.split();
@@ -119,6 +129,7 @@ impl WsSupervisor {
                         }
 
                         connected.store(false, Ordering::SeqCst);
+                        disconnected.store(true, Ordering::SeqCst);
                         warn!("Bridge WebSocket disconnected; beginning reconnection loop");
                     }
                     Ok(Err(e)) => {

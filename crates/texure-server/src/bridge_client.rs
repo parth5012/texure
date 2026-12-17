@@ -275,6 +275,37 @@ impl BridgeClient {
         Ok(bytes.to_vec())
     }
 
+    /// Fetch the newest crash/ANR bundle. `Ok(None)` when the bridge has no
+    /// bundle (HTTP 404). Used by the MCP server to explain a dropped socket
+    /// (map #223, #231).
+    pub async fn get_last_crash(&self) -> Result<Option<serde_json::Value>, BridgeCallError> {
+        let resp = self
+            .client
+            .get(self.url("/last-crash"))
+            // Bounded: this runs on a failure path and must not stall the call.
+            .timeout(Duration::from_millis(1500))
+            .send()
+            .await
+            .map_err(|e| self.map_reqwest_error(e))?;
+
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            return Err(self.map_http_error(resp).await);
+        }
+
+        resp.json::<serde_json::Value>()
+            .await
+            .map(Some)
+            .map_err(|e| {
+                BridgeCallError::new(
+                    ErrorCode::BridgeStopped,
+                    format!("Invalid crash bundle payload: {e}"),
+                )
+            })
+    }
+
     fn map_reqwest_error(&self, err: reqwest::Error) -> BridgeCallError {
         if err.is_connect() || err.is_timeout() {
             BridgeCallError::offline("device unreachable")
@@ -426,6 +457,38 @@ mod tests {
             assert_eq!(parsed["ws_connected"], true);
             assert_eq!(parsed["http_status"], expected_status);
         }
+    }
+
+    #[tokio::test]
+    async fn test_get_last_crash_404_is_none() {
+        let body = r#"{"error":{"code":"NOT_FOUND","message":"no crash bundle available"}}"#;
+        let url = spawn_one_shot_response("404 Not Found", body).await;
+        let cfg = ResolvedDeviceConfig {
+            url,
+            token: "test-token".to_string(),
+            timeout_secs: 5,
+        };
+        let client = BridgeClient::new(cfg).expect("client");
+        assert_eq!(client.get_last_crash().await.expect("no error"), None);
+    }
+
+    #[tokio::test]
+    async fn test_get_last_crash_200_parses_bundle() {
+        let body = include_str!("../../../contract/fixtures/crash_bundle.json");
+        let url = spawn_one_shot_response("200 OK", body).await;
+        let cfg = ResolvedDeviceConfig {
+            url,
+            token: "test-token".to_string(),
+            timeout_secs: 5,
+        };
+        let client = BridgeClient::new(cfg).expect("client");
+        let bundle = client
+            .get_last_crash()
+            .await
+            .expect("no error")
+            .expect("bundle");
+        assert_eq!(bundle["kind"], "anr");
+        assert_eq!(bundle["timestamp"], 1730370000000u64);
     }
 
     #[tokio::test]

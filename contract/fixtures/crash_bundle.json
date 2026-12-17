@@ -1,0 +1,49 @@
+{
+  "timestamp": 1730370000000,
+  "kind": "anr",
+  "blocked_ms": 4120,
+  "thread_name": "main",
+  "stack_trace": "\tat android.os.MessageQueue.nativePollOnce(Native Method)\n\tat com.example.MainActivity.onResume(MainActivity.kt:42)",
+  "last_tree": {
+    "rev": 42,
+    "window": "com.velavoice/.MainActivity",
+    "nodes": [
+      {
+        "id": "btn_send",
+        "text": "Send",
+        "cls": "android.widget.Button",
+        "bounds": [12, 340, 108, 56],
+        "clickable": true,
+        "editable": false
+      }
+    ]
+  },
+  "last_actions": [
+    { "action": "GET /tap", "rev": 42, "result": "ok" }
+  ],
+  "build_info": {
+    "application_id": "com.velavoice",
+    "version_name": "1.0",
+    "bridge_rev": "0.1.0"
+  },
+  "recent_logcat": [
+    {
+      "timestamp": 1730369999000,
+      "pid": 1234,
+      "tid": 1234,
+      "level": "ERROR",
+      "tag": "AndroidRuntime",
+      "message": "ANR in com.velavoice"
+    }
+  ],
+  "failed_requests": [
+    {
+      "url": "https://api.example.com/send",
+      "method": "POST",
+      "status": 503,
+      "request_body": "{}",
+      "latency_ms": 1200,
+      "timestamp": 1730369998000
+    }
+  ]
+}

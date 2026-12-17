@@ -169,11 +169,28 @@ pub struct LastAction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CrashBundle {
     pub timestamp: u64,
+    /// `exception` | `anr` | `exit_info`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
     pub stack_trace: String,
-    pub last_tree: UiTree,
+    /// Absent when the bridge could not capture a tree (e.g. frozen looper).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_tree: Option<UiTree>,
     #[serde(default)]
     pub last_actions: Vec<LastAction>,
     pub build_info: BuildInfo,
+    /// Main-looper block duration for `kind = anr`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_ms: Option<u64>,
+    /// `ApplicationExitInfo` reason for `kind = exit_info`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_reason: Option<i32>,
+    /// Last 50 logcat entries (shape of `GET /logs`).
+    #[serde(default)]
+    pub recent_logcat: Vec<serde_json::Value>,
+    /// Last 5 failed HTTP requests (shape of `GET /network/history`).
+    #[serde(default)]
+    pub failed_requests: Vec<serde_json::Value>,
 }
 
 #[cfg(test)]
@@ -186,6 +203,19 @@ mod tests {
         let resp: BridgeSuccessResponse =
             serde_json::from_str(json_str).expect("deserialize tap_response");
         assert!(resp.ok);
+    }
+
+    #[test]
+    fn test_crash_bundle_fixture_deserialization() {
+        let bundle: CrashBundle =
+            serde_json::from_str(include_str!("../../../contract/fixtures/crash_bundle.json"))
+                .expect("deserialize crash_bundle");
+        assert_eq!(bundle.kind.as_deref(), Some("anr"));
+        assert_eq!(bundle.blocked_ms, Some(4120));
+        assert!(bundle.last_tree.is_some());
+        assert_eq!(bundle.last_actions.len(), 1);
+        assert_eq!(bundle.recent_logcat.len(), 1);
+        assert_eq!(bundle.failed_requests.len(), 1);
     }
 
     #[test]

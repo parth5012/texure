@@ -11,7 +11,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use serde_json::Value;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use texure_contract::bridge::{KeyPressRequest, TapRequest, TypeRequest};
 use texure_contract::error::ErrorCode;
@@ -72,6 +72,12 @@ pub struct McpServer {
     tunnel: Option<TunnelHandle>,
     /// Whether to probe for STOPPED state and trigger shizuku_start_app before calls.
     lifecycle_probe: bool,
+    /// A call or live socket dropped: check `GET /last-crash` on the next
+    /// call before executing it (map #223, #231).
+    pending_crash_check: Arc<AtomicBool>,
+    /// Highest crash-bundle timestamp already surfaced, so one bundle
+    /// becomes one `APP_CRASHED` result and is never repeated.
+    last_crash_seen: Arc<AtomicU64>,
 }
 
 impl McpServer {
@@ -84,6 +90,8 @@ impl McpServer {
             bridge: Arc::new(Mutex::new(None)),
             tunnel: None,
             lifecycle_probe: false,
+            pending_crash_check: Arc::new(AtomicBool::new(false)),
+            last_crash_seen: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -439,9 +447,28 @@ impl McpServer {
             }
         };
 
+        // After a dropped call or live socket, check whether the app left a
+        // crash/ANR bundle before executing anything new (no side effects).
+        let pending_crash = self.pending_crash_check.swap(false, Ordering::SeqCst);
+        let socket_dropped = ws.take_disconnected();
+        if pending_crash || socket_dropped {
+            if let Some(result) = self.check_crash(&bridge, verbose).await {
+                return Ok(result);
+            }
+        }
+
         match execute_direct_call(&parsed, &bridge, &ws, verbose).await {
-            Ok(res) => Ok(res),
+            Ok(res) => {
+                // The bridge answered: any pending crash check is resolved.
+                self.pending_crash_check.store(false, Ordering::SeqCst);
+                Ok(res)
+            }
             Err(err) => {
+                if matches!(err.code, ErrorCode::Offline | ErrorCode::BridgeStopped) {
+                    // The app may have crashed: check on the next call, after
+                    // it reconnects (a dead process cannot answer now).
+                    self.pending_crash_check.store(true, Ordering::SeqCst);
+                }
                 // Symmetric Direct -> next configured transport failover on
                 // OFFLINE or LAN_PERMISSION_DENIED for reads / rev-guarded calls.
                 // Never retry `keypress` (no rev guard).
@@ -511,6 +538,28 @@ impl McpServer {
                 Ok(err.to_mcp_result(verbose, &bridge.config.url, ws.is_connected()))
             }
         }
+    }
+
+    /// Fetch a crash bundle if it is newer than the last surfaced one and
+    /// turn it into an `APP_CRASHED` tool result. Failures are logged at debug
+    /// level and keep the pending flag set, so the check retries once the
+    /// bridge is reachable again; the original tool call still proceeds.
+    async fn check_crash(&self, bridge: &BridgeClient, verbose: bool) -> Option<CallToolResult> {
+        let bundle = match bridge.get_last_crash().await {
+            Ok(Some(bundle)) => bundle,
+            Ok(None) => return None,
+            Err(error) => {
+                tracing::debug!(error = ?error, "crash check failed; will retry on a later call");
+                self.pending_crash_check.store(true, Ordering::SeqCst);
+                return None;
+            }
+        };
+        let timestamp = bundle.get("timestamp").and_then(Value::as_u64).unwrap_or(0);
+        if timestamp == 0 || timestamp <= self.last_crash_seen.load(Ordering::SeqCst) {
+            return None;
+        }
+        self.last_crash_seen.store(timestamp, Ordering::SeqCst);
+        Some(crash_tool_result(&bundle, verbose))
     }
 
     /// Reuse the cached WS supervisor when the resolved target is unchanged;
@@ -607,6 +656,52 @@ async fn execute_direct_call(
         }
         ToolArgs::WaitFor(wf_params) => execute_wait_for(wf_params, bridge, ws).await,
     }
+}
+
+/// Render a crash bundle as the agent-facing `APP_CRASHED` tool error. The
+/// one-liner names the bundle kind, the last tree and the top stack line; the
+/// verbose form embeds the full bundle for self-diagnosis.
+fn crash_tool_result(bundle: &Value, verbose: bool) -> CallToolResult {
+    let kind = bundle
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("crash");
+    let stack = bundle
+        .get("stack_trace")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let first_line = stack
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("no stack trace");
+    let tree_desc = bundle
+        .get("last_tree")
+        .filter(|tree| !tree.is_null())
+        .map(|tree| {
+            let window = tree
+                .get("window")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown window");
+            let rev = tree.get("rev").and_then(Value::as_u64).unwrap_or(0);
+            format!("{window} rev {rev}")
+        })
+        .unwrap_or_else(|| "no tree".to_string());
+    let message = format!("{kind} during last action ({tree_desc}): {first_line}");
+
+    let code = ErrorCode::AppCrashed;
+    if !verbose {
+        return CallToolResult::error(code, Some(&message), false, None);
+    }
+    let full = serde_json::json!({
+        "error": {
+            "code": code.as_str(),
+            "message": message,
+            "hint": code.agent_hint(),
+        },
+        "crash_bundle": bundle,
+    });
+    CallToolResult::error(code, Some(&message), true, Some(&full))
 }
 
 /// Parsed, validated arguments for one of the 6 frozen tools.
@@ -1157,6 +1252,78 @@ mod tests {
             companion_task.abort();
             lan_task.abort();
             let _ = std::fs::remove_file(cfg_path_fail);
+        });
+    }
+
+    #[test]
+    fn test_check_crash_surfaces_once_per_bundle_and_verbose_carries_bundle() {
+        use texure_contract::config::ResolvedDeviceConfig;
+        use texure_contract::tools::McpContent;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let port = listener.local_addr().expect("addr").port();
+            let body = include_str!("../../../contract/fixtures/crash_bundle.json").to_string();
+            let task = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            });
+
+            let cfg = ResolvedDeviceConfig {
+                url: format!("http://127.0.0.1:{port}"),
+                token: "tok".to_string(),
+                timeout_secs: 2,
+            };
+            let client = BridgeClient::new(cfg).expect("client");
+
+            let server = McpServer::new(None, None);
+            let first = server
+                .check_crash(&client, false)
+                .await
+                .expect("first crash surfaced");
+            assert_eq!(first.is_error, Some(true));
+            let text = match &first.content[0] {
+                McpContent::Text { text } => text.clone(),
+                _ => panic!("expected text"),
+            };
+            assert!(text.starts_with("APP_CRASHED: "), "text was: {text}");
+            assert!(text.contains("anr during last action"));
+            assert!(text.contains("rev 42"));
+            assert!(!text.contains('\n'), "one-line error expected: {text}");
+            assert!(
+                server.check_crash(&client, false).await.is_none(),
+                "the same bundle must surface exactly once"
+            );
+
+            let verbose_server = McpServer::new(None, None);
+            let verbose = verbose_server
+                .check_crash(&client, true)
+                .await
+                .expect("verbose crash surfaced");
+            let vtext = match &verbose.content[0] {
+                McpContent::Text { text } => text.clone(),
+                _ => panic!("expected text"),
+            };
+            let parsed: Value = serde_json::from_str(&vtext).expect("verbose json");
+            assert_eq!(parsed["error"]["code"], "APP_CRASHED");
+            assert_eq!(parsed["crash_bundle"]["kind"], "anr");
+            assert_eq!(parsed["crash_bundle"]["blocked_ms"], 4120);
+
+            task.abort();
         });
     }
 }
