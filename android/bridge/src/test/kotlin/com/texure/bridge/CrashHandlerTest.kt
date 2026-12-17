@@ -178,6 +178,47 @@ class CrashHandlerTest {
     }
 
     @Test
+    fun testReadTraceStopsAtBoundOnEndlessStream() {
+        val consumed = java.util.concurrent.atomic.AtomicLong(0)
+        val endless = object : java.io.InputStream() {
+            override fun read(): Int {
+                consumed.incrementAndGet()
+                return 'x'.code
+            }
+        }
+
+        val text = BridgeCrashHandler.readTrace(endless)
+        assertTrue(text.endsWith("[trace truncated]"))
+        assertTrue(
+            "must not drain an endless stream (consumed=${consumed.get()})",
+            consumed.get() <= BridgeCrashHandler.MAX_TRACE_CHARS + 16 * 1024
+        )
+    }
+
+    @Test
+    fun testExitInfoMergePolicy() {
+        // Same event: in-process bundle is older than the OS exit record.
+        assertTrue(BridgeCrashHandler.shouldMergeExitInfo("anr", 1_000, 2_000))
+        assertTrue(
+            BridgeCrashHandler.shouldMergeExitInfo(
+                "exception",
+                1_000,
+                1_000 + BridgeCrashHandler.SAME_EVENT_WINDOW_MS
+            )
+        )
+        // A stale bundle is replaced, a previous exit_info is replaced.
+        assertFalse(
+            BridgeCrashHandler.shouldMergeExitInfo(
+                "anr",
+                1_000,
+                1_000 + BridgeCrashHandler.SAME_EVENT_WINDOW_MS + 1
+            )
+        )
+        assertFalse(BridgeCrashHandler.shouldMergeExitInfo("exit_info", 1_000, 2_000))
+        assertFalse(BridgeCrashHandler.shouldMergeExitInfo(null, 0, 2_000))
+    }
+
+    @Test
     fun testExitReasonMapping() {
         assertEquals("anr", BridgeCrashHandler.exitKindForReason(ApplicationExitInfo.REASON_ANR))
         assertEquals("crash", BridgeCrashHandler.exitKindForReason(ApplicationExitInfo.REASON_CRASH))

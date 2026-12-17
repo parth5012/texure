@@ -2,6 +2,7 @@ package com.texure.bridge.crash
 
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -19,7 +20,9 @@ class MainLooperWatchdog(
     private val timeoutMs: Long = TIMEOUT_MS,
     private val onAnr: (AnrSnapshot) -> Unit,
     private val postPing: (Runnable) -> Boolean = { Handler(Looper.getMainLooper()).post(it) },
-    private val mainThreadProvider: () -> Thread = { Looper.getMainLooper().thread }
+    private val mainThreadProvider: () -> Thread = { Looper.getMainLooper().thread },
+    // Monotonic: a wall-clock change must not delay detection or fake an ANR.
+    private val clock: () -> Long = { SystemClock.elapsedRealtime() }
 ) {
     /** Evidence captured when the main looper stops responding. */
     data class AnrSnapshot(
@@ -51,42 +54,48 @@ class MainLooperWatchdog(
         var pendingSeq = 0L
         var pendingAt = 0L
 
-        while (running.get()) {
-            val now = System.currentTimeMillis()
-            if (pendingSeq > lastRunSeq.get() && now - pendingAt >= timeoutMs) {
-                val blockedMs = now - pendingAt
-                val stack = try {
-                    mainThreadProvider().stackTrace.toList()
-                } catch (_: Throwable) {
-                    emptyList()
+        try {
+            while (running.get()) {
+                val now = clock()
+                if (pendingSeq > lastRunSeq.get() && now - pendingAt >= timeoutMs) {
+                    val blockedMs = now - pendingAt
+                    val stack = try {
+                        mainThreadProvider().stackTrace.toList()
+                    } catch (_: Throwable) {
+                        emptyList()
+                    }
+                    try {
+                        onAnr(AnrSnapshot(stackTrace = stack, blockedMs = blockedMs))
+                    } catch (_: Throwable) {
+                        // A crash handler must never crash.
+                    }
+                    return
                 }
+
+                if (pendingSeq == lastRunSeq.get()) {
+                    pendingSeq += 1
+                    pendingAt = now
+                    val seq = pendingSeq
+                    val posted = try {
+                        postPing(Runnable { lastRunSeq.set(seq) })
+                    } catch (_: Throwable) {
+                        false
+                    }
+                    // A refused post means the looper cannot accept work at all:
+                    // treat the ping as never pending instead of a false ANR.
+                    if (!posted) lastRunSeq.set(seq)
+                }
+
                 try {
-                    onAnr(AnrSnapshot(stackTrace = stack, blockedMs = blockedMs))
-                } catch (_: Throwable) {
-                    // A crash handler must never crash.
+                    Thread.sleep(tickMs)
+                } catch (_: InterruptedException) {
+                    return
                 }
-                return
             }
-
-            if (pendingSeq == lastRunSeq.get()) {
-                pendingSeq += 1
-                pendingAt = now
-                val seq = pendingSeq
-                val posted = try {
-                    postPing(Runnable { lastRunSeq.set(seq) })
-                } catch (_: Throwable) {
-                    false
-                }
-                // A refused post means the looper cannot accept work at all:
-                // treat the ping as never pending instead of a false ANR.
-                if (!posted) lastRunSeq.set(seq)
-            }
-
-            try {
-                Thread.sleep(tickMs)
-            } catch (_: InterruptedException) {
-                return
-            }
+        } finally {
+            // A fired (or interrupted) watchdog is no longer running; a stale
+            // true would make isRunning lie and block every later start().
+            running.set(false)
         }
     }
 

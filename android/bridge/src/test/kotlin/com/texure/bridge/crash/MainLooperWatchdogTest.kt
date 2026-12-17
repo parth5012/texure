@@ -25,6 +25,9 @@ class MainLooperWatchdogTest {
     private val tickMs = 50L
     private val timeoutMs = 200L
 
+    // Robolectric freezes SystemClock.elapsedRealtime; tests need real time.
+    private val realClock: () -> Long = { System.nanoTime() / 1_000_000L }
+
     @Test
     fun testFrozenMainLooperTriggersAnrAfterTimeout() {
         val latch = CountDownLatch(1)
@@ -32,6 +35,7 @@ class MainLooperWatchdogTest {
         val watchdog = MainLooperWatchdog(
             tickMs = tickMs,
             timeoutMs = timeoutMs,
+            clock = realClock,
             onAnr = {
                 captured.set(it)
                 latch.countDown()
@@ -62,6 +66,7 @@ class MainLooperWatchdogTest {
         val watchdog = MainLooperWatchdog(
             tickMs = tickMs,
             timeoutMs = timeoutMs,
+            clock = realClock,
             onAnr = { latch.countDown() }
         )
 
@@ -80,11 +85,37 @@ class MainLooperWatchdogTest {
     }
 
     @Test
+    fun testWatchdogRestartsAfterFiring() {
+        val count = java.util.concurrent.atomic.AtomicInteger(0)
+        val first = CountDownLatch(1)
+        val second = CountDownLatch(1)
+        val watchdog = MainLooperWatchdog(
+            tickMs = tickMs,
+            timeoutMs = timeoutMs,
+            clock = realClock,
+            onAnr = {
+                if (count.incrementAndGet() == 1) first.countDown() else second.countDown()
+            }
+        )
+
+        watchdog.start()
+        try {
+            assertTrue("first ANR must fire", first.await(2, TimeUnit.SECONDS))
+
+            watchdog.start()
+            assertTrue("watchdog must detect a second ANR", second.await(2, TimeUnit.SECONDS))
+        } finally {
+            watchdog.stop()
+        }
+    }
+
+    @Test
     fun testStopHaltsDetection() {
         val latch = CountDownLatch(1)
         val watchdog = MainLooperWatchdog(
             tickMs = tickMs,
             timeoutMs = timeoutMs,
+            clock = realClock,
             onAnr = { latch.countDown() }
         )
         watchdog.start()

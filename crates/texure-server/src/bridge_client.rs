@@ -404,8 +404,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_map_http_error_preserves_all_27_codes() {
+    async fn test_map_http_error_preserves_bridge_codes() {
         for code in &ErrorCode::ALL {
+            // APP_CRASHED is synthesized by the MCP server; it has no bridge
+            // HTTP surface, so there is no HTTP status to prove here.
+            if *code == ErrorCode::AppCrashed {
+                continue;
+            }
             let (expected_status, status_line) = match code {
                 ErrorCode::AuthFailed => (401, "401 Unauthorized"),
                 ErrorCode::NotificationsDisabled | ErrorCode::LanPermissionDenied => {

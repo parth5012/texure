@@ -362,6 +362,7 @@ class BridgeService : Service() {
     override fun onDestroy() {
         stopBridge(preserveRecording = preserveRecordingOnDestroy)
         crashHandler?.stopWatchdog()
+        crashHandler?.clearProviders()
         super.onDestroy()
     }
 

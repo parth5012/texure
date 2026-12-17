@@ -156,6 +156,9 @@ pub struct BuildInfo {
 }
 
 /// Logged action preceding a crash.
+///
+/// Kept for API compatibility. `CrashBundle::last_actions` is a list of
+/// opaque values, because the bridge currently emits plain action strings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LastAction {
     pub action: String,
@@ -176,8 +179,10 @@ pub struct CrashBundle {
     /// Absent when the bridge could not capture a tree (e.g. frozen looper).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_tree: Option<UiTree>,
+    /// Opaque action records from the bridge (currently strings such as
+    /// `"GET /tap"`), kept as values so the shape can grow additively.
     #[serde(default)]
-    pub last_actions: Vec<LastAction>,
+    pub last_actions: Vec<serde_json::Value>,
     pub build_info: BuildInfo,
     /// Main-looper block duration for `kind = anr`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
