@@ -111,6 +111,10 @@ NODE_OUTDATED: tree refreshed since reference; re-run device_tree
 - One line: `CODE: human message`
 - With `verbose:true`: full JSON error body (bridge code, HTTP status, ws state, device state).
 
+| Behavior | Test ID | Spec |
+|---|---|---|
+| Crash surfacing (map #223, #231) | BB-B2 | When a direct bridge call fails with `OFFLINE`/`BRIDGE_STOPPED` (socket dropped), the server marks a pending crash check. On the next call after reconnect it queries `GET /last-crash`; a bundle newer than the last surfaced one becomes a one-line `APP_CRASHED` tool error (verbose adds the full bundle: stack trace, last UI tree, recent logcat, failed requests). Each bundle is surfaced once; a 404 or an older bundle leaves the call unchanged. |
+
 Server daemon NEVER dies from tool errors; it dies only if the harness kills it.
 
 ### 2.4 Concurrency [S]
@@ -238,7 +242,7 @@ Rows below define the contract for MCP spec 2025-06-18 alignment: protocolVersio
 
 ### 5.1 Error code to test-ID & fixture matrix (Map 23, #144; Map 27, #162)
 
-All 27 error codes (+ 1 non-error `WAIT_TIMEOUT` row) are defined in `docs/bridge-contract.md` and existing behavior rows above.
+All 28 error codes (+ 1 non-error `WAIT_TIMEOUT` row) are defined in `docs/bridge-contract.md` and existing behavior rows above.
 
 | Code | Surface | HTTP | Scenario / Test ID | Fixture (`contract/fixtures/`) |
 |---|---|---|---|---|
@@ -269,6 +273,7 @@ All 27 error codes (+ 1 non-error `WAIT_TIMEOUT` row) are defined in `docs/bridg
 | `ACTIVITY_NOT_FOUND` | bridge | 400 | `BB-D1` (`deep_link_intent.json`, L2 `mcp-fake`) | `error_activity_not_found.json` |
 | `NOTIFICATIONS_DISABLED` | bridge | 403 | `BB-E4` (`notification_permissions.json`, L2 `mcp-fake`) | `error_notifications_disabled.json` |
 | `LAN_PERMISSION_DENIED` | bridge | 403 | `BB-R18` (`lan_permission_denied.json`, L2 `mcp-fake` + `mcp-real`) | `error_lan_permission_denied.json` |
+| `APP_CRASHED` | mcp | — | `BB-B2`, L1 unit (server crash surfacing after socket drop) | `error_app_crashed.json` |
 | `WAIT_TIMEOUT` *(non-error)* | mcp | — | `BB-C2` (`slow_screen.json`, `mcp`) | — (`{ "ok": false, "last_rev": N }`) |
 
-Route-level `BAD_REQUEST` input-validation errors are documented per-route outside the 27-code `ErrorCode` freeze.
+Route-level `BAD_REQUEST` input-validation errors are documented per-route outside the 28-code `ErrorCode` freeze.

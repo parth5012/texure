@@ -601,6 +601,7 @@ MCP server exposes **6 tools**: `device_tree`, `tap`, `type`, `keypress`, `scree
 | `ACTIVITY_NOT_FOUND` | bridge | 400 | intent could not resolve to any activity in target package | verify activity filter or URI scheme |
 | `NOTIFICATIONS_DISABLED` | bridge | 403 | app notification permission denied or disabled | grant POST_NOTIFICATIONS runtime permission |
 | `LAN_PERMISSION_DENIED` | bridge | 403 | `ACCESS_LOCAL_NETWORK` denied on API 37+ (HTTP refused except authenticated Companion loopback; API 33–36 `NEARBY_WIFI_DEVICES` denial is a non-fatal `MdnsDenied` mDNS warning and HTTP stays operational) | grant ACCESS_LOCAL_NETWORK (Android 17+) or NEARBY_WIFI_DEVICES (Android 13-16) in Settings, or use companion tunnel |
+| `APP_CRASHED` | mcp | — | the app crashed or ANR'd during the previous agent action (socket dropped) and `GET /last-crash` has a newer bundle | read the bundle (stack trace, last UI tree, recent logcat, failed requests), fix the cause, relaunch the app |
 
 **Non-error row (separate so lint's code sweep doesn't false-positive):** `WAIT_TIMEOUT` — `wait_for` expiry returns `{ "ok": false, "last_rev": N }` plus the re-plan hint, NOT the error envelope. Removed: `APP_BUSY` (was the draft alias of the single-flight refusal; `BUSY` is the one name).
 
