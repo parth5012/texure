@@ -81,11 +81,14 @@ class BridgeSessionReducer(initial: BridgeSession = BridgeSession.Idle()) {
     /**
      * An explicit agent re-fetch clears the latch. It keeps the epoch, so an
      * older in-flight completion is still refused (it can never resurrect).
+     * When [expectedEpoch] is given, a latch created after that epoch (a touch
+     * that landed while the tree was being read) is preserved.
      */
-    fun clearSteering() {
+    fun clearSteering(expectedEpoch: Long? = null) {
         while (true) {
             val cur = ref.get()
             if (cur !is BridgeSession.HumanSteering) return
+            if (expectedEpoch != null && cur.epoch != expectedEpoch) return
             if (ref.compareAndSet(cur, BridgeSession.Idle(cur.epoch))) return
         }
     }
