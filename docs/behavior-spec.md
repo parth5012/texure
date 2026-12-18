@@ -45,7 +45,7 @@ Legend: [S] decided in LLD grilling round 3, 2026-10-30.
 | Injection mechanism | BB-A2, BB-C1 | `Instrumentation.sendPointerSync` (own windows, non-main thread); `dispatchTouchEvent` replay is the documented fallback. See [spike doc](spike-injection.md). Bridge exposes which mechanism is compiled in at runtime via `device_tree` `verbose:true` metadata (parked for v1; discovery needed for test assertions). |
 | Keyboard | BB-A2, BB-C1, BB-C4 | `type` dispatches commit-able text into editable; `keypress` handles the enum `ENTER, BACK, DEL, TAB`. BACK is in-process (via `OnBackPressedDispatcher`/`Activity.dispatchKeyEvent`), not system-level. Main-thread execution only: if the main looper does not service BACK within 1 s, the action is aborted via a cancellation token without off-main fallback and refused with `INJECT_FAILED` (re-fetch tree, retry once). `rev` is not bumped on timeout or refusal. |
 | Screen on/lock [S] | BB-B6 | `SCREEN_OFF`/`DEVICE_LOCKED` refusals as in 1.2. |
-| Human wins [S] | BB-B7, BB-C3 | Synthetic injection events carry a marker deviceId injected at craft time. Any real digitizer touch observed during an active agent session: cancels in-flight injection, bumps rev, flips state to `HUMAN_STEERING`. A mutation arriving while steering: 409 `HUMAN_STEERING` + re-plan hint [E round 8]. The agent never auto-fights the human. |
+| Human wins [S] | BB-B7, BB-C3 | Synthetic injection events carry a marker deviceId injected at craft time. Any real digitizer touch observed during an active agent session: bumps rev, flips state to `HUMAN_STEERING`. State transitions are epoch CAS: a mutation that started before the touch cannot overwrite the latch at completion. A mutation arriving while steering: 409 `HUMAN_STEERING` + re-plan hint [E round 8]. Only an explicit agent `device_tree` clears the latch; background `wait_for`/inspector polls never do. The agent never auto-fights the human. |
 | Node checks [E round 8] | BB-A2, BB-B4, BB-E1 | `tap` on a non-clickable node ⇒ `NODE_NOT_CLICKABLE`; `type` into a non-editable node ⇒ `NODE_NOT_EDITABLE`; unknown `?subtree=<id>` on `/ui-tree` ⇒ `NODE_NOT_FOUND`. Injection failure after both methods ⇒ `INJECT_FAILED`. |
 
 ### 1.5 Screenshot (`/screenshot`)
@@ -132,7 +132,9 @@ Server daemon NEVER dies from tool errors; it dies only if the harness kills it.
    OFFLINE   -> (server dial succeeds)                   -> ONLINE(IDLE)
    ONLINE(IDLE) -> (mutation or screenshot or wait_for)   -> ONLINE(ACTIVE)
    ONLINE(ACTIVE) -> (human touch detected)               -> HUMAN_STEERING (rev++)
+   ONLINE(ACTIVE) -> (mutation completes after a touch)   -> HUMAN_STEERING (epoch CAS: no clobber)
    HUMAN_STEERING -> (agent re-fetch)                     -> ONLINE(IDLE)
+   HUMAN_STEERING -> (background wait_for/inspector poll) -> HUMAN_STEERING (unchanged)
    ANY        -> (screen off / locked)                    -> REFUSING (`SCREEN_OFF`/`DEVICE_LOCKED`)
    ANY        -> (app backgrounded)                       -> REFUSING_MUTATIONS (`APP_NOT_FOREGROUND`; reads still succeed but the refusal hint warns they may be stale)
    ANY        -> (60s no clients on bridge)               -> OFFLINE (service stops)

@@ -336,7 +336,11 @@ async fn serve_connection(
 
     // UI tree proxy
     if method == "GET" && path == "/ui-tree" {
-        match shared.bridge.get_ui_tree(None, None).await {
+        match shared
+            .bridge
+            .get_ui_tree_observed(None, None, "inspect")
+            .await
+        {
             Ok(tree) => {
                 let json = serde_json::to_vec(&tree).unwrap_or_default();
                 let resp = format!(
@@ -429,8 +433,14 @@ async fn handle_websocket<S: AsyncRead + AsyncWrite + Unpin>(
     let mut shutdown_rx = shared.shutdown.subscribe();
 
     // Push initial snapshot
-    let tree_res = shared.bridge.get_ui_tree(None, None).await;
-    let shot_res = shared.bridge.screenshot(Some(0.5)).await;
+    let tree_res = shared
+        .bridge
+        .get_ui_tree_observed(None, None, "inspect")
+        .await;
+    let shot_res = shared
+        .bridge
+        .screenshot_observed(Some(0.5), "inspect")
+        .await;
     if let (Ok(tree), Ok(shot)) = (tree_res, shot_res) {
         let b64 = BASE64.encode(&shot);
         let payload = serde_json::json!({
@@ -460,8 +470,8 @@ async fn handle_websocket<S: AsyncRead + AsyncWrite + Unpin>(
             } => {
                 match event {
                     Ok(_ev) => {
-                        let tree_res = shared.bridge.get_ui_tree(None, None).await;
-                        let shot_res = shared.bridge.screenshot(Some(0.5)).await;
+                        let tree_res = shared.bridge.get_ui_tree_observed(None, None, "inspect").await;
+                        let shot_res = shared.bridge.screenshot_observed(Some(0.5), "inspect").await;
                         if let (Ok(tree), Ok(shot)) = (tree_res, shot_res) {
                             let b64 = BASE64.encode(&shot);
                             let payload = serde_json::json!({
