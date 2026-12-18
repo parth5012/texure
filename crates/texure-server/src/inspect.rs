@@ -233,8 +233,11 @@ pub async fn run_inspect(
         })?;
 
     eprintln!("Connecting to target device at {}...", resolved.url);
-    let bridge =
-        BridgeClient::new(resolved.clone()).map_err(|e| std::io::Error::other(e.message))?;
+    // One stable owner for the inspector UI: Live Drive actions are agent
+    // mutations (they keep single-flight), while its reads are passive
+    // observers (Map 43).
+    let bridge = BridgeClient::with_client_id(resolved.clone(), Some("texure-inspector"))
+        .map_err(|e| std::io::Error::other(e.message))?;
     let supervisor = WsSupervisor::new(resolved);
     let supervisor_handle = supervisor.spawn();
 

@@ -143,7 +143,9 @@ class BridgeServer(
     ) : Window.Callback by cb {
         override fun dispatchTouchEvent(event: android.view.MotionEvent?): Boolean {
             if (event != null &&
+                event.actionMasked == android.view.MotionEvent.ACTION_DOWN &&
                 event.deviceId != com.texure.bridge.injection.DefaultInjectionAdapter.SYNTHETIC_DEVICE_ID &&
+                sessionReducer.current !is BridgeSession.HumanSteering &&
                 hasLiveSession()
             ) {
                 setHumanSteering()
