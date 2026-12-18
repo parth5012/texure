@@ -91,6 +91,9 @@ class BridgeServer(
     // Passive, non-consuming touch observer (Map 43): attached once a client
     // session exists; latches HUMAN_STEERING on real digitizer touches only.
     @Volatile private var observedWindow: java.lang.ref.WeakReference<Window>? = null
+    @Volatile private var installedCallback: java.lang.ref.WeakReference<SessionTouchCallback>? = null
+    @Volatile private var lastLatchDownTime: Long = -1L
+    @Volatile private var headerlessInFlight: Int = 0
     @Volatile private var stopped = false
     // WS writes are synchronous; never run them on the main thread from a
     // touch dispatch (a slow client would ANR the app).
@@ -145,10 +148,10 @@ class BridgeServer(
             if (stopped) return@post
             val window = activityProvider()?.window ?: return@post
             val current = window.callback ?: return@post
-            if (current is SessionTouchCallback &&
-                current.isOwnedBy(this) &&
-                observedWindow?.get() === window
-            ) {
+            // Our callback may sit under another wrapper (e.g. the recording
+            // observer). It still receives touches through delegation, so a
+            // second wrapper would double-latch. Only rebind when it is gone.
+            if (observedWindow?.get() === window && installedCallback?.get() != null) {
                 return@post
             }
             // Activity navigation: never leave our wrapper on the old window.
@@ -160,7 +163,9 @@ class BridgeServer(
                 }
             }
             val base = if (current is SessionTouchCallback) current.wrapped else current
-            window.callback = SessionTouchCallback(base)
+            val callback = SessionTouchCallback(base)
+            window.callback = callback
+            installedCallback = java.lang.ref.WeakReference(callback)
             observedWindow = java.lang.ref.WeakReference(window)
         }
     }
@@ -194,6 +199,9 @@ class BridgeServer(
                 event.deviceId != com.texure.bridge.injection.DefaultInjectionAdapter.SYNTHETIC_DEVICE_ID &&
                 hasLiveSession()
             ) {
+                // Two wrappers (restart, recording on top) must latch once.
+                if (event.downTime == lastLatchDownTime) return wrapped.dispatchTouchEvent(event)
+                lastLatchDownTime = event.downTime
                 val rev = latchHumanTouch()
                 try {
                     touchBroadcastExecutor.execute { broadcastTreeChanged(rev) }
@@ -392,10 +400,15 @@ class BridgeServer(
         // Map 43 (pre-locked, DECISIONS.md 2026-11-25 #6): passive Inspector
         // observation is lock-free so a human can watch during an agent run.
         // It never extends or acquires the single-flight lock.
+        var lockedHandle: String? = null
         if (!isInspectorObserverRead(session)) {
             val lockResponse = checkSingleFlightLock(clientHandle)
             if (lockResponse != null) {
                 return lockResponse
+            }
+            lockedHandle = clientHandle
+            if (clientHandle.contains('#')) {
+                noteHeaderlessAcquired()
             }
             ensureTouchObserver()
         }
@@ -431,6 +444,8 @@ class BridgeServer(
                     put("message", e.message ?: "Unknown server error")
                 })
             })
+        } finally {
+            lockedHandle?.let { releaseHeaderlessOwner(it) }
         }
     }
 
@@ -1361,6 +1376,25 @@ class BridgeServer(
             session.method == Method.GET &&
             session.uri == "/ui-tree" &&
             session.headers["x-texure-probe"] == "1"
+    }
+
+    @Synchronized
+    private fun noteHeaderlessAcquired() {
+        headerlessInFlight++
+    }
+
+    /**
+     * Headerless owners are identified per connection and cannot outlive their
+     * request: otherwise a one-shot HTTP client (curl) would 409 against itself
+     * on the next call for 60s. Identified clients keep the session lock.
+     */
+    @Synchronized
+    private fun releaseHeaderlessOwner(handle: String) {
+        if (!handle.contains('#')) return
+        if (headerlessInFlight > 0) headerlessInFlight--
+        if (headerlessInFlight == 0 && activeOwner == handle) {
+            activeOwner = null
+        }
     }
 
     @Synchronized
