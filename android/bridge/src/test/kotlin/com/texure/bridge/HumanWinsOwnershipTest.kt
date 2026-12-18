@@ -243,6 +243,48 @@ class HumanWinsOwnershipTest {
         assertEquals(200, secondCode)
     }
 
+    @Test
+    fun sameHeaderlessConnectionKeepsOneOwnerAcrossSequentialRequests() {
+        // One TCP connection, two sequential requests: the same headerless
+        // client must not 409 against itself (NanoHTTPD creates a new session
+        // object per request, so identity must key on the connection stream).
+        java.net.Socket("127.0.0.1", testPort).use { socket ->
+            socket.soTimeout = 5000
+            val out = socket.getOutputStream()
+            val reader = socket.getInputStream().bufferedReader()
+            repeat(2) { i ->
+                out.write(
+                    ("GET /ui-tree HTTP/1.1\r\nHost: 127.0.0.1:$testPort\r\n" +
+                        "Authorization: Bearer $testToken\r\n\r\n").toByteArray()
+                )
+                out.flush()
+                val (code, _) = readHttpResponse(reader)
+                assertEquals("request ${i + 1} on the same connection", 200, code)
+            }
+        }
+    }
+
+    private fun readHttpResponse(reader: java.io.BufferedReader): Pair<Int, String> {
+        val statusLine = reader.readLine() ?: error("connection closed before status line")
+        val code = statusLine.split(" ")[1].toInt()
+        var length = 0
+        while (true) {
+            val line = reader.readLine() ?: error("connection closed in headers")
+            if (line.isEmpty()) break
+            if (line.lowercase().startsWith("content-length:")) {
+                length = line.substringAfter(":").trim().toInt()
+            }
+        }
+        val buf = CharArray(length)
+        var read = 0
+        while (read < length) {
+            val n = reader.read(buf, read, length - read)
+            if (n < 0) break
+            read += n
+        }
+        return code to String(buf, 0, read)
+    }
+
     // --- helpers ---
 
     private fun dispatchTouch(deviceId: Int) {

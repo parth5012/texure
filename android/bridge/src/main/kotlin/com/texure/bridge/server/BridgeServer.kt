@@ -81,8 +81,11 @@ class BridgeServer(
     // Per-connection identity for headerless clients (Map 43): a bare
     // 127.0.0.1 would make every localhost client share one owner.
     private val connectionSeq = java.util.concurrent.atomic.AtomicLong(0)
+    // Keyed by the connection's input stream, not by IHTTPSession: NanoHTTPD
+    // allocates a new session object per request in its keep-alive loop, so a
+    // session key would be a per-request identity.
     private val connectionIds = java.util.Collections.synchronizedMap(
-        java.util.WeakHashMap<IHTTPSession, String>()
+        java.util.WeakHashMap<java.io.InputStream, String>()
     )
 
     // Passive, non-consuming touch observer (Map 43): attached once a client
@@ -1328,10 +1331,11 @@ class BridgeServer(
     /** Headerless clients get a stable identity per TCP connection (Map 43). */
     private fun connectionIdentity(session: IHTTPSession): String {
         val ip = session.remoteIpAddress?.trim()?.takeIf { it.isNotEmpty() } ?: "client"
+        val connectionKey = session.inputStream ?: return ip
         synchronized(connectionIds) {
-            connectionIds[session]?.let { return it }
+            connectionIds[connectionKey]?.let { return it }
             val id = "$ip#${connectionSeq.incrementAndGet()}"
-            connectionIds[session] = id
+            connectionIds[connectionKey] = id
             return id
         }
     }
