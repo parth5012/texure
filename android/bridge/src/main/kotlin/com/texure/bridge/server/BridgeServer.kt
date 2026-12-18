@@ -88,6 +88,12 @@ class BridgeServer(
     // Passive, non-consuming touch observer (Map 43): attached once a client
     // session exists; latches HUMAN_STEERING on real digitizer touches only.
     @Volatile private var observedWindow: java.lang.ref.WeakReference<Window>? = null
+    @Volatile private var stopped = false
+    // WS writes are synchronous; never run them on the main thread from a
+    // touch dispatch (a slow client would ANR the app).
+    private val touchBroadcastExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "texure-touch-broadcast").apply { isDaemon = true }
+    }
 
     val state: BridgeState get() = sessionReducer.current.state
 
@@ -100,9 +106,13 @@ class BridgeServer(
     }
 
     fun setHumanSteering() {
+        broadcastTreeChanged(latchHumanTouch())
+    }
+
+    /** Latches steering and bumps rev; returns the new rev. Cheap and safe on main. */
+    private fun latchHumanTouch(): Long {
         sessionReducer.onHumanTouch()
-        treeExtractor.bumpRev()
-        broadcastTreeChanged(treeExtractor.getRev())
+        return treeExtractor.bumpRev()
     }
 
     /** Starts a mutation; null means the human-wins latch refuses it (Map 43). */
@@ -129,6 +139,7 @@ class BridgeServer(
      */
     private fun ensureTouchObserver() {
         mainHandler.post {
+            if (stopped) return@post
             val window = activityProvider()?.window ?: return@post
             val current = window.callback ?: return@post
             if (current is SessionTouchCallback &&
@@ -155,9 +166,16 @@ class BridgeServer(
     private fun detachTouchObserver() {
         val window = observedWindow?.get() ?: return
         observedWindow = null
-        val current = window.callback
-        if (current is SessionTouchCallback && current.isOwnedBy(this)) {
-            window.callback = current.wrapped
+        val unwrap = {
+            val current = window.callback
+            if (current is SessionTouchCallback && current.isOwnedBy(this)) {
+                window.callback = current.wrapped
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            unwrap()
+        } else {
+            mainHandler.post(unwrap)
         }
     }
 
@@ -168,11 +186,17 @@ class BridgeServer(
 
         override fun dispatchTouchEvent(event: android.view.MotionEvent?): Boolean {
             if (event != null &&
+                !stopped &&
                 event.actionMasked == android.view.MotionEvent.ACTION_DOWN &&
                 event.deviceId != com.texure.bridge.injection.DefaultInjectionAdapter.SYNTHETIC_DEVICE_ID &&
                 hasLiveSession()
             ) {
-                setHumanSteering()
+                val rev = latchHumanTouch()
+                try {
+                    touchBroadcastExecutor.execute { broadcastTreeChanged(rev) }
+                } catch (_: java.util.concurrent.RejectedExecutionException) {
+                    // Server stopped between the latch and the post.
+                }
             }
             return wrapped.dispatchTouchEvent(event)
         }
@@ -1483,7 +1507,9 @@ class BridgeServer(
     }
 
     fun stop(preserveRecording: Boolean) {
+        stopped = true
         detachTouchObserver()
+        touchBroadcastExecutor.shutdownNow()
         try { logcatReader.stop() } catch (_: Exception) {}
         if (!preserveRecording) {
             try { recordingController.stop() } catch (_: Exception) {}

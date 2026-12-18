@@ -337,7 +337,7 @@ pub fn get_all_tests() -> Vec<TestDef> {
             write_first: false,
         },
         TestDef {
-            id: "BB-B8".to_string(),
+            id: "BB-B18".to_string(),
             name: "Single-flight owner isolation: distinct localhost clients without a client-id header".to_string(),
             scenario_file: "owner_isolation.json".to_string(),
             target: "http-fake".to_string(),
