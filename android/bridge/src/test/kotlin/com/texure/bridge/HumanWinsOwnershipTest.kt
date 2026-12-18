@@ -203,20 +203,39 @@ class HumanWinsOwnershipTest {
     // --- (d) distinct local clients must not share one owner ---
 
     @Test
-    fun distinctLocalConnectionsGetBusyWithoutClientIdHeader() {
-        // First headerless client owns the lock.
+    fun sequentialHeaderlessConnectionsDoNotBusyThemselves() {
+        // A headerless client is identified per connection, but its ownership is
+        // released when the request ends: a one-shot HTTP client (curl) must not
+        // 409 against itself on the next call.
         val (firstCode, _) = sendRequest("GET", "/ui-tree", closeConnection = true, clientId = null)
         assertEquals(200, firstCode)
 
-        // A second headerless local client is a different owner, not 127.0.0.1.
-        val (secondCode, secondBody) =
-            sendRequest("GET", "/ui-tree", closeConnection = true, clientId = null)
-        assertEquals(409, secondCode)
-        val error = JSONObject(secondBody).getJSONObject("error")
-        assertEquals(BridgeError.BUSY.name, error.getString("code"))
-        assertTrue(
-            "BUSY must name the owner: $error",
-            error.getString("message").contains("held by")
+        val (secondCode, _) = sendRequest("GET", "/ui-tree", closeConnection = true, clientId = null)
+        assertEquals(200, secondCode)
+    }
+
+    @Test
+    fun touchWhileRecordingActiveBumpsRevExactlyOnce() {
+        // The recording observer wraps our touch callback; a second touch
+        // wrapper would latch steering twice and bump rev twice per gesture.
+        sendRequest("GET", "/ui-tree")
+        val (recCode, _) = sendRequest("POST", "/recording/start")
+        assertEquals(200, recCode)
+        // A request while the recording wrapper is on top must not nest a
+        // second touch wrapper.
+        sendRequest("GET", "/ui-tree")
+
+        val observer = mapOf("X-Texure-Observer" to "inspect")
+        val (_, beforeBody) = sendRequest("GET", "/ui-tree", headers = observer)
+        val revBefore = JSONObject(beforeBody).getLong("rev")
+
+        dispatchTouch(deviceId = 0)
+
+        val (_, afterBody) = sendRequest("GET", "/ui-tree", headers = observer)
+        assertEquals(
+            "one physical gesture must bump rev once",
+            revBefore + 1,
+            JSONObject(afterBody).getLong("rev")
         )
     }
 
