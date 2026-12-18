@@ -337,6 +337,14 @@ pub fn get_all_tests() -> Vec<TestDef> {
             write_first: false,
         },
         TestDef {
+            id: "BB-B8".to_string(),
+            name: "Single-flight owner isolation: distinct localhost clients without a client-id header".to_string(),
+            scenario_file: "owner_isolation.json".to_string(),
+            target: "http-fake".to_string(),
+            is_device: false,
+            write_first: true,
+        },
+        TestDef {
             id: "BB-B9".to_string(),
             name: "Lock release on disconnect and idle timeout".to_string(),
             scenario_file: "lock_release.json".to_string(),
