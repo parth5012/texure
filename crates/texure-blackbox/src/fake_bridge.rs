@@ -494,10 +494,13 @@ async fn handle_connection(
         .unwrap_or_else(|| client_addr.to_string());
 
     // Map 43 parity: passive inspector observation is lock-free (never
-    // acquires, never 409) exactly like BridgeServer.isInspectorObserverRead.
-    let is_observer = headers
-        .get("x-texure-observer")
-        .is_some_and(|v| v.trim().eq_ignore_ascii_case("inspect"));
+    // acquires, never 409) exactly like BridgeServer.isInspectorObserverRead:
+    // GET /ui-tree or GET /screenshot with X-Texure-Observer: inspect only.
+    let is_observer = method == "GET"
+        && (path == "/ui-tree" || path == "/screenshot")
+        && headers
+            .get("x-texure-observer")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("inspect"));
     let identity = RequestIdentity {
         auth_header: &auth_header,
         client_ip: &client_ip,

@@ -87,7 +87,7 @@ class BridgeServer(
 
     // Passive, non-consuming touch observer (Map 43): attached once a client
     // session exists; latches HUMAN_STEERING on real digitizer touches only.
-    @Volatile private var touchObserverInstalled = false
+    @Volatile private var observedWindow: java.lang.ref.WeakReference<Window>? = null
 
     val state: BridgeState get() = sessionReducer.current.state
 
@@ -119,38 +119,54 @@ class BridgeServer(
     }
 
     /**
-     * Attaches the passive touch observer once, on the main thread. It wraps
-     * (never replaces the behavior of) the current Window.Callback, so touches
-     * are observed without being consumed (BB-B13: zero interception).
+     * Attaches the passive touch observer on the main thread. It wraps (never
+     * replaces the behavior of) the current Window.Callback, so touches are
+     * observed without being consumed (BB-B13: zero interception).
+     *
+     * Re-checked on every request: the active Activity (and therefore its
+     * Window) can change, and a restarted server must not inherit a stopped
+     * server's callback.
      */
     private fun ensureTouchObserver() {
-        if (touchObserverInstalled) return
         mainHandler.post {
-            if (touchObserverInstalled) return@post
             val window = activityProvider()?.window ?: return@post
             val current = window.callback ?: return@post
-            if (current is SessionTouchCallback) {
-                touchObserverInstalled = true
+            if (current is SessionTouchCallback &&
+                current.isOwnedBy(this) &&
+                observedWindow?.get() === window
+            ) {
                 return@post
             }
-            window.callback = SessionTouchCallback(current)
-            touchObserverInstalled = true
+            val base = if (current is SessionTouchCallback) current.wrapped else current
+            window.callback = SessionTouchCallback(base)
+            observedWindow = java.lang.ref.WeakReference(window)
+        }
+    }
+
+    /** Removes our wrapper from the window it was installed on, if still there. */
+    private fun detachTouchObserver() {
+        val window = observedWindow?.get() ?: return
+        observedWindow = null
+        val current = window.callback
+        if (current is SessionTouchCallback && current.isOwnedBy(this)) {
+            window.callback = current.wrapped
         }
     }
 
     private inner class SessionTouchCallback(
-        private val cb: Window.Callback
-    ) : Window.Callback by cb {
+        val wrapped: Window.Callback
+    ) : Window.Callback by wrapped {
+        fun isOwnedBy(server: BridgeServer): Boolean = this@BridgeServer === server
+
         override fun dispatchTouchEvent(event: android.view.MotionEvent?): Boolean {
             if (event != null &&
                 event.actionMasked == android.view.MotionEvent.ACTION_DOWN &&
                 event.deviceId != com.texure.bridge.injection.DefaultInjectionAdapter.SYNTHETIC_DEVICE_ID &&
-                sessionReducer.current !is BridgeSession.HumanSteering &&
                 hasLiveSession()
             ) {
                 setHumanSteering()
             }
-            return cb.dispatchTouchEvent(event)
+            return wrapped.dispatchTouchEvent(event)
         }
     }
 
@@ -833,6 +849,7 @@ class BridgeServer(
         val subtreeId = params["subtree"]
         val maxDepth = params["max_depth"]?.toIntOrNull() ?: BridgeTreeExtractor.DEFAULT_MAX_DEPTH
 
+        val readEpoch = sessionReducer.current.epoch
         val extracted = worker.extractTreeOnMain(subtreeId, maxDepth)
         if (extracted.subtreeNotFound) {
             return jsonResponse(Response.Status.BAD_REQUEST, BridgeError.NODE_NOT_FOUND.toJson())
@@ -848,8 +865,9 @@ class BridgeServer(
 
         if (isExplicitAgentRead(session)) {
             // Map 43: only an explicit agent re-fetch clears the human-wins
-            // latch. Background wait_for / inspector polls keep it.
-            sessionReducer.clearSteering()
+            // latch. Background wait_for / inspector polls keep it. The clear
+            // is epoch-scoped: a touch that landed during extraction survives.
+            sessionReducer.clearSteering(readEpoch)
         }
 
         return jsonResponse(Response.Status.OK, json)
@@ -1457,6 +1475,7 @@ class BridgeServer(
     }
 
     fun stop(preserveRecording: Boolean) {
+        detachTouchObserver()
         try { logcatReader.stop() } catch (_: Exception) {}
         if (!preserveRecording) {
             try { recordingController.stop() } catch (_: Exception) {}

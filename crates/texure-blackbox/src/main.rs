@@ -1166,7 +1166,8 @@ async fn run_record(
         }
     };
 
-    let client = client_http::HttpBridgeClient::new(url.to_string(), Some(token));
+    let client = client_http::HttpBridgeClient::new(url.to_string(), Some(token))
+        .with_client_id("texure-blackbox-record");
 
     if let Err(e) = client.recording_start().await {
         eprintln!("record: start failed: {e}");
@@ -1284,6 +1285,7 @@ async fn run_replay(
             let _ = &mut server;
             fake_server = Some(server);
             client_http::HttpBridgeClient::new(base, Some("test-token".to_string()))
+                .with_client_id("texure-blackbox-replay")
         }
         "http" => {
             let token = match token {
@@ -1294,6 +1296,7 @@ async fn run_replay(
                 }
             };
             client_http::HttpBridgeClient::new(url.to_string(), Some(token))
+                .with_client_id("texure-blackbox-replay")
         }
         other => {
             eprintln!("replay: unsupported --target '{other}' (http | mcp-fake)");

@@ -40,6 +40,11 @@ pub struct GatewayPayload {
     pub args: Option<Value>,
     #[serde(default)]
     pub verify_at_execute: Option<bool>,
+    /// Passive-observation label (`wait_for`, `inspect`). Forwarded to the
+    /// bridge as `X-Texure-Observer` on GET reads so it can keep the
+    /// HUMAN_STEERING latch (Map 43).
+    #[serde(default)]
+    pub observer: Option<String>,
 }
 
 fn default_rpc_type() -> String {
@@ -228,7 +233,12 @@ impl ProxyRouter {
             let seq = req.seq.unwrap_or(0);
 
             let result = self
-                .dispatch_tool_call(rpc, args, req.client_id.as_deref())
+                .dispatch_tool_call(
+                    rpc,
+                    args,
+                    req.client_id.as_deref(),
+                    payload.observer.as_deref(),
+                )
                 .await;
             let reply = match result {
                 Ok(val) => json!({
@@ -252,7 +262,7 @@ impl ProxyRouter {
             let params = req.params.clone().unwrap_or_else(|| json!({}));
 
             let result = self
-                .dispatch_tool_call(method, params, req.client_id.as_deref())
+                .dispatch_tool_call(method, params, req.client_id.as_deref(), None)
                 .await;
             let reply = match result {
                 Ok(val) => json!({
@@ -303,6 +313,7 @@ impl ProxyRouter {
         rpc: &str,
         args: Value,
         client_id: Option<&str>,
+        observer: Option<&str>,
     ) -> Result<Value, Value> {
         if rpc == "device_state" || rpc == "/device_state" {
             return match self.probe_target_status().await {
@@ -373,6 +384,9 @@ impl ProxyRouter {
         request_builder = request_builder.header("X-Texure-Transport", "companion-tunnel");
         if let Some(cid) = client_id.filter(|id| !id.trim().is_empty()) {
             request_builder = request_builder.header("X-Texure-Client-Id", cid);
+        }
+        if let Some(obs) = observer.filter(|o| !o.trim().is_empty()) {
+            request_builder = request_builder.header("X-Texure-Observer", obs);
         }
 
         if let Some(ref token) = self.auth_token {
@@ -475,8 +489,15 @@ mod tests {
                     let service = service_fn(|req: Request<hyper::body::Incoming>| async move {
                         let path = req.uri().path();
                         if path == "/ui-tree" {
+                            let observer_seen = req
+                                .headers()
+                                .get("x-texure-observer")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_string();
                             let body = json!({
                                 "rev": 8,
+                                "observer_seen": observer_seen,
                                 "nodes": [{ "id": 1, "text": "Home" }]
                             });
                             Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(
@@ -528,6 +549,26 @@ mod tests {
         assert_eq!(tree_val["seq"], 101);
         assert_eq!(tree_val["payload"]["rev"], 8);
         assert_eq!(tree_val["payload"]["nodes"][0]["text"], "Home");
+        assert_eq!(tree_val["payload"]["observer_seen"], "");
+
+        // 1b. An observer-labelled read forwards X-Texure-Observer (Map 43):
+        // background wait_for polls must be distinguishable at the bridge.
+        let observed_req = json!({
+            "v": 1,
+            "seq": 111,
+            "payload": {
+                "type": "rpc",
+                "rpc": "device_tree",
+                "args": {},
+                "observer": "wait_for"
+            }
+        });
+        let observed_res = proxy
+            .handle_message(&observed_req.to_string())
+            .await
+            .expect("response");
+        let observed_val: Value = serde_json::from_str(&observed_res).unwrap();
+        assert_eq!(observed_val["payload"]["observer_seen"], "wait_for");
 
         // 2. Gateway envelope POST tap
         let tap_req = json!({
