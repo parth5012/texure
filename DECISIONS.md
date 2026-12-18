@@ -640,6 +640,7 @@ Full LLD for Gradle plugin: [docs/lld-plugin.md](docs/lld-plugin.md).
 1. **`BridgeSession` = sealed reducer with a monotonic `steerEpoch`.** States: `Idle | Active(owner, epoch) | HumanSteering(epoch, since)`. Every state write is a compare-and-set on the epoch: a mutation that started at epoch `E` may write `Idle` at completion only while the epoch is still `E`. A human touch bumps the epoch and moves to `HumanSteering`, so late completions cannot overwrite it.
    - **In-flight caller keeps its real result** (`ok` or its own error), because the action already ran; the *next* mutation receives `409 HUMAN_STEERING`.
    - Epoch and state are in-memory and reset to `Idle` on bridge service restart (no persistence).
+   - **Implementation note (council R1/R2):** `Active` also carries a unique per-mutation token and completion matches that token. This subsumes the epoch CAS: overlapping same-owner mutations cannot clobber each other, and a stale `Active` from an owner replaced by the single-flight timeout is replaceable.
    - *Why:* today `BridgeServer.kt` writes `IDLE` unconditionally after tap/type/keypress/back, which erases `HUMAN_STEERING` (guardrail 9: human always wins).
    - *Alternatives rejected:* returning `409` from the completed call (hides an action that actually ran); keeping unconditional `IDLE` (loses the latch); persisting the epoch across restarts (a stale latch after restart blocks agents for no reason).
 

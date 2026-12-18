@@ -122,7 +122,7 @@ Server daemon NEVER dies from tool errors; it dies only if the harness kills it.
 | Behavior | Test ID | Spec |
 |---|---|---|
 | Single-flight lock | BB-B8, BB-B18 | First MCP client session that acquires becomes owner. Second concurrent session gets `BUSY` + owner identity (client id/connection handle). |
-| Release | BB-B9 | Released on client disconnect, or 60s idle with no tool calls and no active WS session. |
+| Release | BB-B9 | Identified owners: 60s idle with no tool calls (the bridge has no disconnect hook). Headerless per-connection owners: released when their request ends. |
 | Rationale | BB-B8 | Debug tool, one dev, one bridge. Two drivers drops finger precision; do not build races. |
 
 ## 3. Shared state machine (both sides agree)

@@ -322,7 +322,7 @@ pub fn get_all_tests() -> Vec<TestDef> {
         },
         TestDef {
             id: "BB-B7".to_string(),
-            name: "human_win digitizer touch cancels injection".to_string(),
+            name: "human_win digitizer touch latches HUMAN_STEERING".to_string(),
             scenario_file: "human_win.json".to_string(),
             target: "device".to_string(),
             is_device: true,
