@@ -2462,12 +2462,30 @@ async fn run_http_fake_test(_test: &TestDef, scenario: &Scenario, root_dir: &Pat
         Some("test-token".to_string())
     };
 
-    let client = HttpBridgeClient::new(base_url, token);
+    let client = HttpBridgeClient::new(base_url.clone(), token.clone());
+    let mut clients: HashMap<String, HttpBridgeClient> = HashMap::new();
+    clients.insert("default".to_string(), client);
     let mut context: HashMap<String, Value> = HashMap::new();
     let mut last_response = json!({});
 
     for (idx, step) in scenario.steps.iter().enumerate() {
         let offset_ms = start_time.elapsed().as_millis() as u64;
+        // A step may name a `client` to act as a separate MCP client. Each key
+        // gets its own reqwest pool, so connections (and source ports) differ
+        // even on localhost: the owner-identity fallback must tell them apart.
+        let client_key = step
+            .args
+            .get("client")
+            .and_then(|c| c.as_str())
+            .unwrap_or("default")
+            .to_string();
+        if !clients.contains_key(&client_key) {
+            clients.insert(
+                client_key.clone(),
+                HttpBridgeClient::new(base_url.clone(), token.clone()),
+            );
+        }
+        let client = clients.get(&client_key).expect("client inserted above");
         match step.action.as_str() {
             "device_tree" => {
                 let max_depth = step
