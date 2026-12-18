@@ -137,6 +137,14 @@ class BridgeServer(
             ) {
                 return@post
             }
+            // Activity navigation: never leave our wrapper on the old window.
+            val previous = observedWindow?.get()
+            if (previous != null && previous !== window) {
+                val prevCallback = previous.callback
+                if (prevCallback is SessionTouchCallback && prevCallback.isOwnedBy(this)) {
+                    previous.callback = prevCallback.wrapped
+                }
+            }
             val base = if (current is SessionTouchCallback) current.wrapped else current
             window.callback = SessionTouchCallback(base)
             observedWindow = java.lang.ref.WeakReference(window)

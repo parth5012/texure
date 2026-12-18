@@ -1,14 +1,16 @@
 package com.texure.bridge.server
 
 import com.texure.bridge.model.BridgeState
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Execution state of the bridge as one immutable value (Map 43 / #232).
  *
- * Every transition is a compare-and-set on a monotonic [epoch]. A human touch
- * bumps the epoch and latches [HumanSteering]; a mutation that started at an
- * older epoch can no longer write [Idle] when it completes. This is the
+ * Every transition is a compare-and-set: completions are matched by a unique
+ * per-mutation [BridgeSession.Active.token], and a human touch bumps the
+ * monotonic [epoch] and latches [HumanSteering]. A mutation that started
+ * earlier can therefore never write [Idle] over a newer state. This is the
  * "human wins" law made non-clobberable (docs/guardrails.md G9,
  * docs/behavior-spec.md §1.4).
  */
@@ -17,7 +19,11 @@ sealed class BridgeSession {
 
     data class Idle(override val epoch: Long = 0L) : BridgeSession()
 
-    data class Active(override val epoch: Long, val owner: String) : BridgeSession()
+    data class Active(
+        override val epoch: Long,
+        val owner: String,
+        val token: Long
+    ) : BridgeSession()
 
     data class HumanSteering(override val epoch: Long, val since: Long = 0L) : BridgeSession()
 
@@ -31,41 +37,39 @@ sealed class BridgeSession {
 
 /**
  * Thread-safe reducer over [BridgeSession]. Pure state logic, no Android
- * dependencies, so the epoch rules are unit-testable in isolation.
+ * dependencies, so the epoch/token rules are unit-testable in isolation.
  */
 class BridgeSessionReducer(initial: BridgeSession = BridgeSession.Idle()) {
     private val ref = AtomicReference(initial)
+    private val mutationSeq = AtomicLong(0)
 
     val current: BridgeSession get() = ref.get()
 
     /**
-     * Starts an agent mutation and returns its epoch token, or null when the
-     * mutation must be refused (steering latched, or another owner active).
+     * Starts an agent mutation and returns its unique token, or null when the
+     * human-wins latch refuses it. A stale [BridgeSession.Active] (e.g. after
+     * the single-flight lock timed out and a new owner took over) is replaced:
+     * the lock, not the reducer, is the single-flight authority.
      */
     fun beginMutation(owner: String): Long? {
         while (true) {
-            when (val cur = ref.get()) {
-                is BridgeSession.HumanSteering -> return null
-                is BridgeSession.Active -> return if (cur.owner == owner) cur.epoch else null
-                is BridgeSession.Idle -> {
-                    if (ref.compareAndSet(cur, BridgeSession.Active(cur.epoch, owner))) {
-                        return cur.epoch
-                    }
-                }
-            }
+            val cur = ref.get()
+            if (cur is BridgeSession.HumanSteering) return null
+            val next = BridgeSession.Active(cur.epoch, owner, mutationSeq.incrementAndGet())
+            if (ref.compareAndSet(cur, next)) return next.token
         }
     }
 
     /**
-     * Completes a mutation started at [token]. The write to [BridgeSession.Idle]
-     * only happens when the epoch is unchanged: a human touch during the
-     * mutation wins and the latch is preserved.
+     * Completes the mutation that owns [token]. The write to
+     * [BridgeSession.Idle] only happens when that exact mutation is still the
+     * current one: a human touch (or a newer mutation) wins and is preserved.
      */
     fun completeMutation(token: Long) {
         while (true) {
             val cur = ref.get()
-            if (cur.epoch != token || cur !is BridgeSession.Active) return
-            if (ref.compareAndSet(cur, BridgeSession.Idle(token))) return
+            if (cur !is BridgeSession.Active || cur.token != token) return
+            if (ref.compareAndSet(cur, BridgeSession.Idle(cur.epoch))) return
         }
     }
 
