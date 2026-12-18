@@ -33,7 +33,7 @@ pub async fn execute_wait_for(
     let mut ws_rx = ws.subscribe();
 
     // 1. Initial snapshot check
-    let initial_tree = bridge.get_ui_tree(None, None).await?;
+    let initial_tree = bridge.get_ui_tree_observed(None, None, "wait_for").await?;
     if evaluate_condition(&initial_tree, params.where_, &params.value) {
         let ok_payload = serde_json::json!({
             "ok": true,
@@ -61,7 +61,7 @@ pub async fn execute_wait_for(
                 msg = ws_rx.recv() => {
                     match msg {
                         Ok(_event) => {
-                            match bridge.get_ui_tree(None, None).await {
+                            match bridge.get_ui_tree_observed(None, None, "wait_for").await {
                                 Ok(tree) => {
                                     last_rev = tree.rev;
                                     if evaluate_condition(&tree, params.where_, &params.value) {
@@ -87,7 +87,7 @@ pub async fn execute_wait_for(
             let poll_delay = Duration::from_millis(500).min(remaining);
             tokio::time::sleep(poll_delay).await;
 
-            match bridge.get_ui_tree(None, None).await {
+            match bridge.get_ui_tree_observed(None, None, "wait_for").await {
                 Ok(tree) => {
                     last_rev = tree.rev;
                     if evaluate_condition(&tree, params.where_, &params.value) {
@@ -104,7 +104,10 @@ pub async fn execute_wait_for(
     }
 
     // 3. Deadline reached: fetch one final snapshot and return non-error timeout payload
-    let final_tree = bridge.get_ui_tree(None, None).await.ok();
+    let final_tree = bridge
+        .get_ui_tree_observed(None, None, "wait_for")
+        .await
+        .ok();
     if let Some(ref tree) = final_tree {
         last_rev = tree.rev;
     }

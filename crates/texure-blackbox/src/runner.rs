@@ -2462,7 +2462,10 @@ async fn run_http_fake_test(_test: &TestDef, scenario: &Scenario, root_dir: &Pat
         Some("test-token".to_string())
     };
 
-    let client = HttpBridgeClient::new(base_url.clone(), token.clone());
+    // One MCP client owns the lock across steps. Named `client` steps below
+    // stay headerless so the owner-identity fallback is what gets exercised.
+    let client = HttpBridgeClient::new(base_url.clone(), token.clone())
+        .with_client_id("blackbox-http-client");
     let mut clients: HashMap<String, HttpBridgeClient> = HashMap::new();
     clients.insert("default".to_string(), client);
     let mut context: HashMap<String, Value> = HashMap::new();
