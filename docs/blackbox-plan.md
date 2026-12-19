@@ -51,7 +51,7 @@ Test IDs: `BB-<group><n>`. Every row from behavior-spec is covered or explicitly
 | B4 | Stale rev tap → `NODE_OUTDATED` (reproduce `stale_screen` timing) | http, FAKE retry |
 | B5 | Backgrounded app mutations → `APP_NOT_FOREGROUND` + launch hint (reads still allowed, hint warns) | device |
 | B6 | Screen off → `SCREEN_OFF`; device locked → `DEVICE_LOCKED` | device |
-| B7 | `human_win`: real digitizer touch during active session cancels injection, rev bumps, state observable, agent re-fetch advised | device |
+| B7 | `human_win`: real digitizer touch during active session latches `HUMAN_STEERING`, rev bumps, state observable, in-flight completion cannot overwrite it, agent re-fetch advised | device |
 | B8 | Single-flight: second MCP session gets `BUSY` + owner identity | mcp |
 | B9 | Lock release on disconnect and on 60s idle (test-mode timer via `TEXURE_TEST_*` env scaling — a documented affordance, not an impl change) | mcp |
 | B10 | `verbose:true` returns full JSON error; default returns one-liner | mcp, http |

@@ -509,6 +509,15 @@ async fn handle_connection(
     let (status, resp_headers, resp_body) =
         route_request(method, path, query_str, identity, &final_body, &state).await;
 
+    // Map 43 parity with BridgeServer: a headerless owner is released when
+    // its request ends (identified clients keep the session lock).
+    if !headers.contains_key("x-texure-client-id") && !is_observer {
+        let mut owner = state.active_owner.lock().await;
+        if owner.as_deref() == Some(client_ip.as_str()) {
+            *owner = None;
+        }
+    }
+
     let mut response = format!(
         "HTTP/1.1 {}\r\nConnection: close\r\nContent-Length: {}\r\n",
         status,

@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "name": "headerless_owner_release",
+  "kind": "scenario",
+  "description": "A headerless per-connection owner is released when its request ends: a second sequential localhost client is not refused",
+  "steps": [
+    {
+      "action": "device_tree",
+      "args": {
+        "client": "a"
+      },
+      "expect": {
+        "rev": "> 0"
+      }
+    },
+    {
+      "action": "device_tree",
+      "args": {
+        "client": "b"
+      },
+      "expect": {
+        "rev": "> 0"
+      }
+    }
+  ],
+  "assertions": []
+}
