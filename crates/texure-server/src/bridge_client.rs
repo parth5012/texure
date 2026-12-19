@@ -1,5 +1,9 @@
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use reqwest::Client;
+
+/// Marks passive observation requests (Map 43): the bridge keeps the
+/// HUMAN_STEERING latch and does not acquire or extend the single-flight lock.
+pub const OBSERVER_HEADER: &str = "x-texure-observer";
 use std::time::Duration;
 use texure_contract::bridge::{BridgeSuccessResponse, KeyPressRequest, TapRequest, TypeRequest};
 use texure_contract::config::ResolvedDeviceConfig;
@@ -135,12 +139,36 @@ impl BridgeClient {
         max_depth: Option<u32>,
         subtree: Option<&str>,
     ) -> Result<UiTree, BridgeCallError> {
+        self.get_ui_tree_inner(max_depth, subtree, None).await
+    }
+
+    /// Passive observation (Map 43): tagged so the bridge keeps the
+    /// HUMAN_STEERING latch and never extends the single-flight lock.
+    pub async fn get_ui_tree_observed(
+        &self,
+        max_depth: Option<u32>,
+        subtree: Option<&str>,
+        observer: &str,
+    ) -> Result<UiTree, BridgeCallError> {
+        self.get_ui_tree_inner(max_depth, subtree, Some(observer))
+            .await
+    }
+
+    async fn get_ui_tree_inner(
+        &self,
+        max_depth: Option<u32>,
+        subtree: Option<&str>,
+        observer: Option<&str>,
+    ) -> Result<UiTree, BridgeCallError> {
         let mut req = self.client.get(self.url("/ui-tree"));
         if let Some(depth) = max_depth {
             req = req.query(&[("max_depth", depth.to_string())]);
         }
         if let Some(sub) = subtree {
             req = req.query(&[("subtree", sub)]);
+        }
+        if let Some(obs) = observer {
+            req = req.header(OBSERVER_HEADER, obs);
         }
 
         let resp = req.send().await.map_err(|e| self.map_reqwest_error(e))?;
@@ -230,6 +258,23 @@ impl BridgeClient {
     }
 
     pub async fn screenshot(&self, scale: Option<f64>) -> Result<Vec<u8>, BridgeCallError> {
+        self.screenshot_inner(scale, None).await
+    }
+
+    /// Passive observation (Map 43), same rules as [Self::get_ui_tree_observed].
+    pub async fn screenshot_observed(
+        &self,
+        scale: Option<f64>,
+        observer: &str,
+    ) -> Result<Vec<u8>, BridgeCallError> {
+        self.screenshot_inner(scale, Some(observer)).await
+    }
+
+    async fn screenshot_inner(
+        &self,
+        scale: Option<f64>,
+        observer: Option<&str>,
+    ) -> Result<Vec<u8>, BridgeCallError> {
         let scale_enum = match scale {
             Some(s) if (s - 0.25).abs() < 0.01 => ScreenshotScale::Quarter,
             Some(s) if (s - 1.0).abs() < 0.01 => ScreenshotScale::Full,
@@ -241,12 +286,11 @@ impl BridgeClient {
             self.config.normalized_url(),
             scale_enum.query_param()
         );
-        let resp = self
-            .client
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| self.map_reqwest_error(e))?;
+        let mut req = self.client.get(&url);
+        if let Some(obs) = observer {
+            req = req.header(OBSERVER_HEADER, obs);
+        }
+        let resp = req.send().await.map_err(|e| self.map_reqwest_error(e))?;
 
         if !resp.status().is_success() {
             return Err(self.map_http_error(resp).await);

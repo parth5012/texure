@@ -2,7 +2,7 @@
   "schema_version": 1,
   "name": "steer_flow",
   "kind": "scenario",
-  "description": "Human touch mid-flow yields steering signal and agent completes after re-fetch",
+  "description": "Human touch mid-flow yields steering signal; an explicit agent device_tree re-fetch clears it (Map 43 frozen decision)",
   "tags": ["device"],
   "steps": [
     {
@@ -14,6 +14,11 @@
       "action": "tap",
       "args": { "node": 1, "rev": "$tree.rev" },
       "expect": { "ok": true }
+    },
+    {
+      "action": "device_tree",
+      "args": {},
+      "expect": { "rev": "> 0" }
     }
   ],
   "assertions": [

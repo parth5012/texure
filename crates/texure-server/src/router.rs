@@ -303,8 +303,15 @@ impl TunnelRouter {
     }
 
     /// Fetch one tree snapshot over the tunnel for `wait_for` polling.
+    /// The observer label travels in the envelope so the companion can
+    /// forward it as `X-Texure-Observer`; the bridge then keeps the
+    /// HUMAN_STEERING latch (Map 43) on this background poll.
     async fn fetch_tree(&self, verbose: bool) -> Result<UiTree, RouteError> {
-        let envelope = self.envelope("device_tree", json!({}), false);
+        let mut envelope_val: Value =
+            serde_json::from_str(&self.envelope("device_tree", json!({}), false))
+                .unwrap_or_else(|_| json!({}));
+        envelope_val["payload"]["observer"] = json!("wait_for");
+        let envelope = envelope_val.to_string();
         let reply = self
             .request(&envelope)
             .await

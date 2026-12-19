@@ -484,23 +484,39 @@ async fn handle_connection(
     };
 
     let auth_header = headers.get("authorization").cloned().unwrap_or_default();
+    // Map 43 parity with BridgeServer: headerless clients are identified per
+    // connection (address + source port), never as one shared 127.0.0.1 owner.
     let client_ip = headers
         .get("x-texure-client-id")
         .filter(|id| !id.trim().is_empty())
         .or_else(|| headers.get("remote-addr"))
         .cloned()
-        .unwrap_or_else(|| client_addr.ip().to_string());
+        .unwrap_or_else(|| client_addr.to_string());
 
-    let (status, resp_headers, resp_body) = route_request(
-        method,
-        path,
-        query_str,
-        &auth_header,
-        &client_ip,
-        &final_body,
-        &state,
-    )
-    .await;
+    // Map 43 parity: passive inspector observation is lock-free (never
+    // acquires, never 409) exactly like BridgeServer.isInspectorObserverRead:
+    // GET /ui-tree or GET /screenshot with X-Texure-Observer: inspect only.
+    let is_observer = method == "GET"
+        && (path == "/ui-tree" || path == "/screenshot")
+        && headers
+            .get("x-texure-observer")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("inspect"));
+    let identity = RequestIdentity {
+        auth_header: &auth_header,
+        client_ip: &client_ip,
+        is_observer,
+    };
+    let (status, resp_headers, resp_body) =
+        route_request(method, path, query_str, identity, &final_body, &state).await;
+
+    // Map 43 parity with BridgeServer: a headerless owner is released when
+    // its request ends (identified clients keep the session lock).
+    if !headers.contains_key("x-texure-client-id") && !is_observer {
+        let mut owner = state.active_owner.lock().await;
+        if owner.as_deref() == Some(client_ip.as_str()) {
+            *owner = None;
+        }
+    }
 
     let mut response = format!(
         "HTTP/1.1 {}\r\nConnection: close\r\nContent-Length: {}\r\n",
@@ -733,15 +749,25 @@ fn fnv1a_64_hex(ancestor: &[String], id: &str, text: &str, cls: &str) -> String 
     format!("{:016x}", h)
 }
 
+struct RequestIdentity<'a> {
+    auth_header: &'a str,
+    client_ip: &'a str,
+    is_observer: bool,
+}
+
 async fn route_request(
     method: &str,
     path: &str,
     query_str: &str,
-    auth_header: &str,
-    client_ip: &str,
+    identity: RequestIdentity<'_>,
     body: &[u8],
     state: &Arc<FakeBridgeState>,
 ) -> (&'static str, Vec<(&'static str, String)>, Vec<u8>) {
+    let RequestIdentity {
+        auth_header,
+        client_ip,
+        is_observer,
+    } = identity;
     // 0. Device offline check
     if state.scenario_name == "device_offline" {
         return contract_error_response("503 Service Unavailable", ErrorCode::Offline, None);
@@ -793,7 +819,7 @@ async fn route_request(
         );
     }
 
-    {
+    if !is_observer {
         let mut owner_guard = state.active_owner.lock().await;
         if let Some(ref owner) = *owner_guard {
             if owner != client_ip && state.scenario_name != "lock_release" {
@@ -2794,7 +2820,16 @@ mod tests {
         .await
         .expect("server start");
 
-        let client = reqwest::Client::new();
+        // One stable owner: headerless clients are per-connection owners (Map 43),
+        // and the fake closes every response, so simulate one MCP client here.
+        let client = reqwest::Client::builder()
+            .default_headers({
+                let mut h = reqwest::header::HeaderMap::new();
+                h.insert("x-texure-client-id", "fake-test-client".parse().unwrap());
+                h
+            })
+            .build()
+            .unwrap();
         let url = format!("http://127.0.0.1:{}", server.addr.port());
 
         // Test GET /ui-tree
@@ -2855,7 +2890,16 @@ mod tests {
         .await
         .expect("server start");
 
-        let client = reqwest::Client::new();
+        // One stable owner: headerless clients are per-connection owners (Map 43),
+        // and the fake closes every response, so simulate one MCP client here.
+        let client = reqwest::Client::builder()
+            .default_headers({
+                let mut h = reqwest::header::HeaderMap::new();
+                h.insert("x-texure-client-id", "fake-test-client".parse().unwrap());
+                h
+            })
+            .build()
+            .unwrap();
         let url = format!("http://127.0.0.1:{}", server.addr.port());
 
         // Fresh server: export shape (BB-B15) + stop while idle (BB-B12)
@@ -2987,7 +3031,16 @@ mod tests {
         .expect("start fake bridge");
 
         let url = format!("http://127.0.0.1:{}", server.addr.port());
-        let client = reqwest::Client::new();
+        // One stable owner: headerless clients are per-connection owners (Map 43),
+        // and the fake closes every response, so simulate one MCP client here.
+        let client = reqwest::Client::builder()
+            .default_headers({
+                let mut h = reqwest::header::HeaderMap::new();
+                h.insert("x-texure-client-id", "fake-test-client".parse().unwrap());
+                h
+            })
+            .build()
+            .unwrap();
 
         // 1. GET /state/prefs default
         let get_prefs = client
@@ -3149,7 +3202,16 @@ mod tests {
         .await
         .expect("start fake bridge");
         let url = format!("http://127.0.0.1:{}", server.addr.port());
-        let client = reqwest::Client::new();
+        // One stable owner: headerless clients are per-connection owners (Map 43),
+        // and the fake closes every response, so simulate one MCP client here.
+        let client = reqwest::Client::builder()
+            .default_headers({
+                let mut h = reqwest::header::HeaderMap::new();
+                h.insert("x-texure-client-id", "fake-test-client".parse().unwrap());
+                h
+            })
+            .build()
+            .unwrap();
 
         let alias_invalid = client
             .post(format!("{url}/state/db/query"))

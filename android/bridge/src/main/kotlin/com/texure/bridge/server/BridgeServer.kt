@@ -8,6 +8,7 @@ import android.graphics.Canvas
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.view.Window
 import com.texure.bridge.crash.BridgeCrashHandler
 import com.texure.bridge.config.BridgeConfigStress
 import com.texure.bridge.config.ConfigStressResult
@@ -40,7 +41,6 @@ import com.texure.bridge.state.BridgeStateSnapshot
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicReference
 
 class BridgeServer(
     private val context: Context,
@@ -71,14 +71,36 @@ class BridgeServer(
     private val mainHandler = Handler(Looper.getMainLooper())
     private val activeWebSockets = CopyOnWriteArraySet<BridgeWebSocket>()
     internal var onWebSocketBroadcast: ((String) -> Unit)? = null
-    private val currentState = AtomicReference(BridgeState.IDLE)
+    private val sessionReducer = BridgeSessionReducer()
 
     // Single-flight lock
     @Volatile private var activeOwner: String? = null
     @Volatile private var lastOwnerActivityTime: Long = 0L
     private val lockTimeoutMs = 60_000L
 
-    val state: BridgeState get() = currentState.get()
+    // Per-connection identity for headerless clients (Map 43): a bare
+    // 127.0.0.1 would make every localhost client share one owner.
+    private val connectionSeq = java.util.concurrent.atomic.AtomicLong(0)
+    // Keyed by the connection's input stream: it is the stable per-connection
+    // object, independent of how NanoHTTPD allocates IHTTPSession objects.
+    private val connectionIds = java.util.Collections.synchronizedMap(
+        java.util.WeakHashMap<java.io.InputStream, String>()
+    )
+
+    // Passive, non-consuming touch observer (Map 43): attached once a client
+    // session exists; latches HUMAN_STEERING on real digitizer touches only.
+    @Volatile private var observedWindow: java.lang.ref.WeakReference<Window>? = null
+    @Volatile private var installedCallback: java.lang.ref.WeakReference<SessionTouchCallback>? = null
+    @Volatile private var lastLatchDownTime: Long = -1L
+    private val headerlessInFlight = HashMap<String, Int>()
+    @Volatile private var stopped = false
+    // WS writes are synchronous; never run them on the main thread from a
+    // touch dispatch (a slow client would ANR the app).
+    private val touchBroadcastExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "texure-touch-broadcast").apply { isDaemon = true }
+    }
+
+    val state: BridgeState get() = sessionReducer.current.state
 
     val intentDispatcher: BridgeIntentDispatcher = BridgeIntentDispatcher(context, treeExtractor) { rev ->
         broadcastTreeChanged(rev)
@@ -89,9 +111,105 @@ class BridgeServer(
     }
 
     fun setHumanSteering() {
-        currentState.set(BridgeState.HUMAN_STEERING)
-        treeExtractor.bumpRev()
-        broadcastTreeChanged(treeExtractor.getRev())
+        broadcastTreeChanged(latchHumanTouch())
+    }
+
+    /** Latches steering and bumps rev; returns the new rev. Cheap and safe on main. */
+    private fun latchHumanTouch(): Long {
+        sessionReducer.onHumanTouch()
+        return treeExtractor.bumpRev()
+    }
+
+    /** Starts a mutation; null means the human-wins latch refuses it (Map 43). */
+    private fun beginMutation(): Long? = sessionReducer.beginMutation(activeOwner ?: "client")
+
+    /** Epoch CAS: a completion cannot clobber a newer HUMAN_STEERING latch. */
+    private fun completeMutation(token: Long) = sessionReducer.completeMutation(token)
+
+    /** True while a client owns single-flight and has not idled out. */
+    private fun hasLiveSession(): Boolean {
+        val owner = activeOwner ?: return false
+        return owner.isNotEmpty() &&
+            (System.currentTimeMillis() - lastOwnerActivityTime) <= lockTimeoutMs
+    }
+
+    /**
+     * Attaches the passive touch observer on the main thread. It wraps (never
+     * replaces the behavior of) the current Window.Callback, so touches are
+     * observed without being consumed (BB-B13: zero interception).
+     *
+     * Re-checked on every request: the active Activity (and therefore its
+     * Window) can change, and a restarted server must not inherit a stopped
+     * server's callback.
+     */
+    private fun ensureTouchObserver() {
+        mainHandler.post {
+            if (stopped) return@post
+            val window = activityProvider()?.window ?: return@post
+            val current = window.callback ?: return@post
+            // Our callback may sit under another wrapper (e.g. the recording
+            // observer). It still receives touches through delegation, so a
+            // second wrapper would double-latch. Only rebind when it is gone.
+            if (observedWindow?.get() === window && installedCallback?.get() != null) {
+                return@post
+            }
+            // Activity navigation: never leave our wrapper on the old window.
+            val previous = observedWindow?.get()
+            if (previous != null && previous !== window) {
+                val prevCallback = previous.callback
+                if (prevCallback is SessionTouchCallback && prevCallback.isOwnedBy(this)) {
+                    previous.callback = prevCallback.wrapped
+                }
+            }
+            val base = if (current is SessionTouchCallback) current.wrapped else current
+            val callback = SessionTouchCallback(base)
+            window.callback = callback
+            installedCallback = java.lang.ref.WeakReference(callback)
+            observedWindow = java.lang.ref.WeakReference(window)
+        }
+    }
+
+    /** Removes our wrapper from the window it was installed on, if still there. */
+    private fun detachTouchObserver() {
+        val window = observedWindow?.get() ?: return
+        observedWindow = null
+        val unwrap = {
+            val current = window.callback
+            if (current is SessionTouchCallback && current.isOwnedBy(this)) {
+                window.callback = current.wrapped
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            unwrap()
+        } else {
+            mainHandler.post(unwrap)
+        }
+    }
+
+    private inner class SessionTouchCallback(
+        val wrapped: Window.Callback
+    ) : Window.Callback by wrapped {
+        fun isOwnedBy(server: BridgeServer): Boolean = this@BridgeServer === server
+
+        override fun dispatchTouchEvent(event: android.view.MotionEvent?): Boolean {
+            if (event != null &&
+                !stopped &&
+                event.actionMasked == android.view.MotionEvent.ACTION_DOWN &&
+                event.deviceId != com.texure.bridge.injection.DefaultInjectionAdapter.SYNTHETIC_DEVICE_ID &&
+                hasLiveSession()
+            ) {
+                // Two wrappers (restart, recording on top) must latch once.
+                if (event.downTime == lastLatchDownTime) return wrapped.dispatchTouchEvent(event)
+                lastLatchDownTime = event.downTime
+                val rev = latchHumanTouch()
+                try {
+                    touchBroadcastExecutor.execute { broadcastTreeChanged(rev) }
+                } catch (_: java.util.concurrent.RejectedExecutionException) {
+                    // Server stopped between the latch and the post.
+                }
+            }
+            return wrapped.dispatchTouchEvent(event)
+        }
     }
 
     // NanoWSD.openWebSocket() cannot return an HTTP 401/404 Response, so enforce auth + GET /ws before super.serve() upgrades.
@@ -169,10 +287,11 @@ class BridgeServer(
         // 2. Concurrency: single-flight lock. Workflow recording control routes are
         //    control-plane and exempt (BB-B12): the CLI `record` session drives the
         //    bridge while tool traffic stays locked by its own owner.
-        val clientHandle = session.headers["x-texure-client-id"]?.takeIf { it.isNotBlank() }
-            ?: session.headers["remote-addr"]
-            ?: session.remoteIpAddress
-            ?: "client"
+        //    Map 43: a headerless client falls back to its connection identity,
+        //    never to bare 127.0.0.1 (two local clients must not share an owner).
+        val headerClientId = session.headers["x-texure-client-id"]?.takeIf { it.isNotBlank() }
+        val clientHandle = headerClientId ?: connectionIdentity(session)
+        val isHeaderless = headerClientId == null
         if (isRecordingRoute(uri)) {
             return try {
                 when {
@@ -278,9 +397,20 @@ class BridgeServer(
                 })
             }
         }
-        val lockResponse = checkSingleFlightLock(clientHandle)
-        if (lockResponse != null) {
-            return lockResponse
+        // Map 43 (pre-locked, DECISIONS.md 2026-11-25 #6): passive Inspector
+        // observation is lock-free so a human can watch during an agent run.
+        // It never extends or acquires the single-flight lock.
+        var lockedHandle: String? = null
+        if (!isInspectorObserverRead(session)) {
+            val lockResponse = checkSingleFlightLock(clientHandle)
+            if (lockResponse != null) {
+                return lockResponse
+            }
+            lockedHandle = clientHandle
+            if (isHeaderless) {
+                noteHeaderlessAcquired(clientHandle)
+            }
+            ensureTouchObserver()
         }
 
         crashHandler?.recordAction("${method.name} $uri")
@@ -314,6 +444,8 @@ class BridgeServer(
                     put("message", e.message ?: "Unknown server error")
                 })
             })
+        } finally {
+            lockedHandle?.let { releaseHeaderlessOwner(it, isHeaderless) }
         }
     }
 
@@ -767,6 +899,7 @@ class BridgeServer(
         val subtreeId = params["subtree"]
         val maxDepth = params["max_depth"]?.toIntOrNull() ?: BridgeTreeExtractor.DEFAULT_MAX_DEPTH
 
+        val readEpoch = sessionReducer.current.epoch
         val extracted = worker.extractTreeOnMain(subtreeId, maxDepth)
         if (extracted.subtreeNotFound) {
             return jsonResponse(Response.Status.BAD_REQUEST, BridgeError.NODE_NOT_FOUND.toJson())
@@ -780,8 +913,11 @@ class BridgeServer(
             put("nodes", nodesArray)
         }
 
-        if (currentState.get() == BridgeState.HUMAN_STEERING) {
-            currentState.set(BridgeState.IDLE)
+        if (isExplicitAgentRead(session)) {
+            // Map 43: only an explicit agent re-fetch clears the human-wins
+            // latch. Background wait_for / inspector polls keep it. The clear
+            // is epoch-scoped: a touch that landed during extraction survives.
+            sessionReducer.clearSteering(readEpoch)
         }
 
         return jsonResponse(Response.Status.OK, json)
@@ -807,21 +943,24 @@ class BridgeServer(
             return badRequest("Missing node index parameter")
         }
 
-        currentState.set(BridgeState.ACTIVE)
+        val mutationToken = beginMutation()
+            ?: return jsonResponse(Response.Status.CONFLICT, BridgeError.HUMAN_STEERING.toJson())
         recordingController.beginAgentMutation()
         return try {
             when (val result = worker.executeTap(targetIndex, rev, hash)) {
                 is WorkerResult.Success -> {
-                    currentState.set(BridgeState.IDLE)
+                    completeMutation(mutationToken)
                     broadcastTreeChanged(treeExtractor.getRev())
                     jsonResponse(Response.Status.OK, JSONObject().put("ok", true))
                 }
                 is WorkerResult.Error -> {
-                    currentState.set(BridgeState.IDLE)
+                    completeMutation(mutationToken)
                     jsonResponse(Response.Status.lookup(result.bridgeError.httpStatus) ?: Response.Status.BAD_REQUEST, result.bridgeError.toJson())
                 }
             }
         } finally {
+            // Also on a thrown exception: never leave the session ACTIVE.
+            completeMutation(mutationToken)
             recordingController.endAgentMutation()
         }
     }
@@ -845,17 +984,18 @@ class BridgeServer(
         }
         if (targetIndex < 0 && hash == null) return badRequest("Missing or invalid node parameter")
 
-        currentState.set(BridgeState.ACTIVE)
+        val mutationToken = beginMutation()
+            ?: return jsonResponse(Response.Status.CONFLICT, BridgeError.HUMAN_STEERING.toJson())
         recordingController.beginAgentMutation()
         return try {
             when (val result = worker.executeType(targetIndex, text, rev, hash)) {
                 is WorkerResult.Success -> {
-                    currentState.set(BridgeState.IDLE)
+                    completeMutation(mutationToken)
                     broadcastTreeChanged(treeExtractor.getRev())
                     jsonResponse(Response.Status.OK, JSONObject().put("ok", true))
                 }
                 is WorkerResult.Error -> {
-                    currentState.set(BridgeState.IDLE)
+                    completeMutation(mutationToken)
                     val errJson = result.bridgeError.toJson()
                     if (result.detail != null) {
                         errJson.getJSONObject("error").put("detail", result.detail)
@@ -864,6 +1004,8 @@ class BridgeServer(
                 }
             }
         } finally {
+            // Also on a thrown exception: never leave the session ACTIVE.
+            completeMutation(mutationToken)
             recordingController.endAgentMutation()
         }
     }
@@ -880,21 +1022,24 @@ class BridgeServer(
             return badRequest("Invalid key enum: $keyName")
         }
 
-        currentState.set(BridgeState.ACTIVE)
+        val mutationToken = beginMutation()
+            ?: return jsonResponse(Response.Status.CONFLICT, BridgeError.HUMAN_STEERING.toJson())
         recordingController.beginAgentMutation()
         return try {
             when (val result = worker.executeKey(key)) {
                 is WorkerResult.Success -> {
-                    currentState.set(BridgeState.IDLE)
+                    completeMutation(mutationToken)
                     broadcastTreeChanged(treeExtractor.getRev())
                     jsonResponse(Response.Status.OK, JSONObject().put("ok", true))
                 }
                 is WorkerResult.Error -> {
-                    currentState.set(BridgeState.IDLE)
+                    completeMutation(mutationToken)
                     jsonResponse(Response.Status.lookup(result.bridgeError.httpStatus) ?: Response.Status.BAD_REQUEST, result.bridgeError.toJson())
                 }
             }
         } finally {
+            // Also on a thrown exception: never leave the session ACTIVE.
+            completeMutation(mutationToken)
             recordingController.endAgentMutation()
         }
     }
@@ -903,21 +1048,24 @@ class BridgeServer(
         val refusal = checkDeviceReadiness(mutating = true)
         if (refusal != null) return refusal
 
-        currentState.set(BridgeState.ACTIVE)
+        val mutationToken = beginMutation()
+            ?: return jsonResponse(Response.Status.CONFLICT, BridgeError.HUMAN_STEERING.toJson())
         recordingController.beginAgentMutation()
         return try {
             when (val result = worker.executeBack()) {
                 is WorkerResult.Success -> {
-                    currentState.set(BridgeState.IDLE)
+                    completeMutation(mutationToken)
                     broadcastTreeChanged(treeExtractor.getRev())
                     jsonResponse(Response.Status.OK, JSONObject().put("ok", true))
                 }
                 is WorkerResult.Error -> {
-                    currentState.set(BridgeState.IDLE)
+                    completeMutation(mutationToken)
                     jsonResponse(Response.Status.lookup(result.bridgeError.httpStatus) ?: Response.Status.BAD_REQUEST, result.bridgeError.toJson())
                 }
             }
         } finally {
+            // Also on a thrown exception: never leave the session ACTIVE.
+            completeMutation(mutationToken)
             recordingController.endAgentMutation()
         }
     }
@@ -945,21 +1093,22 @@ class BridgeServer(
         if (tag.isBlank()) return badRequest("Invalid tag: must not be blank")
         if (tag.length > 256) return badRequest("Invalid tag: must be at most 256 characters")
 
-        currentState.set(BridgeState.ACTIVE)
+        val mutationToken = beginMutation()
+            ?: return jsonResponse(Response.Status.CONFLICT, BridgeError.HUMAN_STEERING.toJson())
         return try {
             when (val result = worker.executeTag(targetIndex, tag, rev)) {
                 is WorkerResult.Success -> {
-                    currentState.set(BridgeState.IDLE)
+                    completeMutation(mutationToken)
                     broadcastTreeChanged(treeExtractor.getRev())
                     jsonResponse(Response.Status.OK, JSONObject().put("ok", true))
                 }
                 is WorkerResult.Error -> {
-                    currentState.set(BridgeState.IDLE)
+                    completeMutation(mutationToken)
                     jsonResponse(Response.Status.lookup(result.bridgeError.httpStatus) ?: Response.Status.BAD_REQUEST, result.bridgeError.toJson())
                 }
             }
         } catch (_: Exception) {
-            currentState.set(BridgeState.IDLE)
+            completeMutation(mutationToken)
             badRequest("Invalid tag request")
         }
     }
@@ -1190,7 +1339,7 @@ class BridgeServer(
             }
         } catch (_: Exception) {}
 
-        if (mutating && currentState.get() == BridgeState.HUMAN_STEERING) {
+        if (mutating && sessionReducer.current is BridgeSession.HumanSteering) {
             return jsonResponse(Response.Status.CONFLICT, BridgeError.HUMAN_STEERING.toJson())
         }
 
@@ -1202,6 +1351,30 @@ class BridgeServer(
         return remote == "127.0.0.1" || remote == "::1" || remote == "0:0:0:0:0:0:0:1"
     }
 
+    /** Headerless clients get a stable identity per TCP connection (Map 43). */
+    private fun connectionIdentity(session: IHTTPSession): String {
+        val ip = session.remoteIpAddress?.trim()?.takeIf { it.isNotEmpty() } ?: "client"
+        val connectionKey = session.inputStream ?: return ip
+        synchronized(connectionIds) {
+            connectionIds[connectionKey]?.let { return it }
+            val id = "$ip#${connectionSeq.incrementAndGet()}"
+            connectionIds[connectionKey] = id
+            return id
+        }
+    }
+
+    /** Passive Inspector observation: lock-free, read-only (DECISIONS.md 2026-11-25 #6). */
+    private fun isInspectorObserverRead(session: IHTTPSession): Boolean {
+        return session.method == Method.GET &&
+            (session.uri == "/ui-tree" || session.uri == "/screenshot") &&
+            session.headers["x-texure-observer"]?.equals("inspect", ignoreCase = true) == true
+    }
+
+    /** A real agent call, as opposed to an observer/probe read (Map 43). */
+    private fun isExplicitAgentRead(session: IHTTPSession): Boolean {
+        return session.headers["x-texure-observer"].isNullOrBlank()
+    }
+
     private fun isCompanionLoopbackBypass(session: IHTTPSession): Boolean {
         return isLoopbackRequest(session) && session.headers["x-texure-transport"] == "companion-tunnel"
     }
@@ -1211,6 +1384,32 @@ class BridgeServer(
             session.method == Method.GET &&
             session.uri == "/ui-tree" &&
             session.headers["x-texure-probe"] == "1"
+    }
+
+    @Synchronized
+    private fun noteHeaderlessAcquired(handle: String) {
+        headerlessInFlight[handle] = (headerlessInFlight[handle] ?: 0) + 1
+    }
+
+    /**
+     * Headerless owners are identified per connection and cannot outlive their
+     * request: otherwise a one-shot HTTP client (curl) would 409 against itself
+     * on the next call for 60s. Identified clients keep the session lock.
+     * [isHeaderless] comes from the absence of the header, never from the
+     * handle text (an identified client may legitimately contain '#').
+     */
+    @Synchronized
+    private fun releaseHeaderlessOwner(handle: String, isHeaderless: Boolean) {
+        if (!isHeaderless) return
+        val remaining = (headerlessInFlight[handle] ?: 1) - 1
+        if (remaining <= 0) {
+            headerlessInFlight.remove(handle)
+            if (activeOwner == handle) {
+                activeOwner = null
+            }
+        } else {
+            headerlessInFlight[handle] = remaining
+        }
     }
 
     @Synchronized
@@ -1361,6 +1560,9 @@ class BridgeServer(
     }
 
     fun stop(preserveRecording: Boolean) {
+        stopped = true
+        detachTouchObserver()
+        touchBroadcastExecutor.shutdownNow()
         try { logcatReader.stop() } catch (_: Exception) {}
         if (!preserveRecording) {
             try { recordingController.stop() } catch (_: Exception) {}

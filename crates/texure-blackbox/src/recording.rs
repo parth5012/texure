@@ -443,7 +443,8 @@ mod tests {
         let client = HttpBridgeClient::new(
             format!("http://127.0.0.1:{}", source.addr.port()),
             Some("test-token".to_string()),
-        );
+        )
+        .with_client_id("recording-test-client");
 
         client.recording_start().await.expect("recording start");
         client.tap(0, 42, None).await.expect("recorded tap");
@@ -470,7 +471,8 @@ mod tests {
         let tclient = HttpBridgeClient::new(
             format!("http://127.0.0.1:{}", target.addr.port()),
             Some("test-token".to_string()),
-        );
+        )
+        .with_client_id("recording-replay-client");
 
         let report = replay_scenario(&scenario, &tclient).await;
         target.stop();

@@ -822,3 +822,10 @@ FLIPS: BB-C4
 - R2 polish: watchdog releases `running` before `onAnr` (restart from inside the callback cannot race the finally block); integration test aborts the cached WS supervisor; two style line joins fixed.
 - VERIFY: L0 pass (`cargo fmt --check`, clippy, `texure-lint`, `:bridge:lintDebug`) · L1 pass (`cargo test --workspace`, `:bridge:testDebugUnitTest`) · L3 not run (no device).
 - PR: #549 updated, NOT MERGED.
+
+## 2026-12-18 (session) — Map #232 / #232: BridgeSession epoch FSM, non-clobberable HUMAN_STEERING & owner identity
+- Map #232 (Map 43) run with `wayfinder-ship`. Phase 1 HITL #233 frozen by the human: sealed `BridgeSession` with monotonic `steerEpoch` + CAS completion; explicit-agent-tree-only clear; whole-session passive touch observer filtering `0x7E01`; client handle = `X-Texure-Client-Id` then per-connection identity; `human_win` vs `steer_flow` kept as distinct laws. Recorded in `DECISIONS.md`.
+- #234 (red): `HumanWinsOwnershipTest` (11 Robolectric tests, 5 red), `owner_isolation.json` (http-fake, red), `steer_flow.json` explicit re-fetch. Evidence: `tmp/evidence/234-l1-red/`, `tmp/evidence/234-l2-red/`.
+- #235 (green): `BridgeSession`/`BridgeSessionReducer` (epoch CAS), `BridgeServer` wiring (touch observer via `Window.Callback` wrapper, poll-aware clear, per-connection owner fallback), `HttpBridgeClient::with_client_id`, `BridgeClient::get_ui_tree_observed`/`screenshot_observed`, `wait_for` ("wait_for") and inspector ("inspect") observation markers, FakeBridge parity (connection identity + observer lock bypass).
+- `docs/behavior-spec.md` §1.4/§3: epoch CAS and "background polls keep the latch" encoded. Injection cancellation is superseded by the frozen "keep result" decision (no mid-injection abort).
+- VERIFY: L0 pass (`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `texure-lint` 0 findings) · L1 pass (`cargo test` workspace, `:bridge:testDebugUnitTest` 188/188) · L2 pass (mcp-fake 40/40, http-fake 1/1 incl. BB-B8 owner isolation, mcp-real 25 pass/24 pre-existing skips) · L3 blocked (no device attached; `adb devices` empty).

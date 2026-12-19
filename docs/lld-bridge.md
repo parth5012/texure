@@ -19,7 +19,7 @@ One concurrency contract, nameable in behavior-spec rows:
 3. Request threads only enqueue and await the worker's outcome. Combined with the single-flight lock (DECISIONS round 3: `BUSY` + owner, released on disconnect or 60s idle), ordering is total and step boundaries are well-defined.
 4. `runOnUiThread` calls from route handlers are banned — main-thread hops go only through the worker's latch mechanism.
 
-Derived mechanics (implementation of frozen law, not new decisions): foreground detection = `ActivityLifecycleCallbacks` counting resumed activities (`APP_NOT_FOREGROUND` refusal stays law); screen/lock refusals = `PowerManager.isInteractive` + `KeyguardManager.isKeyguardLocked`; `HUMAN_STEERING` = real touch events on the app's own window touch pipeline detect a non-synthetic deviceId while a synthetic action is in flight → cancel injection, bump rev, surface the code.
+Derived mechanics (implementation of frozen law, not new decisions): foreground detection = `ActivityLifecycleCallbacks` counting resumed activities (`APP_NOT_FOREGROUND` refusal stays law); screen/lock refusals = `PowerManager.isInteractive` + `KeyguardManager.isKeyguardLocked`; `HUMAN_STEERING` = real touch events on the app's own window touch pipeline detect a non-synthetic deviceId while a session is active → latch the state (bump rev, surface the code), and an in-flight completion cannot overwrite it (token CAS). The in-flight call keeps its own result; the next mutation is refused.
 
 ## 3. Injection adapter seam — coords in, verbs frozen, auto fallback inside
 

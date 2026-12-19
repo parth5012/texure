@@ -322,7 +322,7 @@ pub fn get_all_tests() -> Vec<TestDef> {
         },
         TestDef {
             id: "BB-B7".to_string(),
-            name: "human_win digitizer touch cancels injection".to_string(),
+            name: "human_win digitizer touch latches HUMAN_STEERING".to_string(),
             scenario_file: "human_win.json".to_string(),
             target: "device".to_string(),
             is_device: true,
@@ -335,6 +335,14 @@ pub fn get_all_tests() -> Vec<TestDef> {
             target: "mcp".to_string(),
             is_device: false,
             write_first: false,
+        },
+        TestDef {
+            id: "BB-B18".to_string(),
+            name: "Single-flight: a headerless per-connection owner is released at request end".to_string(),
+            scenario_file: "headerless_owner_release.json".to_string(),
+            target: "http-fake".to_string(),
+            is_device: false,
+            write_first: true,
         },
         TestDef {
             id: "BB-B9".to_string(),
@@ -1158,7 +1166,8 @@ async fn run_record(
         }
     };
 
-    let client = client_http::HttpBridgeClient::new(url.to_string(), Some(token));
+    let client = client_http::HttpBridgeClient::new(url.to_string(), Some(token))
+        .with_client_id("texure-blackbox-record");
 
     if let Err(e) = client.recording_start().await {
         eprintln!("record: start failed: {e}");
@@ -1276,6 +1285,7 @@ async fn run_replay(
             let _ = &mut server;
             fake_server = Some(server);
             client_http::HttpBridgeClient::new(base, Some("test-token".to_string()))
+                .with_client_id("texure-blackbox-replay")
         }
         "http" => {
             let token = match token {
@@ -1286,6 +1296,7 @@ async fn run_replay(
                 }
             };
             client_http::HttpBridgeClient::new(url.to_string(), Some(token))
+                .with_client_id("texure-blackbox-replay")
         }
         other => {
             eprintln!("replay: unsupported --target '{other}' (http | mcp-fake)");

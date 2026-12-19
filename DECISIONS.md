@@ -630,3 +630,34 @@ Full LLD for Gradle plugin: [docs/lld-plugin.md](docs/lld-plugin.md).
    - *Why:* agents can self-diagnose without a human reading logcat.
    - *Alternatives rejected:* folding the crash into `OFFLINE` (loses the bundle and the actionable hint); pushing an unsolicited MCP notification (MCP has no server-initiated tool result).
 4. **`schema_version` stays 1.** All bundle fields are additive and optional (`kind`, `blocked_ms`, `exit_reason`, `recent_logcat`, `failed_requests`); `last_tree` becomes nullable because a frozen looper may not yield a tree.
+
+---
+
+## 2026-12-18 (Wayfinder Map 43 / #232, grilling #233: BridgeSession FSM, steering latch & owner identity)
+
+**What:** Freeze how the Android bridge models execution state, so a human touch cannot be clobbered and single-flight ownership is distinct per client.
+
+1. **`BridgeSession` = sealed reducer with a monotonic `steerEpoch`.** States: `Idle | Active(owner, epoch) | HumanSteering(epoch, since)`. Every state write is a compare-and-set on the epoch: a mutation that started at epoch `E` may write `Idle` at completion only while the epoch is still `E`. A human touch bumps the epoch and moves to `HumanSteering`, so late completions cannot overwrite it.
+   - **In-flight caller keeps its real result** (`ok` or its own error), because the action already ran; the *next* mutation receives `409 HUMAN_STEERING`.
+   - Epoch and state are in-memory and reset to `Idle` on bridge service restart (no persistence).
+   - **Implementation note (council R1/R2):** `Active` also carries a unique per-mutation token and completion matches that token. This subsumes the epoch CAS: overlapping same-owner mutations cannot clobber each other, and a stale `Active` from an owner replaced by the single-flight timeout is replaceable.
+   - *Why:* today `BridgeServer.kt` writes `IDLE` unconditionally after tap/type/keypress/back, which erases `HUMAN_STEERING` (guardrail 9: human always wins).
+   - *Alternatives rejected:* returning `409` from the completed call (hides an action that actually ran); keeping unconditional `IDLE` (loses the latch); persisting the epoch across restarts (a stale latch after restart blocks agents for no reason).
+
+2. **Only an explicit agent `device_tree` clears `HUMAN_STEERING`.** Background reads never clear it: `wait_for` polls, `X-Texure-Observer: inspect` reads and `X-Texure-Probe: 1` probes keep the latch. The existing silent `HUMAN_STEERING -> IDLE` in `GET /ui-tree` is removed for those callers.
+   - *Why:* a background poll is not an agent re-plan; clearing on it defeats the human-wins signal.
+   - *Alternatives rejected:* clearing on the next successful mutation (agent can never re-read safely); a new `acknowledge_steering` argument (changes the frozen tool shape); a TTL (silently loses a human's intent).
+   - Passive inspector observation stays lock-free and read-only per the pre-locked decision (`DECISIONS.md` 2026-11-25, #6); it just no longer mutates state.
+
+3. **Passive touch observer attaches for the whole active session.** While a client session is active (single-flight lock held), a non-consuming observer watches the app's own decor view, not only during recording or an in-flight mutation. It filters synthetic injections by marker `SYNTHETIC_DEVICE_ID = 0x7E01`; any real digitizer touch calls `setHumanSteering()`.
+   - *Why:* a touch between two mutations is still a human takeover; `setHumanSteering()` currently has zero callers.
+   - *Alternatives rejected:* mutation-only scope (misses between-mutation touches); recording-only scope (human-wins would not work in normal runs). Non-consuming is mandatory (BB-B13: zero interception).
+
+4. **Client handle = `X-Texure-Client-Id`, then connection identity.** The header stays primary (the Rust MCP server already sends a random per-process id). When it is absent, the fallback is a per-connection identity (remote address + source port, or a per-connection counter), never bare `127.0.0.1`. The `409 BUSY` message names the owner label.
+   - *Why:* every localhost client otherwise shares one owner and collides.
+   - *Alternatives rejected:* requiring the header (breaks raw curl/HTTP); keeping the `127.0.0.1` fallback (does not fix the collision).
+
+5. **`human_win.json` vs `steer_flow.json`: make intent explicit, keep both.** `human_win` = a real digitizer touch during a tap, asserts `HUMAN_STEERING` (device-only). `steer_flow` = tap, then an explicit agent `device_tree`, asserts `IDLE`. They test different laws (latch vs re-plan clear).
+   - *Alternatives rejected:* aligning `human_win` to `IDLE` (near-duplicate scenarios); merging into one (loses the independent assertions).
+
+**Constraints kept:** 6 MCP tools, 16 wire error codes, `schema_version: 1` unchanged. No new error codes.

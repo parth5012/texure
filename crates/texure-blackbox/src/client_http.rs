@@ -20,6 +20,7 @@ pub enum HttpBridgeError {
 pub struct HttpBridgeClient {
     base_url: String,
     token: Option<String>,
+    client_id: Option<String>,
     client: reqwest::Client,
 }
 
@@ -32,8 +33,16 @@ impl HttpBridgeClient {
         Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             token,
+            client_id: None,
             client,
         }
+    }
+
+    /// Stable single-flight owner identity for this client. Without it, the
+    /// bridge identifies a headerless client per connection (Map 43).
+    pub fn with_client_id(mut self, client_id: impl Into<String>) -> Self {
+        self.client_id = Some(client_id.into());
+        self
     }
 
     fn headers(&self) -> Result<HeaderMap, HttpBridgeError> {
@@ -43,6 +52,12 @@ impl HttpBridgeClient {
                 HttpBridgeError::InvalidHeader(format!("Invalid auth token header: {e}"))
             })?;
             headers.insert(AUTHORIZATION, val);
+        }
+        if let Some(client_id) = &self.client_id {
+            let val = HeaderValue::from_str(client_id).map_err(|e| {
+                HttpBridgeError::InvalidHeader(format!("Invalid client id header: {e}"))
+            })?;
+            headers.insert("x-texure-client-id", val);
         }
         Ok(headers)
     }
