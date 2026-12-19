@@ -17,7 +17,7 @@ Hard limits for texure implementation. Breaking one is a design regression, not 
 ## Agent surface
 7. MCP tool list frozen at 6 tools. Additions/renames/shape changes require a DECISIONS.md entry first.
 8. Errors: one-line `CODE: message` + hint always; full JSON only behind `verbose:true`. Server never dies from a tool error.
-9. Human touch on the device ALWAYS beats in-flight agent actions (`human wins` is behavioral law; never try to out-prioritize a human).
+9. Human touch on the device ALWAYS beats in-flight agent actions (`human wins` is behavioral law; never try to out-prioritize a human). Concretely: a touch latches `HUMAN_STEERING` and no in-flight completion may overwrite it (epoch/token CAS); the in-flight call keeps its own result, and only an explicit agent re-fetch clears the latch.
 
 ## Privacy & safety
 10. Screen/locked state = hard refusal for reads AND writes (`SCREEN_OFF`, `DEVICE_LOCKED`). Never read the screen contents while locked. (In-app bridge refuses reads/writes while locked; remote companion via Shizuku gateway in BB-R7 may execute guarded wake + keyguard dismiss prior to bridge session).

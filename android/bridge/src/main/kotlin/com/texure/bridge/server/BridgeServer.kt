@@ -81,9 +81,8 @@ class BridgeServer(
     // Per-connection identity for headerless clients (Map 43): a bare
     // 127.0.0.1 would make every localhost client share one owner.
     private val connectionSeq = java.util.concurrent.atomic.AtomicLong(0)
-    // Keyed by the connection's input stream, not by IHTTPSession: NanoHTTPD
-    // allocates a new session object per request in its keep-alive loop, so a
-    // session key would be a per-request identity.
+    // Keyed by the connection's input stream: it is the stable per-connection
+    // object, independent of how NanoHTTPD allocates IHTTPSession objects.
     private val connectionIds = java.util.Collections.synchronizedMap(
         java.util.WeakHashMap<java.io.InputStream, String>()
     )
@@ -93,7 +92,7 @@ class BridgeServer(
     @Volatile private var observedWindow: java.lang.ref.WeakReference<Window>? = null
     @Volatile private var installedCallback: java.lang.ref.WeakReference<SessionTouchCallback>? = null
     @Volatile private var lastLatchDownTime: Long = -1L
-    @Volatile private var headerlessInFlight: Int = 0
+    private val headerlessInFlight = HashMap<String, Int>()
     @Volatile private var stopped = false
     // WS writes are synchronous; never run them on the main thread from a
     // touch dispatch (a slow client would ANR the app).
@@ -290,8 +289,9 @@ class BridgeServer(
         //    bridge while tool traffic stays locked by its own owner.
         //    Map 43: a headerless client falls back to its connection identity,
         //    never to bare 127.0.0.1 (two local clients must not share an owner).
-        val clientHandle = session.headers["x-texure-client-id"]?.takeIf { it.isNotBlank() }
-            ?: connectionIdentity(session)
+        val headerClientId = session.headers["x-texure-client-id"]?.takeIf { it.isNotBlank() }
+        val clientHandle = headerClientId ?: connectionIdentity(session)
+        val isHeaderless = headerClientId == null
         if (isRecordingRoute(uri)) {
             return try {
                 when {
@@ -407,8 +407,8 @@ class BridgeServer(
                 return lockResponse
             }
             lockedHandle = clientHandle
-            if (clientHandle.contains('#')) {
-                noteHeaderlessAcquired()
+            if (isHeaderless) {
+                noteHeaderlessAcquired(clientHandle)
             }
             ensureTouchObserver()
         }
@@ -445,7 +445,7 @@ class BridgeServer(
                 })
             })
         } finally {
-            lockedHandle?.let { releaseHeaderlessOwner(it) }
+            lockedHandle?.let { releaseHeaderlessOwner(it, isHeaderless) }
         }
     }
 
@@ -959,6 +959,8 @@ class BridgeServer(
                 }
             }
         } finally {
+            // Also on a thrown exception: never leave the session ACTIVE.
+            completeMutation(mutationToken)
             recordingController.endAgentMutation()
         }
     }
@@ -1002,6 +1004,8 @@ class BridgeServer(
                 }
             }
         } finally {
+            // Also on a thrown exception: never leave the session ACTIVE.
+            completeMutation(mutationToken)
             recordingController.endAgentMutation()
         }
     }
@@ -1034,6 +1038,8 @@ class BridgeServer(
                 }
             }
         } finally {
+            // Also on a thrown exception: never leave the session ACTIVE.
+            completeMutation(mutationToken)
             recordingController.endAgentMutation()
         }
     }
@@ -1058,6 +1064,8 @@ class BridgeServer(
                 }
             }
         } finally {
+            // Also on a thrown exception: never leave the session ACTIVE.
+            completeMutation(mutationToken)
             recordingController.endAgentMutation()
         }
     }
@@ -1379,21 +1387,28 @@ class BridgeServer(
     }
 
     @Synchronized
-    private fun noteHeaderlessAcquired() {
-        headerlessInFlight++
+    private fun noteHeaderlessAcquired(handle: String) {
+        headerlessInFlight[handle] = (headerlessInFlight[handle] ?: 0) + 1
     }
 
     /**
      * Headerless owners are identified per connection and cannot outlive their
      * request: otherwise a one-shot HTTP client (curl) would 409 against itself
      * on the next call for 60s. Identified clients keep the session lock.
+     * [isHeaderless] comes from the absence of the header, never from the
+     * handle text (an identified client may legitimately contain '#').
      */
     @Synchronized
-    private fun releaseHeaderlessOwner(handle: String) {
-        if (!handle.contains('#')) return
-        if (headerlessInFlight > 0) headerlessInFlight--
-        if (headerlessInFlight == 0 && activeOwner == handle) {
-            activeOwner = null
+    private fun releaseHeaderlessOwner(handle: String, isHeaderless: Boolean) {
+        if (!isHeaderless) return
+        val remaining = (headerlessInFlight[handle] ?: 1) - 1
+        if (remaining <= 0) {
+            headerlessInFlight.remove(handle)
+            if (activeOwner == handle) {
+                activeOwner = null
+            }
+        } else {
+            headerlessInFlight[handle] = remaining
         }
     }
 

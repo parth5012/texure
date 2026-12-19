@@ -215,6 +215,83 @@ class HumanWinsOwnershipTest {
     }
 
     @Test
+    fun concurrentHeaderlessClientIsRefusedWhileOwnerInFlight() {
+        val extractor = BridgeTreeExtractor()
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        lateinit var guarded: BridgeServer
+        guarded = BridgeServer(
+            context = activity,
+            port = testPort + 2,
+            tokenManager = BridgeTokenManager(activity).apply { saveToken(testToken) },
+            activityProvider = { activity },
+            treeExtractor = extractor,
+            worker = BridgeWorker({ activity }, extractor, object : InjectionAdapter {
+                override fun tap(x: Float, y: Float): InjectionResult {
+                    entered.countDown()
+                    release.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                    return InjectionResult.Success
+                }
+                override fun swipe(startX: Float, startY: Float, endX: Float, endY: Float, durationMs: Long) =
+                    InjectionResult.Success
+                override fun text(view: android.view.View, text: String) = InjectionResult.Success
+                override fun key(key: com.texure.bridge.model.Key) = InjectionResult.Success
+            })
+        )
+        guarded.start(NanoHTTPD.SOCKET_READ_TIMEOUT, false)
+        val executor = java.util.concurrent.Executors.newSingleThreadExecutor()
+        try {
+            // Headerless, so its owner is released when the request ends.
+            val (treeCode, treeBody) = sendRequest(
+                "GET", "/ui-tree", clientId = null, port = testPort + 2
+            )
+            assertEquals(200, treeCode)
+            val rev = JSONObject(treeBody).getLong("rev")
+            val payload = JSONObject().apply {
+                put("node", 0)
+                put("rev", rev)
+            }.toString()
+
+            // A: headerless tap blocks inside injection, so it owns the lock.
+            val tapFuture = executor.submit<Pair<Int, String>> {
+                sendRequest(
+                    "POST", "/tap", body = payload, clientId = null,
+                    port = testPort + 2, idleLooper = false
+                )
+            }
+            while (entered.count > 0L) {
+                org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                Thread.sleep(5)
+            }
+
+            // B: a different headerless connection is a different owner, and A
+            // is still in flight, so B is refused.
+            val (busyCode, busyBody) = sendRequest(
+                "GET", "/ui-tree", closeConnection = true, clientId = null, port = testPort + 2
+            )
+            assertEquals(409, busyCode)
+            assertEquals(
+                BridgeError.BUSY.name,
+                JSONObject(busyBody).getJSONObject("error").getString("code")
+            )
+
+            release.countDown()
+            val (tapCode, _) = tapFuture.get(10, java.util.concurrent.TimeUnit.SECONDS)
+            assertEquals(200, tapCode)
+
+            // A released the owner at request end: the next headerless call runs.
+            val (afterCode, _) = sendRequest(
+                "GET", "/ui-tree", closeConnection = true, clientId = null, port = testPort + 2
+            )
+            assertEquals(200, afterCode)
+        } finally {
+            release.countDown()
+            executor.shutdownNow()
+            guarded.stop()
+        }
+    }
+
+    @Test
     fun touchWhileRecordingActiveBumpsRevExactlyOnce() {
         // The recording observer wraps our touch callback; a second touch
         // wrapper would latch steering twice and bump rev twice per gesture.
@@ -265,8 +342,8 @@ class HumanWinsOwnershipTest {
     @Test
     fun sameHeaderlessConnectionKeepsOneOwnerAcrossSequentialRequests() {
         // One TCP connection, two sequential requests: the same headerless
-        // client must not 409 against itself (NanoHTTPD creates a new session
-        // object per request, so identity must key on the connection stream).
+        // client must not 409 against itself (identity keys on the connection
+        // stream, not on per-request objects).
         java.net.Socket("127.0.0.1", testPort).use { socket ->
             socket.soTimeout = 5000
             val out = socket.getOutputStream()
@@ -343,7 +420,8 @@ class HumanWinsOwnershipTest {
         headers: Map<String, String> = emptyMap(),
         closeConnection: Boolean = false,
         clientId: String? = "robolectric-test-client",
-        port: Int = testPort
+        port: Int = testPort,
+        idleLooper: Boolean = true
     ): Pair<Int, String> {
         val executor = java.util.concurrent.Executors.newSingleThreadExecutor()
         val future = executor.submit<Pair<Int, String>> {
@@ -369,7 +447,9 @@ class HumanWinsOwnershipTest {
             Pair(code, responseBody)
         }
         while (!future.isDone) {
-            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+            if (idleLooper) {
+                org.robolectric.shadows.ShadowLooper.idleMainLooper()
+            }
             Thread.sleep(10)
         }
         val result = future.get()

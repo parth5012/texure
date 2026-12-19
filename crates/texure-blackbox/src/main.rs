@@ -338,8 +338,8 @@ pub fn get_all_tests() -> Vec<TestDef> {
         },
         TestDef {
             id: "BB-B18".to_string(),
-            name: "Single-flight owner isolation: distinct localhost clients without a client-id header".to_string(),
-            scenario_file: "owner_isolation.json".to_string(),
+            name: "Single-flight: a headerless per-connection owner is released at request end".to_string(),
+            scenario_file: "headerless_owner_release.json".to_string(),
             target: "http-fake".to_string(),
             is_device: false,
             write_first: true,
