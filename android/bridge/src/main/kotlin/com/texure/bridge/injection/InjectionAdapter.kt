@@ -5,6 +5,7 @@ import android.app.Instrumentation
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Log
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
@@ -26,7 +27,10 @@ interface InjectionAdapter {
 }
 
 class DefaultInjectionAdapter(
-    private val activityProvider: () -> Activity?
+    private val activityProvider: () -> Activity?,
+    // Test seams: real implementations use Instrumentation. Never set in production.
+    private val pointerSync: ((MotionEvent) -> Unit)? = null,
+    private val keySync: ((Int) -> Unit)? = null
 ) : InjectionAdapter {
 
     constructor(activity: Activity) : this({ activity })
@@ -34,23 +38,62 @@ class DefaultInjectionAdapter(
     private val mainHandler = Handler(Looper.getMainLooper())
     private val instrumentation: Instrumentation by lazy { Instrumentation() }
 
-    override fun tap(x: Float, y: Float): InjectionResult {
+    private fun sendPointerSync(event: MotionEvent) {
+        pointerSync?.invoke(event) ?: instrumentation.sendPointerSync(event)
+    }
+
+    private fun sendKeyDownUpSync(keyCode: Int) {
+        keySync?.invoke(keyCode) ?: instrumentation.sendKeyDownUpSync(keyCode)
+    }
+
+    override fun tap(x: Float, y: Float): InjectionResult = tap(x, y, allowEdge = false)
+
+    /**
+     * @param allowEdge bypass the safe-inset clamp; edge-swipe testing only.
+     */
+    fun tap(x: Float, y: Float, allowEdge: Boolean): InjectionResult {
+        val (cx, cy) = if (allowEdge) x to y else clampToSafeInset(x, y)
+
         // If already on main thread, run direct dispatch
         if (Looper.myLooper() == Looper.getMainLooper()) {
-            return dispatchTouchEventTap(x, y)
+            return dispatchTouchEventTap(cx, cy)
         }
 
         // Try sendPointerSync primary (must run on background thread)
-        val instrumentationSuccess = trySendPointerSyncTap(x, y)
+        val instrumentationSuccess = trySendPointerSyncTap(cx, cy)
         if (instrumentationSuccess) {
             return InjectionResult.Success
         }
 
         // Fallback: dispatchTouchEvent replay on decorView
-        return dispatchTouchEventTap(x, y)
+        return dispatchTouchEventTap(cx, cy)
     }
 
     override fun swipe(
+        startX: Float,
+        startY: Float,
+        endX: Float,
+        endY: Float,
+        durationMs: Long
+    ): InjectionResult = swipe(startX, startY, endX, endY, durationMs, allowEdge = false)
+
+    /**
+     * @param allowEdge bypass the safe-inset clamp; edge-swipe testing only.
+     */
+    fun swipe(
+        startX: Float,
+        startY: Float,
+        endX: Float,
+        endY: Float,
+        durationMs: Long,
+        allowEdge: Boolean
+    ): InjectionResult {
+        val (sx, sy) = if (allowEdge) startX to startY else clampToSafeInset(startX, startY)
+        val (ex, ey) = if (allowEdge) endX to endY else clampToSafeInset(endX, endY)
+        return swipeClamped(sx, sy, ex, ey, durationMs)
+    }
+
+    private fun swipeClamped(
         startX: Float,
         startY: Float,
         endX: Float,
@@ -65,7 +108,7 @@ class DefaultInjectionAdapter(
             try {
                 val down = obtainMotionEvent(downTime, downTime, MotionEvent.ACTION_DOWN, startX, startY)
                 try {
-                    instrumentation.sendPointerSync(down)
+                    sendPointerSync(down)
                 } finally {
                     try { down.recycle() } catch (_: Exception) {}
                 }
@@ -77,7 +120,7 @@ class DefaultInjectionAdapter(
                     val eventTime = downTime + (durationMs * t).toLong()
                     val move = obtainMotionEvent(downTime, eventTime, MotionEvent.ACTION_MOVE, currentX, currentY)
                     try {
-                        instrumentation.sendPointerSync(move)
+                        sendPointerSync(move)
                     } finally {
                         try { move.recycle() } catch (_: Exception) {}
                     }
@@ -87,11 +130,13 @@ class DefaultInjectionAdapter(
                 val upTime = downTime + durationMs
                 val up = obtainMotionEvent(downTime, upTime, MotionEvent.ACTION_UP, endX, endY)
                 try {
-                    instrumentation.sendPointerSync(up)
+                    sendPointerSync(up)
                 } finally {
                     try { up.recycle() } catch (_: Exception) {}
                 }
                 return InjectionResult.Success
+            } catch (e: SecurityException) {
+                Log.w(TAG, "sendPointerSync swipe rejected by OEM touch interception; replaying via dispatchTouchEvent", e)
             } catch (_: Exception) {}
         }
 
@@ -212,7 +257,7 @@ class DefaultInjectionAdapter(
 
         if (key != Key.BACK && Looper.myLooper() != Looper.getMainLooper()) {
             try {
-                instrumentation.sendKeyDownUpSync(keyCode)
+                sendKeyDownUpSync(keyCode)
                 return InjectionResult.Success
             } catch (_: Exception) {}
         }
@@ -261,9 +306,12 @@ class DefaultInjectionAdapter(
             down = obtainMotionEvent(downTime, downTime, MotionEvent.ACTION_DOWN, x, y)
             up = obtainMotionEvent(downTime, downTime + 50, MotionEvent.ACTION_UP, x, y)
 
-            instrumentation.sendPointerSync(down)
-            instrumentation.sendPointerSync(up)
+            sendPointerSync(down)
+            sendPointerSync(up)
             true
+        } catch (e: SecurityException) {
+            Log.w(TAG, "sendPointerSync rejected by OEM touch interception; falling back to dispatchTouchEvent", e)
+            false
         } catch (_: Exception) {
             false
         } finally {
@@ -316,6 +364,24 @@ class DefaultInjectionAdapter(
             return InjectionResult.Failed("dispatchTouchEvent tap timed out or failed on main thread")
         }
         return InjectionResult.Success
+    }
+
+    /**
+     * Clamps a point to the safe inset from the decor view edges. Xiaomi
+     * full-screen navigation gestures own the outer 15-20 dp, so an
+     * unclamped synthetic touch there can trigger a system back gesture
+     * instead of reaching the app (map 222, #225).
+     */
+    internal fun clampToSafeInset(x: Float, y: Float): Pair<Float, Float> {
+        val activity = activityProvider() ?: return x to y
+        val decor = activity.window?.decorView ?: return x to y
+        val width = decor.width
+        val height = decor.height
+        if (width <= 0 || height <= 0) return x to y
+        val inset = SAFE_EDGE_INSET_DP * activity.resources.displayMetrics.density
+        val maxX = (width - inset).coerceAtLeast(inset)
+        val maxY = (height - inset).coerceAtLeast(inset)
+        return x.coerceIn(inset, maxX) to y.coerceIn(inset, maxY)
     }
 
     private fun obtainMotionEvent(
@@ -371,5 +437,10 @@ class DefaultInjectionAdapter(
 
     companion object {
         const val SYNTHETIC_DEVICE_ID = 0x7E01
+
+        /** Safe inset from screen edges; Xiaomi gesture zones span 15-20 dp. */
+        const val SAFE_EDGE_INSET_DP = 16f
+
+        private const val TAG = "TexureInjection"
     }
 }
