@@ -1,5 +1,15 @@
 # Log
 
+## 2026-12-20 (session) — Wayfinder map 41 (#222): Xiaomi HyperOS injection resilience (#224, #225, #226, #227)
+- Mode: single-PR (3 code-changing AFK tickets: #224, #225, #226; #227 verification). No HITL tickets in the map.
+- #225 `feat(injection)`: `DefaultInjectionAdapter` now clamps tap/swipe coordinates to a 16 dp safe inset from the decor view edges (`clampToSafeInset`; `allowEdge` overload for edge-swipe testing only), and catches OEM `SecurityException` from `sendPointerSync` explicitly, logging and replaying the gesture via `activity.window.decorView.dispatchTouchEvent`. Added injectable `pointerSync`/`keySync` seams (default = real `Instrumentation`) so the fallback is testable. Behavior-spec 1.4 updated (rows "Injection mechanism" + "Edge inset clamping").
+- #226 `feat(service)`: `BridgeServer.onWebSocketSessionChange` fires on WS open/close/exception/stop; `BridgeService` holds a non-reference-counted `PARTIAL_WAKE_LOCK` (`texure:agent-session`) while at least one agent WS session is open, releases on last close or `stopBridge()`. Added `WAKE_LOCK` permission. Behavior-spec 1.1 "Foreground service" updated.
+- #224 `test(sample)`: Added device tests `spikeClamping_tapNearEdgeIsClampedToSafeInset` and `spikeFallback_dispatchesTouchEventWhenPointerSyncRejected` to `SpikeInjectionDeviceTest`.
+- #227 verification: L3 blocked. `adb devices` lists no phone on this worker. Evidence bundle `tmp/evidence/map222-xiaomi-injection/` records the L0/L1 pass, the 5 acceptance criteria mapping, and the blocker (agent-test-loop rule 5: device unavailable = blocked, not failed). Ticket stays open with a BLOCKED comment.
+- L0: `:sample:compileDebugAndroidTestKotlin` pass · L1: `:bridge:testDebugUnitTest` 201/201 pass (Robolectric) · L3: blocked (no device).
+VERIFY: L0 pass · L1 pass · L2 n/a · L3 blocked:no device attached
+EVIDENCE: tmp/evidence/map222-xiaomi-injection/
+
 ## 2026-12-13 (session) — Wayfinder map 28 (#167): Real release pipeline artifacts (#164, #165, #166)
 - Scope: Executed Wayfinder Map #167 end-to-end on branch `wf/167-real-release-pipeline-artifacts` in single-PR mode (< 5 code-changing AFK tickets: #165, #166).
 - HITL #164 (`46d5296`): Grilled all 6 release decisions and recorded them in `DECISIONS.md` + `docs/lld-ci.md` (zero code changes): (1) 3 Rust server targets (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`; macOS `aarch64-apple-darwin` dropped, Android stays `mavenLocal` for v1); (2) `-p texure-server`, binaries `texure-server`/`texure-server.exe`, versioned archives `texure-server-<tag>-<target>.tar.gz`/`.zip`; (3) combined `SHA256SUMS.txt`; (4) rendered `tools/fixtures/release_body_template.md` + GitHub `--generate-notes` (no mandatory `CHANGELOG.md`); (5) automated CI `cargo publish` (`texure-contract` then `texure-server` via `CARGO_REGISTRY_TOKEN`) with `texure-contract` version pin; (6) `docs/release-runbook.md` SemVer + 7-section outline. Closed #164.
