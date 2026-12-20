@@ -10,6 +10,7 @@ import android.content.Intent
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import com.texure.bridge.crash.BridgeCrashHandler
 import com.texure.bridge.logcat.BridgeLogcatReader
@@ -36,6 +37,10 @@ class BridgeService : Service() {
     private var tokenManager: BridgeTokenManager? = null
     private var crashHandler: BridgeCrashHandler? = null
     private var logcatReader: BridgeLogcatReader? = null
+
+    // Map 222 (#226): held while an agent WebSocket session is open so
+    // HyperOS/MIUI cannot freeze the background bridge.
+    private var sessionWakeLock: PowerManager.WakeLock? = null
 
     private var currentPort = DEFAULT_PORT
     private var isPortInUse = false
@@ -122,6 +127,7 @@ class BridgeService : Service() {
             logcatReader = lr,
             hostname = bindHost
         )
+        newServer.onWebSocketSessionChange = { active -> onWebSocketSessionChanged(active) }
 
         try {
             newServer.start(NanoHTTPD.SOCKET_READ_TIMEOUT, false)
@@ -207,7 +213,39 @@ class BridgeService : Service() {
         }
     }
 
+    /**
+     * Map 222 (#226): an open agent WebSocket session keeps the CPU awake;
+     * the last close (or a server stop) releases the lock.
+     */
+    internal fun onWebSocketSessionChanged(active: Boolean) {
+        if (active) acquireSessionWakeLock() else releaseSessionWakeLock()
+    }
+
+    internal fun acquireSessionWakeLock() {
+        if (sessionWakeLock?.isHeld == true) return
+        val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
+        sessionWakeLock = powerManager.newWakeLock(
+            PowerManager.PARTIAL_WAKE_LOCK,
+            "texure:agent-session"
+        ).apply {
+            setReferenceCounted(false)
+            acquire()
+        }
+    }
+
+    internal fun releaseSessionWakeLock() {
+        sessionWakeLock?.let {
+            try {
+                if (it.isHeld) it.release()
+            } catch (_: RuntimeException) {
+                // Already released by the system (e.g. process teardown).
+            }
+        }
+        sessionWakeLock = null
+    }
+
     fun stopBridge(preserveRecording: Boolean = false) {
+        releaseSessionWakeLock()
         unregisterMdns()
         logcatReader?.stop()
         logcatReader = null
