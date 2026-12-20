@@ -75,6 +75,9 @@ class BridgeServer(
     private val mainHandler = Handler(Looper.getMainLooper())
     private val activeWebSockets = CopyOnWriteArraySet<BridgeWebSocket>()
     internal var onWebSocketBroadcast: ((String) -> Unit)? = null
+    // Map 222 (#226): BridgeService keeps a PARTIAL_WAKE_LOCK while any
+    // agent WebSocket session is open so HyperOS cannot freeze the bridge.
+    internal var onWebSocketSessionChange: ((Boolean) -> Unit)? = null
     private val sessionReducer = BridgeSessionReducer()
 
     // Single-flight lock
@@ -1590,16 +1593,25 @@ class BridgeServer(
             } catch (_: Exception) {}
         }
         activeWebSockets.clear()
+        notifyWebSocketSessionChange()
         super.stop()
+    }
+
+    private fun notifyWebSocketSessionChange() {
+        try {
+            onWebSocketSessionChange?.invoke(activeWebSockets.isNotEmpty())
+        } catch (_: Exception) {}
     }
 
     inner class BridgeWebSocket(session: IHTTPSession) : WebSocket(session) {
         override fun onOpen() {
             activeWebSockets.add(this)
+            notifyWebSocketSessionChange()
         }
 
         override fun onClose(code: NanoWSD.WebSocketFrame.CloseCode?, reason: String?, initiatedByRemote: Boolean) {
             activeWebSockets.remove(this)
+            notifyWebSocketSessionChange()
         }
 
         override fun onMessage(message: NanoWSD.WebSocketFrame?) {}
@@ -1608,6 +1620,7 @@ class BridgeServer(
 
         override fun onException(exception: IOException?) {
             activeWebSockets.remove(this)
+            notifyWebSocketSessionChange()
         }
     }
 }
