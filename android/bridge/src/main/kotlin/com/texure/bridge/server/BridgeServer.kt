@@ -1573,6 +1573,9 @@ class BridgeServer(
 
     fun stop(preserveRecording: Boolean) {
         stopped = true
+        // A preserved recording stays installed; it must not feed a stopped
+        // server's latch (or its shut-down broadcast executor).
+        recordingController.onHumanTouch = null
         detachTouchObserver()
         touchBroadcastExecutor.shutdownNow()
         try { logcatReader.stop() } catch (_: Exception) {}
