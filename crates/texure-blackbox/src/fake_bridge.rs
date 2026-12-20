@@ -511,7 +511,10 @@ async fn handle_connection(
 
     // Map 43 parity with BridgeServer: a headerless owner is released when
     // its request ends (identified clients keep the session lock).
-    if !headers.contains_key("x-texure-client-id") && !is_observer {
+    let identified = headers
+        .get("x-texure-client-id")
+        .is_some_and(|v| !v.trim().is_empty());
+    if !identified && !is_observer {
         let mut owner = state.active_owner.lock().await;
         if owner.as_deref() == Some(client_ip.as_str()) {
             *owner = None;
