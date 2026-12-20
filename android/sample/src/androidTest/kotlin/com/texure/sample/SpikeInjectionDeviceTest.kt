@@ -6,6 +6,8 @@ import android.content.Intent
 import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
 import android.widget.Button
 import android.widget.EditText
 import android.widget.ScrollView
@@ -13,6 +15,8 @@ import android.widget.TextView
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import com.texure.bridge.injection.DefaultInjectionAdapter
+import com.texure.bridge.injection.InjectionResult
 import com.texure.bridge.storage.BridgeTokenManager
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -20,6 +24,8 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
  * L3 Device test verifying all 5 acceptance criteria from docs/spike-injection.md:
@@ -216,6 +222,76 @@ class SpikeInjectionDeviceTest {
         }
 
         scenario.close()
+    }
+
+    @Test
+    fun spikeClamping_tapNearEdgeIsClampedToSafeInset() {
+        val scenario = ActivityScenario.launch(MainActivity::class.java)
+        scenario.onActivity { activity ->
+            val recorder = RecordingView(activity)
+            activity.findViewById<ViewGroup>(android.R.id.content).addView(
+                recorder,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            val adapter = DefaultInjectionAdapter(activity)
+
+            // Right edge, mid height: the touch must land inside the inset.
+            val result = adapter.tap(10_000f, 500f)
+
+            assertEquals(InjectionResult.Success, result)
+            val event = recorder.lastEvent
+            assertNotNull("Expected the clamped touch to reach the recorder view", event)
+            val inset = DefaultInjectionAdapter.SAFE_EDGE_INSET_DP * activity.resources.displayMetrics.density
+            val maxX = activity.window.decorView.width - inset
+            assertTrue("x=${event!!.x} must be clamped to <= $maxX", event.x <= maxX + 0.5f)
+            assertEquals(500f, event.y, 60f)
+        }
+        scenario.close()
+    }
+
+    @Test
+    fun spikeFallback_dispatchesTouchEventWhenPointerSyncRejected() {
+        val scenario = ActivityScenario.launch(MainActivity::class.java)
+        lateinit var recorder: RecordingView
+        lateinit var rejectingAdapter: DefaultInjectionAdapter
+        scenario.onActivity { activity ->
+            recorder = RecordingView(activity)
+            activity.findViewById<ViewGroup>(android.R.id.content).addView(
+                recorder,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            rejectingAdapter = DefaultInjectionAdapter(
+                { activity },
+                pointerSync = { throw SecurityException("forced OEM touch rejection") }
+            )
+        }
+
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val result = executor.submit<InjectionResult> { rejectingAdapter.tap(200f, 200f) }
+                .get(5, TimeUnit.SECONDS)
+            assertEquals(InjectionResult.Success, result)
+            assertNotNull(
+                "dispatchTouchEvent fallback must deliver the touch",
+                recorder.lastEvent
+            )
+        } finally {
+            executor.shutdown()
+        }
+        scenario.close()
+    }
+
+    private class RecordingView(context: Context) : View(context) {
+        @Volatile
+        var lastEvent: MotionEvent? = null
+
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            lastEvent?.recycle()
+            lastEvent = MotionEvent.obtain(event)
+            return true
+        }
     }
 
     @Test
