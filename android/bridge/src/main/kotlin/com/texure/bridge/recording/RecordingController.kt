@@ -86,6 +86,10 @@ class RecordingController(
 
     fun hookState(): HookState = synchronized(lifecycleLock) { hookState }
 
+    /** Called on the main thread for each real (non-synthetic) gesture start. */
+    @Volatile
+    var onHumanTouch: ((downTime: Long) -> Unit)? = null
+
     fun isRecording(): Boolean = synchronized(lifecycleLock) {
         hookState == HookState.INSTALLING || hookState == HookState.ACTIVE
     }
@@ -391,6 +395,12 @@ class RecordingController(
 
     private fun onTouchObserved(generation: Long, event: MotionEvent) {
         if (event.deviceId == DefaultInjectionAdapter.SYNTHETIC_DEVICE_ID) return
+        // Map 43: real touches also feed the HUMAN_STEERING latch. Shared with
+        // BridgeServer's own observer, de-duplicated by downTime, so the two
+        // never latch one gesture twice.
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            onHumanTouch?.invoke(event.downTime)
+        }
         val session = activeSessionFor(generation) ?: return
         val activity = activityProvider() ?: return
 

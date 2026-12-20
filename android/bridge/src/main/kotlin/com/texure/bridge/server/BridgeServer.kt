@@ -66,6 +66,10 @@ class BridgeServer(
         logcatReader.onErrorLogged = { entry ->
             broadcastLogError(entry)
         }
+        // While the recording observer is installed it is the touch pipeline;
+        // it forwards real gestures here so steering works without a second
+        // wrapper (which would orphan the recording callback, BB-B16).
+        recordingController.onHumanTouch = { downTime -> latchTouchIfNew(downTime) }
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -120,6 +124,18 @@ class BridgeServer(
         return treeExtractor.bumpRev()
     }
 
+    /** One latch per gesture, from either touch route (observer or recording). */
+    private fun latchTouchIfNew(downTime: Long) {
+        if (downTime == lastLatchDownTime) return
+        lastLatchDownTime = downTime
+        val rev = latchHumanTouch()
+        try {
+            touchBroadcastExecutor.execute { broadcastTreeChanged(rev) }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            // Server stopped between the latch and the post.
+        }
+    }
+
     /** Starts a mutation; null means the human-wins latch refuses it (Map 43). */
     private fun beginMutation(): Long? = sessionReducer.beginMutation(activeOwner ?: "client")
 
@@ -145,6 +161,10 @@ class BridgeServer(
     private fun ensureTouchObserver() {
         mainHandler.post {
             if (stopped) return@post
+            // The recording observer owns the touch pipeline right now; it
+            // forwards gestures to latchTouchIfNew. Wrapping on top would stop
+            // it from ever uninstalling itself (BB-B16).
+            if (recordingController.isRecording()) return@post
             val window = activityProvider()?.window ?: return@post
             val current = window.callback ?: return@post
             // Our callback may sit under another wrapper (e.g. the recording
@@ -198,15 +218,7 @@ class BridgeServer(
                 event.deviceId != com.texure.bridge.injection.DefaultInjectionAdapter.SYNTHETIC_DEVICE_ID &&
                 hasLiveSession()
             ) {
-                // Two wrappers (restart, recording on top) must latch once.
-                if (event.downTime == lastLatchDownTime) return wrapped.dispatchTouchEvent(event)
-                lastLatchDownTime = event.downTime
-                val rev = latchHumanTouch()
-                try {
-                    touchBroadcastExecutor.execute { broadcastTreeChanged(rev) }
-                } catch (_: java.util.concurrent.RejectedExecutionException) {
-                    // Server stopped between the latch and the post.
-                }
+                latchTouchIfNew(event.downTime)
             }
             return wrapped.dispatchTouchEvent(event)
         }

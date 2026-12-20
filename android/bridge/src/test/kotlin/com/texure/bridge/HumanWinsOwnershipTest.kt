@@ -17,6 +17,7 @@ import fi.iki.elonen.NanoHTTPD
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -212,6 +213,38 @@ class HumanWinsOwnershipTest {
 
         val (secondCode, _) = sendRequest("GET", "/ui-tree", closeConnection = true, clientId = null)
         assertEquals(200, secondCode)
+    }
+
+    @Test
+    fun recordingStartedBeforeObserverDoesNotOrphanTheRecordingCallback() {
+        sendRequest("GET", "/ui-tree")
+        val (recCode, _) = sendRequest("POST", "/recording/start")
+        assertEquals(200, recCode)
+        // An agent request while recording must not wrap on top of the proxy.
+        sendRequest("GET", "/ui-tree")
+
+        val observer = mapOf("X-Texure-Observer" to "inspect")
+        val (_, beforeBody) = sendRequest("GET", "/ui-tree", headers = observer)
+        val revBefore = JSONObject(beforeBody).getLong("rev")
+
+        // Steering still works through the recording observer's hook.
+        dispatchTouch(deviceId = 0)
+        val (_, afterBody) = sendRequest("GET", "/ui-tree", headers = observer)
+        assertEquals(revBefore + 1, JSONObject(afterBody).getLong("rev"))
+
+        sendRequest("POST", "/recording/stop")
+        val top = activity.window.callback
+        assertTrue(
+            "touch observer expected on top, was ${top.javaClass.name}",
+            top.javaClass.name.contains("SessionTouchCallback")
+        )
+        val wrapped = top.javaClass.getDeclaredMethod("getWrapped")
+            .apply { isAccessible = true }
+            .invoke(top) as android.view.Window.Callback
+        assertFalse(
+            "recording proxy orphaned under the touch observer: ${wrapped.javaClass.name}",
+            wrapped.javaClass.name.contains("Recording")
+        )
     }
 
     @Test
