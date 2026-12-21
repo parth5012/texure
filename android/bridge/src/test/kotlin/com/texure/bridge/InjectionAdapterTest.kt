@@ -95,6 +95,21 @@ class InjectionAdapterTest {
     }
 
     @Test
+    fun testClampToSafeInsetStaysInsideTinyDecor() {
+        val decor = activity.window.decorView
+        decor.measure(
+            View.MeasureSpec.makeMeasureSpec(8, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(8, View.MeasureSpec.EXACTLY)
+        )
+        decor.layout(0, 0, 8, 8)
+
+        val (x, y) = adapter.clampToSafeInset(4f, 4f)
+
+        assertTrue("x=$x must stay inside a width-8 decor", x in 0f..8f)
+        assertTrue("y=$y must stay inside a height-8 decor", y in 0f..8f)
+    }
+
+    @Test
     fun testTapDispatchesClampedCoordinates() {
         val recorder = installRecorder()
         val decor = activity.window.decorView

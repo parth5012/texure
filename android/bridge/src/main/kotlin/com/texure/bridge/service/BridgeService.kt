@@ -221,6 +221,7 @@ class BridgeService : Service() {
         if (active) acquireSessionWakeLock() else releaseSessionWakeLock()
     }
 
+    @Synchronized
     internal fun acquireSessionWakeLock() {
         if (sessionWakeLock?.isHeld == true) return
         val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
@@ -233,6 +234,7 @@ class BridgeService : Service() {
         }
     }
 
+    @Synchronized
     internal fun releaseSessionWakeLock() {
         sessionWakeLock?.let {
             try {
@@ -245,6 +247,9 @@ class BridgeService : Service() {
     }
 
     fun stopBridge(preserveRecording: Boolean = false) {
+        // A retired server's delayed close must not release the wake lock of
+        // a replacement server started by restartForPermissionChange().
+        server?.onWebSocketSessionChange = null
         releaseSessionWakeLock()
         unregisterMdns()
         logcatReader?.stop()

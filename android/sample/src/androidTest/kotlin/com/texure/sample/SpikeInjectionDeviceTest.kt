@@ -227,26 +227,42 @@ class SpikeInjectionDeviceTest {
     @Test
     fun spikeClamping_tapNearEdgeIsClampedToSafeInset() {
         val scenario = ActivityScenario.launch(MainActivity::class.java)
+        lateinit var recorder: RecordingView
         scenario.onActivity { activity ->
-            val recorder = RecordingView(activity)
+            recorder = RecordingView(activity)
             activity.findViewById<ViewGroup>(android.R.id.content).addView(
                 recorder,
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
-            val adapter = DefaultInjectionAdapter(activity)
+        }
+        // addView only requests layout; wait for real recorder bounds.
+        InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+
+        var decorWidth = 0
+        var result: InjectionResult? = null
+        scenario.onActivity { activity ->
+            decorWidth = activity.window.decorView.width
+            val location = IntArray(2)
+            recorder.getLocationInWindow(location)
+            val tapY = location[1] + recorder.height / 2f
 
             // Right edge, mid height: the touch must land inside the inset.
-            val result = adapter.tap(10_000f, 500f)
-
-            assertEquals(InjectionResult.Success, result)
-            val event = recorder.lastEvent
-            assertNotNull("Expected the clamped touch to reach the recorder view", event)
-            val inset = DefaultInjectionAdapter.SAFE_EDGE_INSET_DP * activity.resources.displayMetrics.density
-            val maxX = activity.window.decorView.width - inset
-            assertTrue("x=${event!!.x} must be clamped to <= $maxX", event.x <= maxX + 0.5f)
-            assertEquals(500f, event.y, 60f)
+            result = DefaultInjectionAdapter(activity).tap(decorWidth + 1000f, tapY)
         }
+
+        assertEquals(InjectionResult.Success, result)
+        val event = recorder.lastEvent
+        assertNotNull("Expected the clamped touch to reach the recorder view", event)
+        val inset = DefaultInjectionAdapter.SAFE_EDGE_INSET_DP * activity2Density(scenario)
+        val location = IntArray(2)
+        recorder.getLocationInWindow(location)
+        // Recorded coordinates are recorder-local; compare in window space.
+        val windowX = event!!.x + location[0]
+        assertTrue(
+            "windowX=$windowX must be clamped to <= ${decorWidth - inset}",
+            windowX <= decorWidth - inset + 0.5f
+        )
         scenario.close()
     }
 
@@ -255,6 +271,8 @@ class SpikeInjectionDeviceTest {
         val scenario = ActivityScenario.launch(MainActivity::class.java)
         lateinit var recorder: RecordingView
         lateinit var rejectingAdapter: DefaultInjectionAdapter
+        var tapX = 0f
+        var tapY = 0f
         scenario.onActivity { activity ->
             recorder = RecordingView(activity)
             activity.findViewById<ViewGroup>(android.R.id.content).addView(
@@ -267,10 +285,17 @@ class SpikeInjectionDeviceTest {
                 pointerSync = { throw SecurityException("forced OEM touch rejection") }
             )
         }
+        InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+        scenario.onActivity {
+            val location = IntArray(2)
+            recorder.getLocationInWindow(location)
+            tapX = location[0] + recorder.width / 2f
+            tapY = location[1] + recorder.height / 2f
+        }
 
         val executor = Executors.newSingleThreadExecutor()
         try {
-            val result = executor.submit<InjectionResult> { rejectingAdapter.tap(200f, 200f) }
+            val result = executor.submit<InjectionResult> { rejectingAdapter.tap(tapX, tapY) }
                 .get(5, TimeUnit.SECONDS)
             assertEquals(InjectionResult.Success, result)
             assertNotNull(
@@ -281,6 +306,12 @@ class SpikeInjectionDeviceTest {
             executor.shutdown()
         }
         scenario.close()
+    }
+
+    private fun activity2Density(scenario: ActivityScenario<MainActivity>): Float {
+        var density = 1f
+        scenario.onActivity { density = it.resources.displayMetrics.density }
+        return density
     }
 
     private class RecordingView(context: Context) : View(context) {

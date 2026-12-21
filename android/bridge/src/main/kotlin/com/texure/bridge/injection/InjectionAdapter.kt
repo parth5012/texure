@@ -378,10 +378,14 @@ class DefaultInjectionAdapter(
         val width = decor.width
         val height = decor.height
         if (width <= 0 || height <= 0) return x to y
-        val inset = SAFE_EDGE_INSET_DP * activity.resources.displayMetrics.density
-        val maxX = (width - inset).coerceAtLeast(inset)
-        val maxY = (height - inset).coerceAtLeast(inset)
-        return x.coerceIn(inset, maxX) to y.coerceIn(inset, maxY)
+        val requestedInset = SAFE_EDGE_INSET_DP * activity.resources.displayMetrics.density
+        // Never push a coordinate outside a tiny decor view: cap each
+        // dimension's inset at half its size (a no-op for normal screens).
+        val insetX = requestedInset.coerceAtMost(width / 2f)
+        val insetY = requestedInset.coerceAtMost(height / 2f)
+        val maxX = (width - insetX).coerceAtLeast(insetX)
+        val maxY = (height - insetY).coerceAtLeast(insetY)
+        return x.coerceIn(insetX, maxX) to y.coerceIn(insetY, maxY)
     }
 
     private fun obtainMotionEvent(
