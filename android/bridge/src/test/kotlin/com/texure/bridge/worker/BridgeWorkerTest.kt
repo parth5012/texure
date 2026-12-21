@@ -36,6 +36,49 @@ class BridgeWorkerTest {
     }
 
     @Test
+    fun testResolveTapPointRejectsClampOutsideNarrowNode() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val narrow = android.view.View(activity)
+        val layout = android.widget.FrameLayout(activity)
+        layout.addView(narrow, 10, 10)
+        activity.setContentView(layout)
+        val decor = activity.window.decorView
+        decor.measure(
+            android.view.View.MeasureSpec.makeMeasureSpec(1080, android.view.View.MeasureSpec.EXACTLY),
+            android.view.View.MeasureSpec.makeMeasureSpec(1920, android.view.View.MeasureSpec.EXACTLY)
+        )
+        decor.layout(0, 0, 1080, 1920)
+
+        val worker = BridgeWorker({ activity }, BridgeTreeExtractor())
+
+        // Center (5,5) clamps to (16,16), outside the 10x10 node.
+        org.junit.Assert.assertNull(worker.resolveTapPoint(narrow))
+    }
+
+    @Test
+    fun testResolveTapPointKeepsCenterOfNormalNode() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val wide = android.view.View(activity)
+        val layout = android.widget.FrameLayout(activity)
+        layout.addView(wide, 400, 200)
+        activity.setContentView(layout)
+        val decor = activity.window.decorView
+        decor.measure(
+            android.view.View.MeasureSpec.makeMeasureSpec(1080, android.view.View.MeasureSpec.EXACTLY),
+            android.view.View.MeasureSpec.makeMeasureSpec(1920, android.view.View.MeasureSpec.EXACTLY)
+        )
+        decor.layout(0, 0, 1080, 1920)
+
+        val worker = BridgeWorker({ activity }, BridgeTreeExtractor())
+
+        val location = IntArray(2)
+        wide.getLocationInWindow(location)
+        val point = worker.resolveTapPoint(wide)!!
+        assertEquals(location[0] + 200f, point.first, 0.5f)
+        assertEquals(location[1] + 100f, point.second, 0.5f)
+    }
+
+    @Test
     fun testExecuteBackForegroundSuccess() {
         val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
         val treeExtractor = BridgeTreeExtractor()

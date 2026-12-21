@@ -247,14 +247,21 @@ class BridgeService : Service() {
     }
 
     fun stopBridge(preserveRecording: Boolean = false) {
+        val stoppingServer = server
         // A retired server's delayed close must not release the wake lock of
         // a replacement server started by restartForPermissionChange().
-        server?.onWebSocketSessionChange = null
-        releaseSessionWakeLock()
+        stoppingServer?.onWebSocketSessionChange = null
         unregisterMdns()
         logcatReader?.stop()
         logcatReader = null
-        server?.stop(preserveRecording)
+        try {
+            stoppingServer?.stop(preserveRecording)
+        } finally {
+            // stop() synchronizes with in-flight session callbacks through
+            // the server's wsSessionLock, so this release cannot race a
+            // callback that captured the listener and acquires afterwards.
+            releaseSessionWakeLock()
+        }
         server = null
         if (!preserveRecording && recordingController.isRecording()) {
             recordingController.stop()

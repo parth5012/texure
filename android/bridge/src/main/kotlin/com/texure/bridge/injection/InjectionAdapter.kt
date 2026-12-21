@@ -24,6 +24,9 @@ interface InjectionAdapter {
     fun swipe(startX: Float, startY: Float, endX: Float, endY: Float, durationMs: Long): InjectionResult
     fun text(view: View, text: String): InjectionResult
     fun key(key: Key): InjectionResult
+
+    /** Safe-inset clamp; identity for adapters that do not clamp. */
+    fun clampToSafeInset(x: Float, y: Float): Pair<Float, Float> = x to y
 }
 
 class DefaultInjectionAdapter(
@@ -372,7 +375,7 @@ class DefaultInjectionAdapter(
      * unclamped synthetic touch there can trigger a system back gesture
      * instead of reaching the app (map 222, #225).
      */
-    internal fun clampToSafeInset(x: Float, y: Float): Pair<Float, Float> {
+    override fun clampToSafeInset(x: Float, y: Float): Pair<Float, Float> {
         val activity = activityProvider() ?: return x to y
         val decor = activity.window?.decorView ?: return x to y
         val width = decor.width
