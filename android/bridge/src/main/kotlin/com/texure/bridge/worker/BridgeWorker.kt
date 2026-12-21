@@ -49,13 +49,17 @@ class BridgeWorker(
                 return@submit WorkerResult.Error(BridgeError.NODE_NOT_CLICKABLE)
             }
 
-            val loc = IntArray(2)
-            targetView.getLocationInWindow(loc)
-            val x = loc[0] + targetView.width / 2f
-            val y = loc[1] + targetView.height / 2f
+            // The safe-inset clamp must never move a node-targeted tap off
+            // the resolved node (map 222): a narrow node at the screen edge
+            // would otherwise report Success for a tap outside itself.
+            val point = resolveTapPoint(targetView)
+                ?: return@submit WorkerResult.Error(
+                    BridgeError.INJECT_FAILED,
+                    "Clamped tap point falls outside the target node"
+                )
 
             // 3. Dispatch tap
-            when (injectionAdapter.tap(x, y)) {
+            when (injectionAdapter.tap(point.first, point.second)) {
                 is InjectionResult.Success -> {
                     treeExtractor.bumpRev()
                     WorkerResult.Success(Unit)
@@ -69,6 +73,19 @@ class BridgeWorker(
         } catch (_: Exception) {
             WorkerResult.Error(BridgeError.INJECT_FAILED)
         }
+    }
+
+    /** Clamped center of [view], or null when clamping leaves its bounds. */
+    internal fun resolveTapPoint(view: android.view.View): Pair<Float, Float>? {
+        val loc = IntArray(2)
+        view.getLocationInWindow(loc)
+        val (x, y) = injectionAdapter.clampToSafeInset(
+            loc[0] + view.width / 2f,
+            loc[1] + view.height / 2f
+        )
+        val inside = x >= loc[0] && x <= loc[0] + view.width &&
+            y >= loc[1] && y <= loc[1] + view.height
+        return if (inside) x to y else null
     }
 
     fun executeType(targetNodeIndex: Int, text: String, expectedRev: Long, expectedHash: String? = null): WorkerResult<Unit> {
