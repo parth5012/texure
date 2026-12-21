@@ -78,6 +78,10 @@ class BridgeServer(
     // Map 222 (#226): BridgeService keeps a PARTIAL_WAKE_LOCK while any
     // agent WebSocket session is open so HyperOS cannot freeze the bridge.
     internal var onWebSocketSessionChange: ((Boolean) -> Unit)? = null
+    // Serializes membership changes with the presence snapshot and callback
+    // delivery: NanoHTTPD runs connections on separate threads, so a stale
+    // last-close `false` could otherwise arrive after a newer `true`.
+    private val wsSessionLock = Any()
     private val sessionReducer = BridgeSessionReducer()
 
     // Single-flight lock
@@ -1592,26 +1596,40 @@ class BridgeServer(
                 ws.close(NanoWSD.WebSocketFrame.CloseCode.NormalClosure, "server stopped", false)
             } catch (_: Exception) {}
         }
-        activeWebSockets.clear()
-        notifyWebSocketSessionChange()
+        synchronized(wsSessionLock) {
+            activeWebSockets.clear()
+            notifyWebSocketSessionChangeLocked()
+        }
         super.stop()
     }
 
-    private fun notifyWebSocketSessionChange() {
+    private fun notifyWebSocketSessionChangeLocked() {
         try {
             onWebSocketSessionChange?.invoke(activeWebSockets.isNotEmpty())
         } catch (_: Exception) {}
     }
 
+    private fun addWebSocket(ws: BridgeWebSocket) {
+        synchronized(wsSessionLock) {
+            activeWebSockets.add(ws)
+            notifyWebSocketSessionChangeLocked()
+        }
+    }
+
+    private fun removeWebSocket(ws: BridgeWebSocket) {
+        synchronized(wsSessionLock) {
+            activeWebSockets.remove(ws)
+            notifyWebSocketSessionChangeLocked()
+        }
+    }
+
     inner class BridgeWebSocket(session: IHTTPSession) : WebSocket(session) {
         override fun onOpen() {
-            activeWebSockets.add(this)
-            notifyWebSocketSessionChange()
+            addWebSocket(this)
         }
 
         override fun onClose(code: NanoWSD.WebSocketFrame.CloseCode?, reason: String?, initiatedByRemote: Boolean) {
-            activeWebSockets.remove(this)
-            notifyWebSocketSessionChange()
+            removeWebSocket(this)
         }
 
         override fun onMessage(message: NanoWSD.WebSocketFrame?) {}
@@ -1619,8 +1637,7 @@ class BridgeServer(
         override fun onPong(pong: NanoWSD.WebSocketFrame?) {}
 
         override fun onException(exception: IOException?) {
-            activeWebSockets.remove(this)
-            notifyWebSocketSessionChange()
+            removeWebSocket(this)
         }
     }
 }
