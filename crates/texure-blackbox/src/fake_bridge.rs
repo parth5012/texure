@@ -170,7 +170,18 @@ impl FakeBridgeServer {
     pub async fn start(
         config: FakeBridgeConfig,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let listener = TcpListener::bind(format!("127.0.0.1:{}", config.port)).await?;
+        Self::start_with_bind(
+            config,
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        )
+        .await
+    }
+
+    pub async fn start_with_bind(
+        config: FakeBridgeConfig,
+        bind_ip: std::net::IpAddr,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let listener = TcpListener::bind(SocketAddr::new(bind_ip, config.port)).await?;
         let addr = listener.local_addr()?;
         let (ws_sender, _) = broadcast::channel(32);
 

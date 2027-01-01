@@ -80,6 +80,29 @@ enum Commands {
         #[arg(long)]
         report: Option<PathBuf>,
     },
+
+    /// Serve FakeBridge over a loopback or private LAN TCP socket with bearer auth.
+    Serve {
+        /// TCP port to bind
+        #[arg(long, default_value_t = 8765)]
+        port: u16,
+
+        /// FakeBridge scenario name
+        #[arg(long, default_value = "static_screen")]
+        scenario: String,
+
+        /// Bind IP (loopback or RFC1918 private LAN only; rejects wildcard/public IPs per G11)
+        #[arg(long, default_value = "127.0.0.1")]
+        bind: String,
+
+        /// Bearer auth token (precedence: --token -> TEXURE_TOKEN -> config.toml)
+        #[arg(long)]
+        token: Option<String>,
+
+        /// Repository root directory (for fixture resolution)
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+    },
 }
 
 #[derive(Parser, Debug)]
@@ -828,7 +851,7 @@ pub fn get_all_tests() -> Vec<TestDef> {
             scenario_file: "fake_bridge_serve.json".to_string(),
             target: "mcp-fake".to_string(),
             is_device: false,
-            write_first: true,
+            write_first: false,
         },
     ]
 }
@@ -840,7 +863,7 @@ async fn main() {
     let argv: Vec<String> = std::env::args().collect();
     if matches!(
         argv.get(1).map(String::as_str),
-        Some("record") | Some("replay")
+        Some("record") | Some("replay") | Some("serve")
     ) {
         let cli = Cli::parse();
         let exit = match cli.command {
@@ -859,6 +882,13 @@ async fn main() {
                 token,
                 report,
             } => run_replay(&scenario, &target, &url, token, report).await,
+            Commands::Serve {
+                port,
+                scenario,
+                bind,
+                token,
+                root,
+            } => run_serve(port, scenario, &bind, token, root).await,
         };
         std::process::exit(exit);
     }
@@ -1406,6 +1436,168 @@ async fn run_replay(
     0
 }
 
+pub(crate) fn validate_bind_ip(raw: &str) -> Result<std::net::IpAddr, String> {
+    let ip: std::net::IpAddr = raw
+        .parse()
+        .map_err(|_| format!("invalid --bind IP '{raw}' (expected loopback or RFC1918 LAN IP)"))?;
+    let allowed = match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
+        std::net::IpAddr::V6(v6) => v6.is_loopback(),
+    };
+    if !allowed {
+        return Err(format!(
+            "refusing --bind '{raw}': Guardrail G11 allows loopback or RFC1918 private LAN addresses only (wildcard and public IPs rejected)"
+        ));
+    }
+    Ok(ip)
+}
+
+fn strip_toml_string(val: &str) -> String {
+    let t = val.trim();
+    if let Some(inner) = t.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        return inner.to_string();
+    }
+    if let Some(inner) = t.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        return inner.to_string();
+    }
+    t.to_string()
+}
+
+pub(crate) fn parse_config_token(content: &str) -> Option<String> {
+    let mut section = String::new();
+    let mut active_profile: Option<String> = None;
+    let mut top_level_token: Option<String> = None;
+    let mut profile_tokens = std::collections::HashMap::<String, String>::new();
+
+    for raw in content.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(header) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            section = header.trim().to_string();
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let key = k.trim();
+            let val = strip_toml_string(v);
+            if val.is_empty() {
+                continue;
+            }
+            if section.is_empty() {
+                if key == "token" {
+                    top_level_token = Some(val);
+                } else if key == "active_profile" {
+                    active_profile = Some(val);
+                }
+            } else if let Some(prof) = section.strip_prefix("profiles.") {
+                if key == "token" {
+                    profile_tokens.insert(prof.trim().to_string(), val);
+                }
+            }
+        }
+    }
+
+    if let Some(prof) = active_profile {
+        if let Some(tok) = profile_tokens.remove(&prof) {
+            return Some(tok);
+        }
+    }
+    top_level_token
+}
+
+fn default_config_path() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("TEXURE_CONFIG") {
+        let t = p.trim();
+        if !t.is_empty() {
+            return Some(PathBuf::from(t));
+        }
+    }
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        let t = xdg.trim();
+        if !t.is_empty() {
+            return Some(PathBuf::from(t).join("texure").join("config.toml"));
+        }
+    }
+    std::env::var("HOME")
+        .ok()
+        .filter(|h| !h.trim().is_empty())
+        .map(|h| PathBuf::from(h).join(".config").join("texure").join("config.toml"))
+}
+
+fn resolve_serve_token(cli_token: Option<String>) -> Result<String, String> {
+    if let Some(t) = cli_token {
+        if !t.trim().is_empty() {
+            return Ok(t);
+        }
+    }
+    if let Ok(t) = std::env::var("TEXURE_TOKEN") {
+        if !t.trim().is_empty() {
+            return Ok(t);
+        }
+    }
+    if let Some(path) = default_config_path() {
+        if let Ok(content) = fs::read_to_string(&path) {
+            if let Some(t) = parse_config_token(&content) {
+                return Ok(t);
+            }
+        }
+    }
+    Err("serve: no bearer token configured (pass --token, set TEXURE_TOKEN, or set token in config.toml)".to_string())
+}
+
+async fn run_serve(
+    port: u16,
+    scenario: String,
+    bind: &str,
+    token: Option<String>,
+    root: PathBuf,
+) -> i32 {
+    let bind_ip = match validate_bind_ip(bind) {
+        Ok(ip) => ip,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    let token = match resolve_serve_token(token) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+
+    let mut server = match fake_bridge::FakeBridgeServer::start_with_bind(
+        fake_bridge::FakeBridgeConfig {
+            scenario_name: scenario.clone(),
+            root_dir: root.to_string_lossy().to_string(),
+            port,
+            token,
+        },
+        bind_ip,
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("serve: failed to bind {bind_ip}:{port}: {e}");
+            return 1;
+        }
+    };
+
+    use std::io::Write;
+    println!(
+        "texure-blackbox serve listening on http://{} (scenario: {})",
+        server.addr, scenario
+    );
+    let _ = std::io::stdout().flush();
+
+    let _ = tokio::signal::ctrl_c().await;
+    server.stop();
+    0
+}
+
 /// Render the trace HTML for one recorded run, gathering all its scenario
 /// results and steps (target-disambiguated). Shared by `--trace` and `--trend`
 /// (which writes one trace artifact per run so trend links stay accurate).
@@ -1580,5 +1772,34 @@ mod tests {
         )));
         assert!(!is_feature_absent(Some("JSON parse error at line 12")));
         assert!(!is_feature_absent(None));
+    }
+
+    #[test]
+    fn test_validate_bind_ip_enforces_g11() {
+        assert!(validate_bind_ip("127.0.0.1").is_ok());
+        assert!(validate_bind_ip("::1").is_ok());
+        assert!(validate_bind_ip("192.168.1.42").is_ok());
+        assert!(validate_bind_ip("10.0.0.5").is_ok());
+        assert!(validate_bind_ip("172.16.0.1").is_ok());
+
+        assert!(validate_bind_ip("0.0.0.0").is_err());
+        assert!(validate_bind_ip("::").is_err());
+        assert!(validate_bind_ip("8.8.8.8").is_err());
+        assert!(validate_bind_ip("not-an-ip").is_err());
+    }
+
+    #[test]
+    fn test_parse_config_token_reads_profile_and_top_level() {
+        let cfg = r#"
+token = "top-tok"
+active_profile = "phone"
+
+[profiles.phone]
+token = "prof-tok"
+"#;
+        assert_eq!(parse_config_token(cfg).as_deref(), Some("prof-tok"));
+
+        let top_only = "token = \"only-top\"\n";
+        assert_eq!(parse_config_token(top_only).as_deref(), Some("only-top"));
     }
 }
