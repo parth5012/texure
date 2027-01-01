@@ -1,5 +1,14 @@
 # Log
 
+## 2027-01-01 (session) — Wayfinder map 40 (#220): Unmapped follow-ups (#214, #215, #216, #217, #218, #219)
+- Mode: single-PR on `wf/220-unmapped-followups` (HITL #214 resolved first, then AFK #215–#219).
+- #214 HITL grilling: user chose `1a` (add `GET /health` to contract and bridge implementations) and accepted proposals 2–6 (Group F `BB-F1`/`BB-F2`, zero-dep Maestro-style YAML export/replay, `texure-blackbox serve` with G11 bind guard & token precedence, NF-1/NF-4 doc scope, single-PR mode).
+- #215 (`f5630e3`): updated `docs/bridge-contract.md`, `docs/behavior-spec.md`, and `DECISIONS.md` before code; added write-first `docs_gate` NF-1/NF-4 checks + `/health` required route + Group F (`BB-F1`, `BB-F2`) scenarios. Fixed `ocr-review` finding replacing `unwrap_or_default()` with explicit `docs-gate/contract-read-error` `FAIL`. RED evidence captured in `tmp/evidence/215/red-run.txt`.
+- #216 (`a9db38c`): added control-plane `GET /health` in `BridgeServer.kt` and `fake_bridge.rs` (+ `BridgeServerTest.testGetHealthRequiresAuthAndReturnsOkAndRev`), updated `docs/runbook-device.md` (`Authorization: Bearer`), `docs/repo-map.md`, and `docs/testing-architecture.md`.
+- #217 (`b5d1567`): added Maestro-style YAML export/import (`schema_version: 1`) in `recording.rs`, `--yaml-out` on `record`, `.yaml`/`.yml` auto-detect on `replay`, and `flow_export_replay` runner action flipping `BB-F1` green.
+- #218 (`67639fb`): added `FakeBridgeServer::start_with_bind`, `texure-blackbox serve` (`--port`/`--scenario`/`--bind`/`--token`/`--root`, G11 bind guard, token precedence `--token` -> `TEXURE_TOKEN` -> `config.toml`), unit tests, and `fake_bridge_serve` runner action flipping `BB-F2` green.
+- #219: documented explicit G11 bearer-token blast radius (`/state/db/exec` SQL, `/network/execute` outbound HTTP, `wss://` companion tunnel, no TLS retrofit) in `docs/guardrails.md`, `DECISIONS.md`, and `README.md`.
+
 ## 2026-12-20 (session) — Wayfinder map 41 (#222): Xiaomi HyperOS injection resilience (#224, #225, #226, #227)
 - Mode: single-PR (3 code-changing AFK tickets: #224, #225, #226; #227 verification). No HITL tickets in the map.
 - #225 `feat(injection)`: `DefaultInjectionAdapter` now clamps tap/swipe coordinates to a 16 dp safe inset from the decor view edges (`clampToSafeInset`; `allowEdge` overload for edge-swipe testing only), and catches OEM `SecurityException` from `sendPointerSync` explicitly, logging and replaying the gesture via `activity.window.decorView.dispatchTouchEvent`. Added injectable `pointerSync`/`keySync` seams (default = real `Instrumentation`) so the fallback is testable. Behavior-spec 1.4 updated (rows "Injection mechanism" + "Edge inset clamping").
