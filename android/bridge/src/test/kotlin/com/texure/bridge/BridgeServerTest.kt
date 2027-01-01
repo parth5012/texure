@@ -127,6 +127,22 @@ class BridgeServerTest {
     }
 
     @Test
+    fun testGetHealthRequiresAuthAndReturnsOkAndRev() {
+        val (unauthCode, unauthBody) = sendRequest("GET", "/health", token = null)
+        assertEquals(401, unauthCode)
+        assertEquals(
+            BridgeError.AUTH_FAILED.name,
+            JSONObject(unauthBody).getJSONObject("error").getString("code")
+        )
+
+        val (code, body) = sendRequest("GET", "/health")
+        assertEquals(200, code)
+        val json = JSONObject(body)
+        assertTrue(json.getBoolean("ok"))
+        assertTrue(json.has("rev"))
+    }
+
+    @Test
     fun testGetUiTreeReturnsNodesAndRev() {
         val (code, body) = sendRequest("GET", "/ui-tree")
         assertEquals(200, code)

@@ -2,7 +2,7 @@
 
 Updated as the codebase updates. AGENTS.md points here instead of duplicating.
 
-## Current layout (docs phase)
+## Current layout
 
 ```
 texure/
@@ -30,15 +30,14 @@ texure/
   contract/               # fixtures land here with issue #3
 ```
 
-## Target layout (builds land via issues #1–#3)
+## Implemented layout
 
 ```
 texure/
   crates/
     texure-server/        # Rust MCP stdio server
-    texure-blackbox/      # blackbox runner + clients
+    texure-blackbox/      # blackbox runner + clients + FakeBridge (src/fake_bridge.rs)
     texure-contract/      # fixture loader / schema checks
-    texure-fakebridge/    # in-memory bridge adapter (scenario player)
   android/
     bridge/               # Bridge SDK (Kotlin AAR -> mavenLocal)
     gradle-plugin/        # 1-line adoption seam
@@ -70,7 +69,7 @@ texure/
 | Blackbox real server (L2) | `cargo build -p texure-server` then `cargo run -p texure-blackbox -- --target mcp-real` | live (#19) |
 | Blackbox full tunnel round-trip (L2) | `cargo build -p texure-server -p companion` then `cargo run -p texure-blackbox -- --target mcp-tunnel` | live (#63, #159) — BB-R1..R16 via real server + fake companion over reverse tunnel; BB-R17 directly probes headless `companion --headless-tunnel` over local WS (companion protocol only; server relay not exercised; keep `companion` headless without `tauri-app`) |
 | Standalone MCP probe (L2) | `python3 tools/test_mcp_client.py --no-build` | live (#94) |
-| Blackbox vs device (L3) | `cargo run -p texure-blackbox -- --target http --url <phone-ip>:<port>` | planned (#1) |
+| Blackbox vs device (L3) | `cargo run -p texure-blackbox -- --target http --url <phone-ip>:<port>` | live (#1, #216) |
 | Server unit tests | `cargo test -p texure-server` | live (#19) |
 | Pairing QR command | `cargo run -p texure-server -- pair [--tunnel-url <wss://host[:port]/path\|domain>]` | live (#59) |
 | Reverse tunnel listener | `cargo run -p texure-server -- --enable-tunnel [--tunnel-port <port>] [--lifecycle-probe]` | live (#60/#61) — opt-in, default port 8766; companion `device_state` RPC shipped in #159 (#121 tracks flipping default) |
