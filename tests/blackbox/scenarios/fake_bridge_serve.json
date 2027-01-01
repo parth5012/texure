@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "name": "fake_bridge_serve",
+  "kind": "scenario",
+  "description": "BB-F2 (NF-3, map 40 #220): texure-blackbox serve binds loopback TCP, rejects missing/wrong bearer tokens (401), accepts configured token, serves /health + /ui-tree + /ws with rev semantics, and refuses wildcard/public bind addresses.",
+  "tags": ["group-f", "nf-3", "write-first"],
+  "steps": [
+    {
+      "action": "fake_bridge_serve",
+      "args": {
+        "scenario": "static_screen"
+      },
+      "expect": {
+        "ok": true,
+        "missing_token_status": 401,
+        "wrong_token_status": 401,
+        "health_ok": true,
+        "ws_rev_bumped": true,
+        "wildcard_bind_rejected": true
+      }
+    }
+  ],
+  "assertions": [
+    {
+      "pred": "state",
+      "target": "bridge",
+      "value": "IDLE"
+    }
+  ]
+}

@@ -91,6 +91,9 @@ pub fn check_scenarios(root_dir: &Path) -> Vec<Finding> {
         // Group X: accessibility & layout stress simulator (map 19 #91)
         "config_stress",
         "config_stress_reset",
+        // Group F: flow export & FakeBridge TCP serve (map 40 #220)
+        "flow_export_replay",
+        "fake_bridge_serve",
     ];
     let allowed_preds = ["exists", "missing", "count_lt", "state", "bounds_of"];
 

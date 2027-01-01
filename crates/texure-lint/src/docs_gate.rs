@@ -67,6 +67,8 @@ pub fn check_docs_gate(root_dir: &Path) -> Vec<Finding> {
         "BB-P1", "BB-P2", "BB-P3", "BB-P4",
         // Group E: uncovered error taxonomy & state-error surfaces (map 23 #145, write-first)
         "BB-E1", "BB-E2", "BB-E3", "BB-E4",
+        // Group F: flow export & FakeBridge TCP serve (map 40 #220, write-first #215)
+        "BB-F1", "BB-F2",
     ];
 
     let mut mapped_bb_ids: std::collections::HashMap<String, usize> =
@@ -74,7 +76,7 @@ pub fn check_docs_gate(root_dir: &Path) -> Vec<Finding> {
     let mut behavior_rows = Vec::new();
 
     static BB_REGEX: std::sync::LazyLock<Regex> =
-        std::sync::LazyLock::new(|| Regex::new(r"BB-(?:[A-C]|R|N|S|L|D|X|P|E)[0-9]+").unwrap());
+        std::sync::LazyLock::new(|| Regex::new(r"BB-(?:[A-C]|R|N|S|L|D|X|P|E|F)[0-9]+").unwrap());
 
     let lines: Vec<&str> = content.lines().collect();
     let mut in_table = false;
@@ -232,6 +234,7 @@ pub fn check_docs_gate(root_dir: &Path) -> Vec<Finding> {
                 "/keypress",
                 "/screenshot",
                 "/ws",
+                "/health",
             ];
             for route in required_routes {
                 if !c_content.contains(route) {
@@ -247,6 +250,182 @@ pub fn check_docs_gate(root_dir: &Path) -> Vec<Finding> {
                     });
                 }
             }
+        }
+    }
+
+    findings.extend(check_nf1_doc_drift(root_dir));
+    findings.extend(check_nf4_g11_blast_radius(root_dir));
+
+    findings
+}
+
+/// NF-1 doc-drift gate (map 40 #220 / #215):
+/// - Every `curl http://<phone-ip>:<port>/<route>` probe in `docs/runbook-device.md`
+///   must exist in `docs/bridge-contract.md` and document Bearer auth.
+/// - `docs/repo-map.md` must not retain stale `(docs phase)` / `#1–#3` headings,
+///   must not reference nonexistent `texure-fakebridge`, and must mark `--target http` live.
+/// - `docs/testing-architecture.md` must not reference nonexistent `texure-fakebridge`.
+pub fn check_nf1_doc_drift(root_dir: &Path) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    let contract_content = match fs::read_to_string(root_dir.join("docs/bridge-contract.md")) {
+        Ok(c) => Some(c),
+        Err(e) => {
+            findings.push(Finding {
+                severity: "FAIL".to_string(),
+                rule: "docs-gate/contract-read-error".to_string(),
+                file: "docs/bridge-contract.md".to_string(),
+                line: 1,
+                message: format!("Failed to read docs/bridge-contract.md: {e}"),
+            });
+            None
+        }
+    };
+
+    let runbook_path = root_dir.join("docs/runbook-device.md");
+    if let Ok(content) = fs::read_to_string(&runbook_path) {
+        static PROBE_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+            Regex::new(r"curl[^\n]*?https?://[^/\s]+(/[a-zA-Z0-9_/-]+)").unwrap()
+        });
+        for (idx, line) in content.lines().enumerate() {
+            if let Some(caps) = PROBE_RE.captures(line) {
+                let route = &caps[1];
+                if let Some(ref c) = contract_content {
+                    if !c.contains(route) {
+                        findings.push(Finding {
+                            severity: "FAIL".to_string(),
+                            rule: "docs-gate/runbook-unimplemented-route".to_string(),
+                            file: "docs/runbook-device.md".to_string(),
+                            line: idx + 1,
+                            message: format!(
+                                "Runbook probe references route '{route}' missing from docs/bridge-contract.md — add '{route}' to the contract or switch probe to a contracted route"
+                            ),
+                        });
+                    }
+                }
+                if !line.contains("Authorization: Bearer") {
+                    findings.push(Finding {
+                        severity: "FAIL".to_string(),
+                        rule: "docs-gate/runbook-probe-missing-auth".to_string(),
+                        file: "docs/runbook-device.md".to_string(),
+                        line: idx + 1,
+                        message: format!(
+                            "Runbook probe '{route}' omits 'Authorization: Bearer <token>' header required by docs/bridge-contract.md"
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    let repo_map_path = root_dir.join("docs/repo-map.md");
+    if let Ok(content) = fs::read_to_string(&repo_map_path) {
+        for (idx, line) in content.lines().enumerate() {
+            if line.contains("(docs phase)") {
+                findings.push(Finding {
+                    severity: "FAIL".to_string(),
+                    rule: "docs-gate/repo-map-stale-heading".to_string(),
+                    file: "docs/repo-map.md".to_string(),
+                    line: idx + 1,
+                    message: "Stale '(docs phase)' heading in docs/repo-map.md — update to current repo layout".to_string(),
+                });
+            }
+            if line.contains("builds land via issues #1–#3") {
+                findings.push(Finding {
+                    severity: "FAIL".to_string(),
+                    rule: "docs-gate/repo-map-stale-heading".to_string(),
+                    file: "docs/repo-map.md".to_string(),
+                    line: idx + 1,
+                    message: "Stale '(builds land via issues #1–#3)' heading in docs/repo-map.md — update to current repo layout".to_string(),
+                });
+            }
+            if line.contains("texure-fakebridge") {
+                findings.push(Finding {
+                    severity: "FAIL".to_string(),
+                    rule: "docs-gate/nonexistent-crate".to_string(),
+                    file: "docs/repo-map.md".to_string(),
+                    line: idx + 1,
+                    message: "References nonexistent crate 'texure-fakebridge' — point at crates/texure-blackbox/src/fake_bridge.rs".to_string(),
+                });
+            }
+            if line.contains("--target http") && line.contains("planned") {
+                findings.push(Finding {
+                    severity: "FAIL".to_string(),
+                    rule: "docs-gate/repo-map-stale-status".to_string(),
+                    file: "docs/repo-map.md".to_string(),
+                    line: idx + 1,
+                    message: "Command '--target http' is marked 'planned' in docs/repo-map.md — flip status to 'live'".to_string(),
+                });
+            }
+        }
+    }
+
+    let testing_arch_path = root_dir.join("docs/testing-architecture.md");
+    if let Ok(content) = fs::read_to_string(&testing_arch_path) {
+        for (idx, line) in content.lines().enumerate() {
+            if line.contains("texure-fakebridge") {
+                findings.push(Finding {
+                    severity: "FAIL".to_string(),
+                    rule: "docs-gate/nonexistent-crate".to_string(),
+                    file: "docs/testing-architecture.md".to_string(),
+                    line: idx + 1,
+                    message: "References nonexistent crate 'texure-fakebridge' — point at crates/texure-blackbox/src/fake_bridge.rs".to_string(),
+                });
+            }
+        }
+    }
+
+    findings
+}
+
+/// NF-4 G11 blast-radius gate (map 40 #220 / #215):
+/// `docs/guardrails.md`, `DECISIONS.md`, and `README.md` must explicitly state
+/// that bearer-token compromise grants arbitrary SQL via `/state/db/exec` and
+/// outbound HTTP via `/network/execute`, and note the `wss://` companion tunnel
+/// / no-TLS-retrofit accepted threat model.
+pub fn check_nf4_g11_blast_radius(root_dir: &Path) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    let targets = [
+        ("docs/guardrails.md", "G11 blast-radius note"),
+        ("DECISIONS.md", "G11 blast-radius decision entry"),
+        ("README.md", "Security section with G11 blast-radius note"),
+    ];
+
+    for (rel_path, desc) in targets {
+        let full = root_dir.join(rel_path);
+        let content = match fs::read_to_string(&full) {
+            Ok(c) => c,
+            Err(_) => {
+                findings.push(Finding {
+                    severity: "FAIL".to_string(),
+                    rule: "docs-gate/g11-blast-radius-missing".to_string(),
+                    file: rel_path.to_string(),
+                    line: 1,
+                    message: format!("Missing {rel_path} required for {desc}"),
+                });
+                continue;
+            }
+        };
+
+        let missing: Vec<&str> = [
+            "/state/db/exec",
+            "/network/execute",
+            "wss://",
+        ]
+        .into_iter()
+        .filter(|needle| !content.contains(needle))
+        .collect();
+
+        if !missing.is_empty() {
+            findings.push(Finding {
+                severity: "FAIL".to_string(),
+                rule: "docs-gate/g11-blast-radius-incomplete".to_string(),
+                file: rel_path.to_string(),
+                line: 1,
+                message: format!(
+                    "{desc} in {rel_path} is missing required term(s): {} — explicitly document bearer-token blast radius (/state/db/exec SQL, /network/execute outbound HTTP) and wss:// companion tunnel (no TLS retrofit)",
+                    missing.join(", ")
+                ),
+            });
         }
     }
 

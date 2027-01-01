@@ -661,3 +661,15 @@ Full LLD for Gradle plugin: [docs/lld-plugin.md](docs/lld-plugin.md).
    - *Alternatives rejected:* aligning `human_win` to `IDLE` (near-duplicate scenarios); merging into one (loses the independent assertions).
 
 **Constraints kept:** 6 MCP tools, 16 wire error codes, `schema_version: 1` unchanged. No new error codes.
+
+---
+
+## 2026-12-20 (Wayfinder Map 40 / #220, grilling #214: Unmapped follow-ups — `/health`, flow export, `serve`, Group F)
+
+**What:** Freeze scope for NF-1..NF-4 before tests and implementation (user reply: `1a`, `accept oters`).
+
+1. **Additive `GET /health` route (decision 1A).** Rather than removing the `/health` probe from `docs/runbook-device.md`, add `GET /health` to `docs/bridge-contract.md`, `BridgeServer.kt`, and `fake_bridge.rs`. Requires `Authorization: Bearer <token>`, bypasses the single-flight lock (control-plane), and returns `{ "ok": true, "rev": <n> }`. `schema_version` stays `1`; no new MCP tool (G7 6-tool freeze).
+2. **Group F test IDs (`BB-F1`..`BB-F2`).** Register `BB-F1` (NF-2 versionable YAML/codemode export + replay) and `BB-F2` (NF-3 `texure-blackbox serve` over loopback/LAN TCP) in `docs/behavior-spec.md`, `docs_gate.rs`, and `texure-blackbox` (`write_first: true` in #215). NF-1 and NF-4 are enforced by `docs_gate.rs` assertions.
+3. **NF-2 YAML export/replay with zero new Cargo dependencies.** Export/parse a flat Maestro-style YAML (`schema_version: 1`, `name`, `steps` with `$tree.rev` verify-at-execute) in `crates/texure-blackbox/src/recording.rs` alongside JSON scenario and TypeScript codemode outputs. Add `--yaml-out` on `record` and auto-detect `.yaml`/`.yml` on `replay`.
+4. **NF-3 `texure-blackbox serve`.** Add `Commands::Serve` wrapping `FakeBridgeServer` with `--port` (default `8765`), `--scenario` (default `static_screen`), `--bind` (default `127.0.0.1`), `--token`, and `--root` (default `.`). Token precedence: `--token` -> `TEXURE_TOKEN` -> `~/.config/texure/config.toml` (fail fast if missing). Accept loopback and RFC1918 private LAN IPs only; refuse `0.0.0.0`, `::`, and public IPs (preserving G11).
+5. **Phase 2 PR mode.** Single-PR mode on `wf/220-unmapped-followups` (atomic commits per ticket, self-review loop per code/test ticket, one PR to `main`, never merge from babysit).

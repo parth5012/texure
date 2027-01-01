@@ -124,6 +124,9 @@ impl Scenario {
             // Group X: accessibility & layout stress simulation (map 19 #91)
             "config_stress",
             "config_stress_reset",
+            // Group F: flow export & FakeBridge TCP serve (map 40 #220)
+            "flow_export_replay",
+            "fake_bridge_serve",
         ];
 
         for step in &self.steps {
