@@ -747,6 +747,8 @@ async fn run_mcp_real_test(_test: &TestDef, scenario: &Scenario, root_dir: &Path
                 | "notification_cancel"
                 | "config_stress"
                 | "config_stress_reset"
+                | "flow_export_replay"
+                | "fake_bridge_serve"
         )
     }) {
         return Err((
@@ -3896,6 +3898,133 @@ async fn run_http_fake_test(_test: &TestDef, scenario: &Scenario, root_dir: &Pat
                     return Err((steps, format!("config_stress_reset failed: {e}")));
                 }
             },
+            "flow_export_replay" => {
+                let sc_name = step
+                    .args
+                    .get("scenario")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("static_screen");
+                let mut src = match FakeBridgeServer::start(FakeBridgeConfig {
+                    scenario_name: sc_name.to_string(),
+                    root_dir: root_dir.to_string_lossy().to_string(),
+                    port: 0,
+                    token: "test-token".to_string(),
+                })
+                .await
+                {
+                    Ok(s) => s,
+                    Err(e) => {
+                        server.stop();
+                        return Err((steps, format!("flow_export_replay source start failed: {e}")));
+                    }
+                };
+                let src_client = HttpBridgeClient::new(
+                    format!("http://127.0.0.1:{}", src.addr.port()),
+                    Some("test-token".to_string()),
+                )
+                .with_client_id("bb-f1-record");
+
+                let recorded = async {
+                    src_client.recording_start().await?;
+                    let initial_tree = src_client.get_ui_tree(None, None).await?;
+                    let rev = initial_tree.get("rev").and_then(|r| r.as_u64()).unwrap_or(0);
+                    src_client.tap(0, rev, None).await?;
+                    let export = src_client.recording_export().await?;
+                    src_client.recording_stop().await?;
+                    let final_tree = src_client.get_ui_tree(None, None).await?;
+                    Ok::<_, HttpBridgeError>((export, final_tree))
+                }
+                .await;
+                src.stop();
+
+                let (export, src_final_tree) = match recorded {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        server.stop();
+                        return Err((steps, format!("flow_export_replay record failed: {e}")));
+                    }
+                };
+
+                let yaml = match crate::recording::export_to_yaml(&export, "flow_export_replay") {
+                    Ok(y) => y,
+                    Err(e) => {
+                        server.stop();
+                        return Err((steps, format!("flow_export_replay yaml export failed: {e}")));
+                    }
+                };
+                let codemode =
+                    crate::recording::export_to_codemode(&export, "flow_export_replay");
+                if !codemode.contains("callTool(\"device_tree\"")
+                    || !codemode.contains("callTool(\"tap\"")
+                {
+                    server.stop();
+                    return Err((
+                        steps,
+                        "flow_export_replay codemode missing expected MCP tool calls".to_string(),
+                    ));
+                }
+                let parsed = match crate::recording::import_from_yaml(&yaml) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        server.stop();
+                        return Err((steps, format!("flow_export_replay yaml import failed: {e}")));
+                    }
+                };
+
+                let mut replay_srv = match FakeBridgeServer::start(FakeBridgeConfig {
+                    scenario_name: sc_name.to_string(),
+                    root_dir: root_dir.to_string_lossy().to_string(),
+                    port: 0,
+                    token: "test-token".to_string(),
+                })
+                .await
+                {
+                    Ok(s) => s,
+                    Err(e) => {
+                        server.stop();
+                        return Err((steps, format!("flow_export_replay target start failed: {e}")));
+                    }
+                };
+                let tgt_client = HttpBridgeClient::new(
+                    format!("http://127.0.0.1:{}", replay_srv.addr.port()),
+                    Some("test-token".to_string()),
+                )
+                .with_client_id("bb-f1-replay");
+                let report = crate::recording::replay_scenario(&parsed, &tgt_client).await;
+                let tgt_final_tree = tgt_client.get_ui_tree(None, None).await;
+                replay_srv.stop();
+
+                let tgt_final_tree = match tgt_final_tree {
+                    Ok(t) => t,
+                    Err(e) => {
+                        server.stop();
+                        return Err((
+                            steps,
+                            format!("flow_export_replay target tree fetch failed: {e}"),
+                        ));
+                    }
+                };
+
+                let same_final_tree = src_final_tree.get("nodes") == tgt_final_tree.get("nodes")
+                    && src_final_tree.get("window") == tgt_final_tree.get("window");
+                last_response = json!({
+                    "ok": report.pass_rate == 1.0 && same_final_tree,
+                    "yaml_schema_version": parsed.schema_version,
+                    "same_final_tree": same_final_tree,
+                    "pass_rate": report.pass_rate,
+                    "codemode_bytes": codemode.len(),
+                });
+                push_step(
+                    &mut steps,
+                    idx,
+                    &step.action,
+                    Some(&step.args),
+                    &last_response,
+                    None,
+                    None,
+                    offset_ms,
+                );
+            }
             other => {
                 server.stop();
                 return Err((
