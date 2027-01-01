@@ -69,8 +69,8 @@ fn parse_yaml_scalar(raw: &str) -> Result<Value, String> {
         return Ok(Value::Bool(false));
     }
     if t.starts_with('"') {
-        let s: String =
-            serde_json::from_str(t).map_err(|e| format!("invalid double-quoted scalar {t}: {e}"))?;
+        let s: String = serde_json::from_str(t)
+            .map_err(|e| format!("invalid double-quoted scalar {t}: {e}"))?;
         return Ok(Value::String(s));
     }
     if let Some(inner) = t.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
@@ -121,9 +121,9 @@ pub fn import_from_yaml(yaml: &str) -> Result<Scenario, String> {
             let val = v.trim();
             match key {
                 "schema_version" => {
-                    let parsed = val
-                        .parse::<u32>()
-                        .map_err(|_| format!("yaml line {line_no}: invalid schema_version '{val}'"))?;
+                    let parsed = val.parse::<u32>().map_err(|_| {
+                        format!("yaml line {line_no}: invalid schema_version '{val}'")
+                    })?;
                     schema_version = Some(parsed);
                 }
                 "name" => {
@@ -147,7 +147,9 @@ pub fn import_from_yaml(yaml: &str) -> Result<Scenario, String> {
                     in_steps = true;
                 }
                 other => {
-                    return Err(format!("yaml line {line_no}: unknown top-level key '{other}'"));
+                    return Err(format!(
+                        "yaml line {line_no}: unknown top-level key '{other}'"
+                    ));
                 }
             }
             continue;

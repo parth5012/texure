@@ -170,11 +170,7 @@ impl FakeBridgeServer {
     pub async fn start(
         config: FakeBridgeConfig,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        Self::start_with_bind(
-            config,
-            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-        )
-        .await
+        Self::start_with_bind(config, std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)).await
     }
 
     pub async fn start_with_bind(
