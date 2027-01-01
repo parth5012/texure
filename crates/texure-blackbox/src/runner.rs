@@ -4025,6 +4025,194 @@ async fn run_http_fake_test(_test: &TestDef, scenario: &Scenario, root_dir: &Pat
                     offset_ms,
                 );
             }
+            "fake_bridge_serve" => {
+                use futures_util::StreamExt;
+                use std::io::{BufRead, BufReader};
+                use std::process::{Command, Stdio};
+                use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+                let sc_name = step
+                    .args
+                    .get("scenario")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("static_screen");
+                let exe = match std::env::current_exe() {
+                    Ok(p) => p,
+                    Err(e) => {
+                        server.stop();
+                        return Err((steps, format!("fake_bridge_serve current_exe failed: {e}")));
+                    }
+                };
+                let wildcard_status = Command::new(&exe)
+                    .args([
+                        "serve",
+                        "--port",
+                        "0",
+                        "--bind",
+                        "0.0.0.0",
+                        "--token",
+                        "serve-test-token",
+                    ])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                let wildcard_bind_rejected = wildcard_status.is_ok_and(|s| !s.success());
+
+                let listener = match std::net::TcpListener::bind("127.0.0.1:0") {
+                    Ok(l) => l,
+                    Err(e) => {
+                        server.stop();
+                        return Err((steps, format!("fake_bridge_serve port probe failed: {e}")));
+                    }
+                };
+                let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
+                drop(listener);
+
+                let mut child = match Command::new(&exe)
+                    .args([
+                        "serve",
+                        "--port",
+                        &port.to_string(),
+                        "--scenario",
+                        sc_name,
+                        "--bind",
+                        "127.0.0.1",
+                        "--token",
+                        "serve-test-token",
+                        "--root",
+                        &root_dir.to_string_lossy(),
+                    ])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    Ok(c) => c,
+                    Err(e) => {
+                        server.stop();
+                        return Err((steps, format!("fake_bridge_serve spawn failed: {e}")));
+                    }
+                };
+
+                let ready_line = child.stdout.take().and_then(|out| {
+                    let mut line = String::new();
+                    BufReader::new(out).read_line(&mut line).ok().map(|_| line)
+                });
+                if !ready_line
+                    .as_deref()
+                    .is_some_and(|l| l.contains("listening on http://127.0.0.1:"))
+                {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    server.stop();
+                    return Err((
+                        steps,
+                        format!("fake_bridge_serve did not report ready: {ready_line:?}"),
+                    ));
+                }
+
+                let base = format!("http://127.0.0.1:{port}");
+                let http = reqwest::Client::new();
+                let missing_status = http
+                    .get(format!("{base}/health"))
+                    .send()
+                    .await
+                    .map(|r| r.status().as_u16())
+                    .unwrap_or(0);
+                let wrong_status = http
+                    .get(format!("{base}/health"))
+                    .header("Authorization", "Bearer wrong-token")
+                    .send()
+                    .await
+                    .map(|r| r.status().as_u16())
+                    .unwrap_or(0);
+                let health_json: Value = match http
+                    .get(format!("{base}/health"))
+                    .header("Authorization", "Bearer serve-test-token")
+                    .send()
+                    .await
+                {
+                    Ok(r) if r.status().as_u16() == 200 => r.json().await.unwrap_or(Value::Null),
+                    _ => Value::Null,
+                };
+                let health_ok = health_json.get("ok").and_then(|v| v.as_bool()) == Some(true);
+
+                let tree_json: Value = match http
+                    .get(format!("{base}/ui-tree"))
+                    .header("Authorization", "Bearer serve-test-token")
+                    .send()
+                    .await
+                {
+                    Ok(r) if r.status().as_u16() == 200 => r.json().await.unwrap_or(Value::Null),
+                    _ => Value::Null,
+                };
+                let initial_rev = tree_json.get("rev").and_then(|v| v.as_u64()).unwrap_or(0);
+
+                let mut ws_req = format!("ws://127.0.0.1:{port}/ws")
+                    .into_client_request()
+                    .expect("valid ws url");
+                ws_req.headers_mut().insert(
+                    "Authorization",
+                    "Bearer serve-test-token".parse().unwrap(),
+                );
+                let ws_rev_bumped = match tokio_tungstenite::connect_async(ws_req).await {
+                    Ok((mut ws, _)) => {
+                        let _ = http
+                            .post(format!("{base}/tap"))
+                            .header("Authorization", "Bearer serve-test-token")
+                            .header("X-Texure-Client-Id", "bb-f2-ws-probe")
+                            .json(&json!({ "node": 0, "rev": initial_rev }))
+                            .send()
+                            .await;
+                        match tokio::time::timeout(
+                            std::time::Duration::from_secs(2),
+                            ws.next(),
+                        )
+                        .await
+                        {
+                            Ok(Some(Ok(msg))) => {
+                                if let Ok(txt) = msg.into_text() {
+                                    serde_json::from_str::<Value>(&txt).is_ok_and(|ev| {
+                                        ev.get("type").and_then(|t| t.as_str())
+                                            == Some("tree_changed")
+                                            && ev.get("rev").and_then(|r| r.as_u64()).unwrap_or(0)
+                                                > initial_rev
+                                    })
+                                } else {
+                                    false
+                                }
+                            }
+                            _ => false,
+                        }
+                    }
+                    Err(_) => false,
+                };
+
+                let _ = child.kill();
+                let _ = child.wait();
+
+                last_response = json!({
+                    "ok": missing_status == 401
+                        && wrong_status == 401
+                        && health_ok
+                        && ws_rev_bumped
+                        && wildcard_bind_rejected,
+                    "missing_token_status": missing_status,
+                    "wrong_token_status": wrong_status,
+                    "health_ok": health_ok,
+                    "ws_rev_bumped": ws_rev_bumped,
+                    "wildcard_bind_rejected": wildcard_bind_rejected,
+                });
+                push_step(
+                    &mut steps,
+                    idx,
+                    &step.action,
+                    Some(&step.args),
+                    &last_response,
+                    None,
+                    None,
+                    offset_ms,
+                );
+            }
             other => {
                 server.stop();
                 return Err((
