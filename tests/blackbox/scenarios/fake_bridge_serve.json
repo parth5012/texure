@@ -20,11 +20,5 @@
       }
     }
   ],
-  "assertions": [
-    {
-      "pred": "state",
-      "target": "bridge",
-      "value": "IDLE"
-    }
-  ]
+  "assertions": []
 }

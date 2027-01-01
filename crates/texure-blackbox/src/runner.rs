@@ -4015,10 +4015,28 @@ async fn run_http_fake_test(_test: &TestDef, scenario: &Scenario, root_dir: &Pat
 
                 let same_final_tree = src_final_tree.get("nodes") == tgt_final_tree.get("nodes")
                     && src_final_tree.get("window") == tgt_final_tree.get("window");
+                let src_final_rev = src_final_tree
+                    .get("rev")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let tgt_final_rev = tgt_final_tree
+                    .get("rev")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let tap_node = parsed
+                    .steps
+                    .iter()
+                    .find(|s| s.action == "tap")
+                    .and_then(|s| s.args.get("node"))
+                    .and_then(|v| v.as_u64());
+                let rev_matched = tgt_final_rev == src_final_rev && tgt_final_rev > 42;
                 last_response = json!({
-                    "ok": report.pass_rate == 1.0 && same_final_tree,
+                    "ok": report.pass_rate == 1.0 && same_final_tree && rev_matched,
                     "yaml_schema_version": parsed.schema_version,
                     "same_final_tree": same_final_tree,
+                    "rev_matched": rev_matched,
+                    "exported_steps": parsed.steps.len(),
+                    "tap_node": tap_node,
                     "pass_rate": report.pass_rate,
                     "codemode_bytes": codemode.len(),
                 });
@@ -4051,7 +4069,7 @@ async fn run_http_fake_test(_test: &TestDef, scenario: &Scenario, root_dir: &Pat
                         return Err((steps, format!("fake_bridge_serve current_exe failed: {e}")));
                     }
                 };
-                let wildcard_status = Command::new(&exe)
+                let wildcard_bind_rejected = match Command::new(&exe)
                     .args([
                         "serve",
                         "--port",
@@ -4063,8 +4081,27 @@ async fn run_http_fake_test(_test: &TestDef, scenario: &Scenario, root_dir: &Pat
                     ])
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
-                    .status();
-                let wildcard_bind_rejected = wildcard_status.is_ok_and(|s| !s.success());
+                    .spawn()
+                {
+                    Ok(mut probe_child) => {
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_secs(3);
+                        loop {
+                            match probe_child.try_wait() {
+                                Ok(Some(status)) => break !status.success(),
+                                Ok(None) if std::time::Instant::now() < deadline => {
+                                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                                }
+                                _ => {
+                                    let _ = probe_child.kill();
+                                    let _ = probe_child.wait();
+                                    break false;
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => false,
+                };
 
                 let listener = match std::net::TcpListener::bind("127.0.0.1:0") {
                     Ok(l) => l,
@@ -4102,8 +4139,15 @@ async fn run_http_fake_test(_test: &TestDef, scenario: &Scenario, root_dir: &Pat
                 };
 
                 let ready_line = child.stdout.take().and_then(|out| {
-                    let mut line = String::new();
-                    BufReader::new(out).read_line(&mut line).ok().map(|_| line)
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    std::thread::spawn(move || {
+                        let mut line = String::new();
+                        let res = BufReader::new(out).read_line(&mut line).ok().map(|_| line);
+                        let _ = tx.send(res);
+                    });
+                    rx.recv_timeout(std::time::Duration::from_secs(5))
+                        .ok()
+                        .flatten()
                 });
                 if !ready_line
                     .as_deref()

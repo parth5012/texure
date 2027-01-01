@@ -19,7 +19,7 @@ Docs and decisions first. See [ARCHITECTURE.md](ARCHITECTURE.md), [ROADMAP.md](R
 
 ## Security
 
-The debug bridge listens on LAN/loopback only (`G11`) with **no TLS retrofit** on the in-app HTTP server. Keep port `8765` off untrusted or public networks: compromising the bearer token grants **arbitrary SQL execution** via `POST /state/db/exec` and **arbitrary outbound HTTP requests** via `POST /network/execute` (in addition to UI inspection and input). For remote unattended devices, use the outbound TLS-encrypted `wss://` companion tunnel. Release builds never contain bridge code (`G1`).
+The debug bridge is intended for LAN/loopback use (`G11`) with **no TLS retrofit** on the in-app HTTP server. When LAN permission is not blocked, the bridge binds all network interfaces. Keep port `8765` off untrusted or public networks: compromising the bearer token grants **arbitrary SQL execution** via `POST /state/db/exec` and **arbitrary outbound HTTP requests** via `POST /network/execute` (in addition to UI inspection and input). For remote unattended devices, use the outbound TLS-encrypted `wss://` companion tunnel. Release builds never contain bridge code (`G1`).
 
 ## License
 
