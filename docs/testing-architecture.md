@@ -22,7 +22,7 @@ Build:
 
 ## 2. FakeBridge — the second adapter (decision maker)
 
-One adapter means a hypothetical seam; two make it real. Build an **in-memory fake bridge** (`texure-fakebridge`, Rust, behind a cargo feature or separate crate) that satisfies the exact HTTP contract `/ui-tree`, `/tap`, `/type`, `/keypress`, `/screenshot`, `/back`, `/ws`.
+One adapter means a hypothetical seam; two make it real. Build an **in-memory fake bridge** (`crates/texure-blackbox/src/fake_bridge.rs`) that satisfies the exact HTTP contract `/ui-tree`, `/tap`, `/type`, `/keypress`, `/screenshot`, `/back`, `/health`, `/ws`.
 
 It can serve **scripted scenarios**:
 - `static_screen` — fixed tree, perfect for happy paths.

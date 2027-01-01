@@ -303,6 +303,13 @@ class BridgeServer(
             )
         }
 
+        // 1d. Control-plane liveness probe (Map 40 / #220, HITL #214 decision 1A):
+        // authenticated, obeys LAN-permission refusal above, never acquires or
+        // contends for the single-flight lock.
+        if (method == Method.GET && uri == "/health") {
+            return handleGetHealth()
+        }
+
         // 2. Concurrency: single-flight lock. Workflow recording control routes are
         //    control-plane and exempt (BB-B12): the CLI `record` session drives the
         //    bridge while tool traffic stays locked by its own owner.
@@ -466,6 +473,16 @@ class BridgeServer(
         } finally {
             lockedHandle?.let { releaseHeaderlessOwner(it, isHeaderless) }
         }
+    }
+
+    private fun handleGetHealth(): Response {
+        return jsonResponse(
+            Response.Status.OK,
+            JSONObject().apply {
+                put("ok", true)
+                put("rev", treeExtractor.getRev())
+            }
+        )
     }
 
     // --- Notification simulation routes (map #87, ticket #85) ---

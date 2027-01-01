@@ -57,8 +57,8 @@ Launch VelaVoice on phone. Debug overlay visible (URL `http://<phone-ip>:<port>`
 
 ### B4. PC probe
 ```
-curl http://<phone-ip>:<port>/health    (named per contract; route list is the authority in docs/bridge-contract.md)
-# expect ok:true or 200 JSON
+curl -H "Authorization: Bearer <token>" http://<phone-ip>:8765/health
+# expect 200 JSON: {"ok":true,"rev":<n>} (contract route in docs/bridge-contract.md; control-plane, does not take single-flight lock)
 ```
 Red: check state machine in docs/behavior-spec.md (bridge must be in connected-pairable state).
 

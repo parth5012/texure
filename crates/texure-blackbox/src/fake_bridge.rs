@@ -822,7 +822,8 @@ async fn route_request(
         );
     }
 
-    if !is_observer {
+    let is_health = method == "GET" && path == "/health";
+    if !is_observer && !is_health {
         let mut owner_guard = state.active_owner.lock().await;
         if let Some(ref owner) = *owner_guard {
             if owner != client_ip && state.scenario_name != "lock_release" {
@@ -846,6 +847,17 @@ async fn route_request(
     }
 
     match (method, path) {
+        ("GET", "/health") => {
+            let body = json!({
+                "ok": true,
+                "rev": state.rev.load(Ordering::SeqCst),
+            });
+            (
+                "200 OK",
+                vec![("Content-Type", "application/json".to_string())],
+                serde_json::to_vec(&body).unwrap(),
+            )
+        }
         ("GET", "/ui-tree") => {
             if state.device_locked.load(Ordering::SeqCst) {
                 return contract_error_response("400 Bad Request", ErrorCode::DeviceLocked, None);
