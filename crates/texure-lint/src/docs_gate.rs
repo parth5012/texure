@@ -353,7 +353,19 @@ pub fn check_nf1_doc_drift(root_dir: &Path) -> Vec<Finding> {
                     rule: "docs-gate/repo-map-stale-status".to_string(),
                     file: "docs/repo-map.md".to_string(),
                     line: idx + 1,
-                    message: "Command '--target http' is marked 'planned' in docs/repo-map.md — flip status to 'live'".to_string(),
+                    message: "Command '--target http' is marked 'planned' in docs/repo-map.md — label it FakeBridge-only to match runner.rs".to_string(),
+                });
+            }
+            if line.contains("--target http")
+                && line.contains("vs device")
+                && !line.contains("FakeBridge-only")
+            {
+                findings.push(Finding {
+                    severity: "FAIL".to_string(),
+                    rule: "docs-gate/repo-map-misleading-target-http".to_string(),
+                    file: "docs/repo-map.md".to_string(),
+                    line: idx + 1,
+                    message: "Command '--target http' runs FakeBridge in runner.rs — label it FakeBridge-only instead of 'vs device'".to_string(),
                 });
             }
         }

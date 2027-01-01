@@ -1492,7 +1492,7 @@ pub(crate) fn parse_config_token(content: &str) -> Option<String> {
                 }
             } else if let Some(prof) = section.strip_prefix("profiles.") {
                 if key == "token" {
-                    profile_tokens.insert(prof.trim().to_string(), val);
+                    profile_tokens.insert(strip_toml_string(prof), val);
                 }
             }
         }
@@ -1513,21 +1513,44 @@ fn default_config_path() -> Option<PathBuf> {
             return Some(PathBuf::from(t));
         }
     }
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        let t = xdg.trim();
-        if !t.is_empty() {
-            return Some(PathBuf::from(t).join("texure").join("config.toml"));
-        }
+    #[cfg(target_os = "windows")]
+    {
+        return std::env::var("APPDATA")
+            .ok()
+            .filter(|a| !a.trim().is_empty())
+            .map(|a| PathBuf::from(a).join("texure").join("config.toml"));
     }
-    std::env::var("HOME")
-        .ok()
-        .filter(|h| !h.trim().is_empty())
-        .map(|h| {
-            PathBuf::from(h)
-                .join(".config")
-                .join("texure")
-                .join("config.toml")
-        })
+    #[cfg(target_os = "macos")]
+    {
+        return std::env::var("HOME")
+            .ok()
+            .filter(|h| !h.trim().is_empty())
+            .map(|h| {
+                PathBuf::from(h)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("texure")
+                    .join("config.toml")
+            });
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+            let t = xdg.trim();
+            if !t.is_empty() {
+                return Some(PathBuf::from(t).join("texure").join("config.toml"));
+            }
+        }
+        std::env::var("HOME")
+            .ok()
+            .filter(|h| !h.trim().is_empty())
+            .map(|h| {
+                PathBuf::from(h)
+                    .join(".config")
+                    .join("texure")
+                    .join("config.toml")
+            })
+    }
 }
 
 fn resolve_serve_token(cli_token: Option<String>) -> Result<String, String> {
@@ -1806,5 +1829,28 @@ token = "prof-tok"
 
         let top_only = "token = \"only-top\"\n";
         assert_eq!(parse_config_token(top_only).as_deref(), Some("only-top"));
+
+        let quoted = r#"
+active_profile = "phone"
+
+[profiles."phone"]
+token = "quoted-prof-tok"
+"#;
+        assert_eq!(
+            parse_config_token(quoted).as_deref(),
+            Some("quoted-prof-tok")
+        );
+
+        let quoted_with_top = r#"
+token = "top-tok"
+active_profile = "phone"
+
+[profiles."phone"]
+token = "quoted-prof-tok"
+"#;
+        assert_eq!(
+            parse_config_token(quoted_with_top).as_deref(),
+            Some("quoted-prof-tok")
+        );
     }
 }

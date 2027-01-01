@@ -13,7 +13,10 @@
       "expect": {
         "ok": true,
         "yaml_schema_version": 1,
-        "same_final_tree": true
+        "same_final_tree": true,
+        "rev_matched": true,
+        "exported_steps": 2,
+        "tap_node": 0
       }
     }
   ],
