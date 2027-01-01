@@ -52,6 +52,10 @@ enum Commands {
         /// Codemode script output (default: <out>.codemode.ts)
         #[arg(long)]
         codemode_out: Option<PathBuf>,
+
+        /// Maestro-style YAML flow output (default: <out>.yaml unless --out is .yaml/.yml)
+        #[arg(long)]
+        yaml_out: Option<PathBuf>,
     },
 
     /// Deterministically replay a recorded scenario and report pass-rate.
@@ -816,7 +820,7 @@ pub fn get_all_tests() -> Vec<TestDef> {
             scenario_file: "flow_export_replay.json".to_string(),
             target: "mcp-fake".to_string(),
             is_device: false,
-            write_first: true,
+            write_first: false,
         },
         TestDef {
             id: "BB-F2".to_string(),
@@ -846,7 +850,8 @@ async fn main() {
                 out,
                 duration_secs,
                 codemode_out,
-            } => run_record(&url, token, out, duration_secs, codemode_out).await,
+                yaml_out,
+            } => run_record(&url, token, out, duration_secs, codemode_out, yaml_out).await,
             Commands::Replay {
                 scenario,
                 target,
@@ -1174,6 +1179,7 @@ async fn run_record(
     out: PathBuf,
     duration_secs: Option<u64>,
     codemode_out: Option<PathBuf>,
+    yaml_out: Option<PathBuf>,
 ) -> i32 {
     let token = match token {
         Some(t) if !t.is_empty() => t,
@@ -1231,14 +1237,45 @@ async fn run_record(
     if let Some(parent) = out.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    if let Err(e) = fs::write(
-        &out,
-        serde_json::to_string_pretty(&scenario).unwrap_or_default(),
-    ) {
-        eprintln!("record: failed to write {}: {e}", out.display());
-        return 1;
+    let out_is_yaml = out
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("yaml") || e.eq_ignore_ascii_case("yml"));
+    let yaml_text = recording::export_scenario_to_yaml(&scenario);
+
+    if out_is_yaml {
+        if let Err(e) = fs::write(&out, &yaml_text) {
+            eprintln!("record: failed to write {}: {e}", out.display());
+            return 1;
+        }
+        println!("yaml flow written to {}", out.display());
+    } else {
+        if let Err(e) = fs::write(
+            &out,
+            serde_json::to_string_pretty(&scenario).unwrap_or_default(),
+        ) {
+            eprintln!("record: failed to write {}: {e}", out.display());
+            return 1;
+        }
+        println!("scenario written to {}", out.display());
+
+        let yaml_path = yaml_out.unwrap_or_else(|| {
+            let mut p = out.clone();
+            p.set_extension("yaml");
+            p
+        });
+        if let Some(parent) = yaml_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Err(e) = fs::write(&yaml_path, &yaml_text) {
+            eprintln!(
+                "record: failed to write yaml flow {}: {e}",
+                yaml_path.display()
+            );
+            return 1;
+        }
+        println!("yaml flow written to {}", yaml_path.display());
     }
-    println!("scenario written to {}", out.display());
 
     let codemode_path = codemode_out.unwrap_or_else(|| {
         let mut p = out.clone();
@@ -1263,13 +1300,13 @@ async fn run_record(
 /// Deterministic pass-rate is printed; failures emit an evidence bundle
 /// under tmp/evidence/replay-<scenario>/ and exit 1.
 async fn run_replay(
-    scenario_path: &PathBuf,
+    scenario_path: &Path,
     target: &str,
     url: &str,
     token: Option<String>,
     report: Option<PathBuf>,
 ) -> i32 {
-    let scenario = match scenario::Scenario::load_from_file(scenario_path) {
+    let scenario = match recording::load_scenario_from_path(scenario_path) {
         Ok(s) => s,
         Err(e) => {
             eprintln!(

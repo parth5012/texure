@@ -9,6 +9,227 @@ use crate::client_http::HttpBridgeClient;
 use crate::scenario::{Assertion, Scenario, Step};
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+/// Serializes a `Scenario` to a flat, versionable Maestro-style YAML flow
+/// (`schema_version: 1`, `name`, `kind`, `steps`) without external YAML crates.
+pub fn export_scenario_to_yaml(scenario: &Scenario) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("schema_version: {}\n", scenario.schema_version));
+    out.push_str(&format!(
+        "name: {}\n",
+        serde_json::to_string(&scenario.name).unwrap_or_else(|_| "\"\"".to_string())
+    ));
+    out.push_str(&format!(
+        "kind: {}\n",
+        serde_json::to_string(&scenario.kind).unwrap_or_else(|_| "\"scenario\"".to_string())
+    ));
+    if let Some(ref desc) = scenario.description {
+        out.push_str(&format!(
+            "description: {}\n",
+            serde_json::to_string(desc).unwrap_or_else(|_| "\"\"".to_string())
+        ));
+    }
+    out.push_str("steps:\n");
+    for step in &scenario.steps {
+        out.push_str(&format!(
+            "  - action: {}\n",
+            serde_json::to_string(&step.action).unwrap_or_else(|_| "\"\"".to_string())
+        ));
+        if let Some(map) = step.args.as_object() {
+            let sorted: BTreeMap<&String, &Value> = map.iter().collect();
+            for (k, v) in sorted {
+                out.push_str(&format!("    {k}: {}\n", format_yaml_scalar(v)));
+            }
+        }
+    }
+    out
+}
+
+fn format_yaml_scalar(val: &Value) -> String {
+    match val {
+        Value::Null => "null".to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string()),
+        other => serde_json::to_string(other).unwrap_or_else(|_| "null".to_string()),
+    }
+}
+
+fn parse_yaml_scalar(raw: &str) -> Result<Value, String> {
+    let t = raw.trim();
+    if t.is_empty() || t == "null" || t == "~" {
+        return Ok(Value::Null);
+    }
+    if t == "true" {
+        return Ok(Value::Bool(true));
+    }
+    if t == "false" {
+        return Ok(Value::Bool(false));
+    }
+    if t.starts_with('"') {
+        let s: String =
+            serde_json::from_str(t).map_err(|e| format!("invalid double-quoted scalar {t}: {e}"))?;
+        return Ok(Value::String(s));
+    }
+    if let Some(inner) = t.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        return Ok(Value::String(inner.replace("''", "'")));
+    }
+    if let Ok(u) = t.parse::<u64>() {
+        return Ok(json!(u));
+    }
+    if let Ok(i) = t.parse::<i64>() {
+        return Ok(json!(i));
+    }
+    if let Ok(f) = t.parse::<f64>() {
+        return Ok(json!(f));
+    }
+    Ok(Value::String(t.to_string()))
+}
+
+/// Converts a `/recording/export` trace directly into a Maestro-style YAML flow.
+pub fn export_to_yaml(trace: &Value, name: &str) -> Result<String, String> {
+    let scenario = export_to_scenario(trace, name)?;
+    Ok(export_scenario_to_yaml(&scenario))
+}
+
+/// Parses a flat Maestro-style YAML flow emitted by `export_scenario_to_yaml`
+/// back into a validated `Scenario`.
+pub fn import_from_yaml(yaml: &str) -> Result<Scenario, String> {
+    let mut schema_version: Option<u32> = None;
+    let mut name: Option<String> = None;
+    let mut kind = "scenario".to_string();
+    let mut description: Option<String> = None;
+    let mut steps: Vec<Step> = Vec::new();
+    let mut in_steps = false;
+
+    for (line_idx, raw_line) in yaml.lines().enumerate() {
+        let line_no = line_idx + 1;
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = raw_line.len() - raw_line.trim_start().len();
+
+        if indent == 0 {
+            in_steps = false;
+            let (k, v) = trimmed
+                .split_once(':')
+                .ok_or_else(|| format!("yaml line {line_no}: expected key: value"))?;
+            let key = k.trim();
+            let val = v.trim();
+            match key {
+                "schema_version" => {
+                    let parsed = val
+                        .parse::<u32>()
+                        .map_err(|_| format!("yaml line {line_no}: invalid schema_version '{val}'"))?;
+                    schema_version = Some(parsed);
+                }
+                "name" => {
+                    name = Some(
+                        parse_yaml_scalar(val)?
+                            .as_str()
+                            .ok_or_else(|| format!("yaml line {line_no}: name must be a string"))?
+                            .to_string(),
+                    );
+                }
+                "kind" => {
+                    kind = parse_yaml_scalar(val)?
+                        .as_str()
+                        .ok_or_else(|| format!("yaml line {line_no}: kind must be a string"))?
+                        .to_string();
+                }
+                "description" => {
+                    description = parse_yaml_scalar(val)?.as_str().map(str::to_string);
+                }
+                "steps" => {
+                    in_steps = true;
+                }
+                other => {
+                    return Err(format!("yaml line {line_no}: unknown top-level key '{other}'"));
+                }
+            }
+            continue;
+        }
+
+        if !in_steps {
+            return Err(format!(
+                "yaml line {line_no}: unexpected indented line outside 'steps:'"
+            ));
+        }
+
+        if let Some(rest) = trimmed.strip_prefix("- ") {
+            let (k, v) = rest
+                .split_once(':')
+                .ok_or_else(|| format!("yaml line {line_no}: expected '- action: <name>'"))?;
+            if k.trim() != "action" {
+                return Err(format!(
+                    "yaml line {line_no}: step item must start with 'action:', found '{}'",
+                    k.trim()
+                ));
+            }
+            let action = parse_yaml_scalar(v)?
+                .as_str()
+                .ok_or_else(|| format!("yaml line {line_no}: action must be a string"))?
+                .to_string();
+            steps.push(Step {
+                action,
+                args: json!({}),
+                expect: Some(json!({ "ok": true })),
+            });
+        } else {
+            let (k, v) = trimmed
+                .split_once(':')
+                .ok_or_else(|| format!("yaml line {line_no}: expected step arg 'key: value'"))?;
+            let current = steps.last_mut().ok_or_else(|| {
+                format!("yaml line {line_no}: step argument before any '- action:' item")
+            })?;
+            let parsed_val = parse_yaml_scalar(v)?;
+            if let Some(map) = current.args.as_object_mut() {
+                map.insert(k.trim().to_string(), parsed_val);
+            }
+        }
+    }
+
+    let schema_version =
+        schema_version.ok_or_else(|| "yaml missing required 'schema_version'".to_string())?;
+    let name = name.ok_or_else(|| "yaml missing required 'name'".to_string())?;
+
+    let scenario = Scenario {
+        schema_version,
+        name,
+        kind,
+        description,
+        tags: vec!["recorded".to_string()],
+        steps,
+        assertions: vec![Assertion {
+            pred: "state".to_string(),
+            target: "bridge".to_string(),
+            value: Some(json!("IDLE")),
+        }],
+    };
+    scenario
+        .validate()
+        .map_err(|e| format!("yaml scenario validation failed: {e}"))?;
+    Ok(scenario)
+}
+
+/// Loads a scenario from JSON or Maestro-style YAML based on file extension.
+pub fn load_scenario_from_path(path: &Path) -> Result<Scenario, String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("yaml") | Some("yml") => {
+            let content = std::fs::read_to_string(path)
+                .map_err(|e| format!("IO error reading {}: {e}", path.display()))?;
+            import_from_yaml(&content)
+        }
+        _ => Scenario::load_from_file(path).map_err(|e| e.to_string()),
+    }
+}
 
 /// Converts a `/recording/export` trace into a native blackbox scenario.
 ///
@@ -480,5 +701,23 @@ mod tests {
         assert_eq!(report.total, 3);
         assert_eq!(report.passed, 3, "report: {report:?}");
         assert_eq!(report.pass_rate, 1.0);
+    }
+
+    #[test]
+    fn yaml_export_roundtrips_and_rejects_bad_schema_version() {
+        let yaml = export_to_yaml(&demo_trace(), "demo_yaml").expect("yaml export");
+        assert!(yaml.contains("schema_version: 1"), "{yaml}");
+        assert!(yaml.contains("action: \"tap\""), "{yaml}");
+        assert!(yaml.contains("rev: \"$tree.rev\""), "{yaml}");
+
+        let parsed = import_from_yaml(&yaml).expect("yaml import");
+        assert_eq!(parsed.schema_version, 1);
+        assert_eq!(parsed.name, "demo_yaml");
+        let names: Vec<&str> = parsed.steps.iter().map(|s| s.action.as_str()).collect();
+        assert_eq!(names, ["device_tree", "tap", "type", "back"]);
+        assert_eq!(parsed.steps[2].args["text"], "hi");
+
+        let bad = yaml.replace("schema_version: 1", "schema_version: 99");
+        assert!(import_from_yaml(&bad).is_err());
     }
 }
