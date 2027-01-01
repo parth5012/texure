@@ -102,6 +102,21 @@ Optional query `region=x,y,w,h` (map #36, ticket #30): crops the captured bitmap
 
 WebSocket. Bridge pushes `{ "type": "tree_changed", "rev": N }` or real-time error log notifications `{ "event": "log_error", "type": "log_error", "entry": { ... } }` when an in-process ERROR-level log is captured. Extra event types later are additive; the route name does not change.
 
+### GET /health
+
+Liveness probe (Map 40 / #220, HITL #214 decision 1A). Requires `Authorization: Bearer <token>` and obeys the same LAN-permission refusal (`403 LAN_PERMISSION_DENIED`) as all other bridge routes, but is control-plane and does **not** acquire or contend for the single-flight session lock.
+
+Response `200 OK`:
+
+```json
+{
+  "ok": true,
+  "rev": 42
+}
+```
+
+Additive HTTP route only; no MCP tool is added (6-tool freeze, G7) and `schema_version` stays `1`.
+
 ### GET /last-crash
 
 Returns the newest debug crash/ANR bundle exported to app-private storage (ticket #4):

@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "name": "flow_export_replay",
+  "kind": "scenario",
+  "description": "BB-F1 (NF-2, map 40 #220): Recorded actions export to Maestro-style YAML (schema_version: 1) and codemode TS script, and replaying the exported YAML via --target mcp-fake reproduces the same final tree deterministically.",
+  "tags": ["group-f", "nf-2", "write-first"],
+  "steps": [
+    {
+      "action": "flow_export_replay",
+      "args": {
+        "scenario": "static_screen"
+      },
+      "expect": {
+        "ok": true,
+        "yaml_schema_version": 1,
+        "same_final_tree": true
+      }
+    }
+  ],
+  "assertions": [
+    {
+      "pred": "state",
+      "target": "bridge",
+      "value": "IDLE"
+    }
+  ]
+}

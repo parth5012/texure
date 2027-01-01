@@ -809,6 +809,23 @@ pub fn get_all_tests() -> Vec<TestDef> {
             is_device: false,
             write_first: false,
         },
+        // Group F: flow export & FakeBridge TCP serve (map 40 #220, write-first #215)
+        TestDef {
+            id: "BB-F1".to_string(),
+            name: "Versionable YAML + codemode flow export and deterministic replay via mcp-fake".to_string(),
+            scenario_file: "flow_export_replay.json".to_string(),
+            target: "mcp-fake".to_string(),
+            is_device: false,
+            write_first: true,
+        },
+        TestDef {
+            id: "BB-F2".to_string(),
+            name: "texure-blackbox serve: loopback TCP auth, /health, /ui-tree, and /ws rev semantics".to_string(),
+            scenario_file: "fake_bridge_serve.json".to_string(),
+            target: "mcp-fake".to_string(),
+            is_device: false,
+            write_first: true,
+        },
     ]
 }
 
