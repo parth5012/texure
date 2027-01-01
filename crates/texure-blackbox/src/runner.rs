@@ -3915,7 +3915,10 @@ async fn run_http_fake_test(_test: &TestDef, scenario: &Scenario, root_dir: &Pat
                     Ok(s) => s,
                     Err(e) => {
                         server.stop();
-                        return Err((steps, format!("flow_export_replay source start failed: {e}")));
+                        return Err((
+                            steps,
+                            format!("flow_export_replay source start failed: {e}"),
+                        ));
                     }
                 };
                 let src_client = HttpBridgeClient::new(
@@ -3927,7 +3930,10 @@ async fn run_http_fake_test(_test: &TestDef, scenario: &Scenario, root_dir: &Pat
                 let recorded = async {
                     src_client.recording_start().await?;
                     let initial_tree = src_client.get_ui_tree(None, None).await?;
-                    let rev = initial_tree.get("rev").and_then(|r| r.as_u64()).unwrap_or(0);
+                    let rev = initial_tree
+                        .get("rev")
+                        .and_then(|r| r.as_u64())
+                        .unwrap_or(0);
                     src_client.tap(0, rev, None).await?;
                     let export = src_client.recording_export().await?;
                     src_client.recording_stop().await?;
@@ -3952,8 +3958,7 @@ async fn run_http_fake_test(_test: &TestDef, scenario: &Scenario, root_dir: &Pat
                         return Err((steps, format!("flow_export_replay yaml export failed: {e}")));
                     }
                 };
-                let codemode =
-                    crate::recording::export_to_codemode(&export, "flow_export_replay");
+                let codemode = crate::recording::export_to_codemode(&export, "flow_export_replay");
                 if !codemode.contains("callTool(\"device_tree\"")
                     || !codemode.contains("callTool(\"tap\"")
                 {
@@ -3982,7 +3987,10 @@ async fn run_http_fake_test(_test: &TestDef, scenario: &Scenario, root_dir: &Pat
                     Ok(s) => s,
                     Err(e) => {
                         server.stop();
-                        return Err((steps, format!("flow_export_replay target start failed: {e}")));
+                        return Err((
+                            steps,
+                            format!("flow_export_replay target start failed: {e}"),
+                        ));
                     }
                 };
                 let tgt_client = HttpBridgeClient::new(
@@ -4150,10 +4158,9 @@ async fn run_http_fake_test(_test: &TestDef, scenario: &Scenario, root_dir: &Pat
                 let mut ws_req = format!("ws://127.0.0.1:{port}/ws")
                     .into_client_request()
                     .expect("valid ws url");
-                ws_req.headers_mut().insert(
-                    "Authorization",
-                    "Bearer serve-test-token".parse().unwrap(),
-                );
+                ws_req
+                    .headers_mut()
+                    .insert("Authorization", "Bearer serve-test-token".parse().unwrap());
                 let ws_rev_bumped = match tokio_tungstenite::connect_async(ws_req).await {
                     Ok((mut ws, _)) => {
                         let _ = http
@@ -4163,11 +4170,8 @@ async fn run_http_fake_test(_test: &TestDef, scenario: &Scenario, root_dir: &Pat
                             .json(&json!({ "node": 0, "rev": initial_rev }))
                             .send()
                             .await;
-                        match tokio::time::timeout(
-                            std::time::Duration::from_secs(2),
-                            ws.next(),
-                        )
-                        .await
+                        match tokio::time::timeout(std::time::Duration::from_secs(2), ws.next())
+                            .await
                         {
                             Ok(Some(Ok(msg))) => {
                                 if let Ok(txt) = msg.into_text() {

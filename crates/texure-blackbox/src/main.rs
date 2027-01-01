@@ -1522,7 +1522,12 @@ fn default_config_path() -> Option<PathBuf> {
     std::env::var("HOME")
         .ok()
         .filter(|h| !h.trim().is_empty())
-        .map(|h| PathBuf::from(h).join(".config").join("texure").join("config.toml"))
+        .map(|h| {
+            PathBuf::from(h)
+                .join(".config")
+                .join("texure")
+                .join("config.toml")
+        })
 }
 
 fn resolve_serve_token(cli_token: Option<String>) -> Result<String, String> {

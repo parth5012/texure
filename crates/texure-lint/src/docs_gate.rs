@@ -406,14 +406,10 @@ pub fn check_nf4_g11_blast_radius(root_dir: &Path) -> Vec<Finding> {
             }
         };
 
-        let missing: Vec<&str> = [
-            "/state/db/exec",
-            "/network/execute",
-            "wss://",
-        ]
-        .into_iter()
-        .filter(|needle| !content.contains(needle))
-        .collect();
+        let missing: Vec<&str> = ["/state/db/exec", "/network/execute", "wss://"]
+            .into_iter()
+            .filter(|needle| !content.contains(needle))
+            .collect();
 
         if !missing.is_empty() {
             findings.push(Finding {
