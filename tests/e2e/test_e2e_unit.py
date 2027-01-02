@@ -6,6 +6,7 @@ import json
 import sys
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 E2E_DIR = Path(__file__).resolve().parent
@@ -85,6 +86,91 @@ class TestE2EUnit(unittest.TestCase):
             self.assertEqual(data["total"], len(run_e2e.ALL_CASES))
             self.assertEqual(data["failed"], 0)
             self.assertEqual(data["skipped"], len(run_e2e.ALL_CASES))
+
+    def test_dry_run_writes_valid_junit_xml_and_omitting_skips_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            junit_path = Path(tmp) / "nested" / "e2e.xml"
+            rc = run_e2e.main(
+                [
+                    "--tier",
+                    "full",
+                    "--dry-run",
+                    "--out-dir",
+                    tmp,
+                    "--evidence-dir",
+                    tmp,
+                    "--junit",
+                    str(junit_path),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            self.assertTrue(junit_path.exists())
+            root = ET.parse(junit_path).getroot()
+            self.assertEqual(root.tag, "testsuites")
+            self.assertEqual(int(root.attrib["tests"]), len(run_e2e.ALL_CASES))
+            self.assertEqual(int(root.attrib["failures"]), 0)
+            self.assertEqual(int(root.attrib["skipped"]), len(run_e2e.ALL_CASES))
+
+            # Omitting --junit must not create a default junit file in out-dir.
+            out_dir_no_junit = Path(tmp) / "no_junit"
+            rc2 = run_e2e.main(
+                [
+                    "--tier",
+                    "fast",
+                    "--dry-run",
+                    "--out-dir",
+                    str(out_dir_no_junit),
+                    "--evidence-dir",
+                    str(out_dir_no_junit),
+                ]
+            )
+            self.assertEqual(rc2, 0)
+            self.assertEqual(list(out_dir_no_junit.glob("*.xml")), [])
+
+    def test_render_junit_xml_escapes_and_handles_all_statuses(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = E2EContext(repo_root=Path(tmp), out_dir=Path(tmp), evidence_root=Path(tmp))
+            ctx.record("ok_case", "suite_a", Status.PASS, "all good", duration_ms=150)
+            ctx.record(
+                "fail <case> & \"q\" 'a'",
+                "suite_a",
+                Status.FAIL,
+                "boom <b> & \"err\" 'x'\x00\x07",
+                duration_ms=2500,
+                evidence_dir="/tmp/ev/fail",
+            )
+            ctx.record("skip_case", "suite_b", Status.SKIP, "not applicable & skipped", duration_ms=5)
+            ctx.record("blocked_case", "suite_b", Status.BLOCKED, "no device <attached>", duration_ms=10)
+            ctx.record("xfail_case", "suite_b", Status.PASS, "", duration_ms=0)
+            # Simulate an xfail/device-skip status string directly.
+            ctx.results[-1].status = "XFAIL"
+            ctx.results[-1].detail = "expected failure <todo>"
+            xml_text = run_e2e.render_junit_xml(ctx)
+            root = ET.fromstring(xml_text)
+            self.assertEqual(root.attrib["tests"], "5")
+            self.assertEqual(root.attrib["failures"], "1")
+            self.assertEqual(root.attrib["errors"], "0")
+            self.assertEqual(root.attrib["skipped"], "3")
+            self.assertEqual(root.attrib["time"], "2.665")
+
+            suites = {s.attrib["name"]: s for s in root.findall("testsuite")}
+            self.assertEqual(set(suites.keys()), {"suite_a", "suite_b"})
+            self.assertEqual(suites["suite_a"].attrib["tests"], "2")
+            self.assertEqual(suites["suite_a"].attrib["failures"], "1")
+            self.assertEqual(suites["suite_b"].attrib["skipped"], "3")
+
+            fail_tc = suites["suite_a"].findall("testcase")[1]
+            self.assertEqual(fail_tc.attrib["name"], "fail <case> & \"q\" 'a'")
+            failure = fail_tc.find("failure")
+            self.assertIsNotNone(failure)
+            assert failure is not None
+            self.assertEqual(failure.attrib["message"], "boom <b> & \"err\" 'x'")
+            self.assertIn("evidence: /tmp/ev/fail", failure.text or "")
+
+            b_cases = suites["suite_b"].findall("testcase")
+            self.assertEqual(b_cases[0].find("skipped").attrib["type"], "skip")  # type: ignore[union-attr]
+            self.assertEqual(b_cases[1].find("skipped").attrib["type"], "blocked")  # type: ignore[union-attr]
+            self.assertEqual(b_cases[2].find("skipped").attrib["type"], "xfail")  # type: ignore[union-attr]
 
     def test_ws_frame_roundtrip_and_partial_buffer(self) -> None:
         encoded = encode_ws_frame(0x1, b'{"type":"tree_changed","rev":2}')

@@ -4,6 +4,7 @@ pub mod fake_bridge;
 pub mod fake_companion;
 pub mod fake_mcp;
 pub mod history;
+pub mod junit;
 pub mod recording;
 pub mod runner;
 pub mod scenario;
@@ -122,6 +123,10 @@ struct Args {
     /// Path to emit machine-readable JSON report
     #[arg(long)]
     report: Option<PathBuf>,
+
+    /// Path to emit JUnit XML report
+    #[arg(long)]
+    junit: Option<PathBuf>,
 
     /// Bridge HTTP URL for device/live testing
     #[arg(long, default_value = "http://127.0.0.1:8765")]
@@ -1133,6 +1138,20 @@ async fn main() {
         }
     }
 
+    let mut junit_write_failed = false;
+    if let Some(ref junit_path) = args.junit {
+        match junit::write_junit_xml(junit_path, &report) {
+            Ok(()) => println!("JUnit XML written to: {}", junit_path.display()),
+            Err(e) => {
+                eprintln!(
+                    "Error writing JUnit XML to {}: {e}",
+                    junit_path.display()
+                );
+                junit_write_failed = true;
+            }
+        }
+    }
+
     // Auto-record to SQLite history store
     let db_path = args
         .history_db
@@ -1228,7 +1247,7 @@ async fn main() {
     }
 
     // Exit code: 0 iff no unskipped-or-device-skipped FAIL; nonzero otherwise.
-    if failed > 0 {
+    if failed > 0 || junit_write_failed {
         std::process::exit(1);
     } else {
         std::process::exit(0);
