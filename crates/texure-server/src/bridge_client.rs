@@ -11,6 +11,18 @@ use texure_contract::error::{BridgeErrorEnvelope, ErrorCode};
 use texure_contract::tools::{CallToolResult, ScreenshotScale};
 use texure_contract::tree::UiTree;
 
+/// Expire idle pooled sockets before NanoHTTPD's 5 s `SOCKET_READ_TIMEOUT`
+/// closes them server-side (`BridgeService.kt`), avoiding stale-socket errors
+/// on subsequent non-idempotent POSTs (`/tap`, `/type`, `/keypress`).
+const BRIDGE_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// Explicit `SO_KEEPALIVE` idle delay matching `reqwest` 0.12.28's default so
+/// dead Wi-Fi/NAT sockets are probed consistently even if defaults change.
+const BRIDGE_TCP_KEEPALIVE: Duration = Duration::from_secs(15);
+
+const _: () = assert!(BRIDGE_POOL_IDLE_TIMEOUT.as_millis() < 5_000);
+const _: () = assert!(BRIDGE_TCP_KEEPALIVE.as_millis() > 0);
+
 /// Error returned from a bridge HTTP call.
 #[derive(Debug, Clone)]
 pub struct BridgeCallError {
@@ -119,6 +131,9 @@ impl BridgeClient {
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(3))
             .timeout(Duration::from_secs(config.timeout_secs))
+            .tcp_nodelay(true)
+            .pool_idle_timeout(BRIDGE_POOL_IDLE_TIMEOUT)
+            .tcp_keepalive(BRIDGE_TCP_KEEPALIVE)
             .build()
             .map_err(|e| {
                 BridgeCallError::new(
@@ -707,5 +722,160 @@ mod tests {
             .await
             .expect_err("403");
         assert_eq!(err_structured.code, ErrorCode::NotificationsDisabled);
+    }
+
+    #[tokio::test]
+    async fn test_with_client_id_reuses_keepalive_for_small_json_rpcs() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+        use std::time::Instant;
+        use texure_contract::tools::KeyPressKey;
+
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        struct SeenRequest {
+            request_line: String,
+            authorization: Option<String>,
+            client_id: Option<String>,
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::new(Mutex::new(Vec::<SeenRequest>::new()));
+        let accepted_srv = Arc::clone(&accepted);
+        let seen_srv = Arc::clone(&seen);
+
+        let tap_body = include_str!("../../../contract/fixtures/tap_response.json");
+        let ui_tree_body = include_str!("../../../contract/fixtures/ui_tree.json");
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                accepted_srv.fetch_add(1, Ordering::SeqCst);
+                let seen_conn = Arc::clone(&seen_srv);
+                tokio::spawn(async move {
+                    let mut buf = Vec::with_capacity(4096);
+                    let mut chunk = [0u8; 1024];
+                    loop {
+                        let header_end = loop {
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break pos + 4;
+                            }
+                            let n = match stream.read(&mut chunk).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => n,
+                            };
+                            buf.extend_from_slice(&chunk[..n]);
+                        };
+
+                        let header_text = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                        let mut lines = header_text.lines();
+                        let request_line = lines.next().unwrap_or_default().to_string();
+                        let mut content_length = 0usize;
+                        let mut authorization = None;
+                        let mut client_id = None;
+                        for line in lines {
+                            if let Some((k, v)) = line.split_once(':') {
+                                let key = k.trim().to_ascii_lowercase();
+                                let val = v.trim();
+                                match key.as_str() {
+                                    "content-length" => {
+                                        content_length = val.parse().unwrap_or(0);
+                                    }
+                                    "authorization" => authorization = Some(val.to_string()),
+                                    "x-texure-client-id" => client_id = Some(val.to_string()),
+                                    _ => {}
+                                }
+                            }
+                        }
+
+                        let total_len = header_end + content_length;
+                        while buf.len() < total_len {
+                            let n = match stream.read(&mut chunk).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => n,
+                            };
+                            buf.extend_from_slice(&chunk[..n]);
+                        }
+                        buf.drain(..total_len);
+
+                        seen_conn.lock().expect("lock").push(SeenRequest {
+                            request_line: request_line.clone(),
+                            authorization,
+                            client_id,
+                        });
+
+                        let body = if request_line.starts_with("GET /ui-tree") {
+                            ui_tree_body
+                        } else {
+                            tap_body
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        if stream.write_all(resp.as_bytes()).await.is_err()
+                            || stream.flush().await.is_err()
+                        {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+
+        let cfg = ResolvedDeviceConfig {
+            url: format!("http://127.0.0.1:{port}"),
+            token: "test-token".to_string(),
+            timeout_secs: 5,
+        };
+        let client = BridgeClient::with_client_id(cfg, Some("  agent-1  ")).expect("client");
+
+        let start = Instant::now();
+        let tap = client
+            .tap(&TapRequest::new(1).with_index(0))
+            .await
+            .expect("tap");
+        let typed = client
+            .type_text(&TypeRequest::new("hello", 2).with_index(1))
+            .await
+            .expect("type");
+        let key = client
+            .keypress(&KeyPressRequest::new(KeyPressKey::Enter))
+            .await
+            .expect("keypress");
+        let tree = client.get_ui_tree(None, None).await.expect("ui-tree");
+        let elapsed = start.elapsed();
+
+        assert!(tap.ok);
+        assert!(typed.ok);
+        assert!(key.ok);
+        assert_eq!(tree.rev, 42);
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            1,
+            "all 4 sequential calls should reuse one keep-alive socket (elapsed={elapsed:?})"
+        );
+
+        let recorded = seen.lock().expect("lock").clone();
+        assert_eq!(recorded.len(), 4);
+        assert_eq!(
+            recorded
+                .iter()
+                .map(|r| r.request_line.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "POST /tap HTTP/1.1",
+                "POST /type HTTP/1.1",
+                "POST /keypress HTTP/1.1",
+                "GET /ui-tree HTTP/1.1",
+            ]
+        );
+        for req in &recorded {
+            assert_eq!(req.authorization.as_deref(), Some("Bearer test-token"));
+            assert_eq!(req.client_id.as_deref(), Some("agent-1"));
+        }
+
+        server.abort();
     }
 }
