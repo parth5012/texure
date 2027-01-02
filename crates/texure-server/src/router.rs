@@ -275,9 +275,10 @@ impl TunnelRouter {
 
     /// Poll `device_tree` over the tunnel, matching the direct `wait_for`
     /// fallback: immediate fail-fast evaluation, 500ms polls, `[1, 30]`s clamp,
-    /// up to 3 consecutive transient retries (`OFFLINE`/`BUSY`/transport), and
-    /// non-error `{ok:false, last_rev, hint, tree}` payload on timeout (any
-    /// final snapshot error propagates).
+    /// up to 3 consecutive transient retries (`OFFLINE`/`BUSY`/tunnel
+    /// `NotConnected | Disconnected | Timeout`), and non-error
+    /// `{ok:false, last_rev, hint, tree}` payload on timeout (any final
+    /// snapshot error propagates).
     async fn wait_for_via_tunnel(
         &self,
         params: &texure_contract::tools::WaitForParams,
@@ -1088,14 +1089,15 @@ mod tests {
     async fn wait_for_via_tunnel_propagates_final_deadline_error() {
         let calls = Arc::new(AtomicU64::new(0));
         let calls_srv = Arc::clone(&calls);
-        // Start clock before `route_args` so initial round-trip latency cannot
-        // push the check past the 1s deadline; 850ms sits past the ~500ms first
-        // poll and verifies deadline-window error propagation without a fixed
-        // request-count assumption.
-        let started_at = std::time::Instant::now();
+        // Set clock right before `route_args` (not before `FakeCompanion::spawn`)
+        // so spawn or initial round-trip latency cannot skew the 850ms gate,
+        // which sits past the ~500ms first poll without assuming a request count.
+        let started_at = Arc::new(std::sync::OnceLock::<std::time::Instant>::new());
+        let started_srv = Arc::clone(&started_at);
         let companion = FakeCompanion::spawn(Arc::new(move |_| {
             let _ = calls_srv.fetch_add(1, Ordering::SeqCst);
-            if started_at.elapsed() >= Duration::from_millis(850) {
+            let elapsed = started_srv.get().map(|t| t.elapsed()).unwrap_or_default();
+            if elapsed >= Duration::from_millis(850) {
                 Some(json!({"error": {"code": "AUTH_FAILED", "message": "token rotated"}}))
             } else {
                 Some(json!({"payload": {"rev": 10, "window": "Main", "nodes": []}}))
@@ -1103,6 +1105,7 @@ mod tests {
         }))
         .await;
         let router = TunnelRouter::new(companion.handle());
+        let _ = started_at.set(std::time::Instant::now());
         let res = route_args(
             &router,
             "wait_for",
