@@ -64,8 +64,8 @@ texure/
 | E2E live device suite (L3) | `python tests/e2e/run_e2e.py --tier device --serial <id> [--agent-device <cmd>]` | live |
 | Docs-gate lint (L0) | `cargo run -p texure-lint` | live (#5 P0) |
 | Lint report only | `cargo run -p texure-lint -- --report lint-report.json` | live (#5 P0) |
-| Blackbox full run | `cargo run -p texure-blackbox -- --target all --report out.json` | live (#3, #17, #19) |
-| Blackbox, CI only (L2) | `cargo run -p texure-blackbox -- --target mcp-fake` | live (#3, #17) |
+| Blackbox full run | `cargo run -p texure-blackbox -- --target all [--jobs <n>] [--report out.json] [--junit out.xml]` | live (#3, #17, #19, #560, #561) |
+| Blackbox, CI only (L2) | `cargo run -p texure-blackbox -- --target mcp-fake [--jobs <n>] [--junit out.xml]` | live (#3, #17, #560, #561) |
 | Blackbox real server (L2) | `cargo build -p texure-server` then `cargo run -p texure-blackbox -- --target mcp-real` | live (#19) |
 | Blackbox full tunnel round-trip (L2) | `cargo build -p texure-server -p companion` then `cargo run -p texure-blackbox -- --target mcp-tunnel` | live (#63, #159) — BB-R1..R16 via real server + fake companion over reverse tunnel; BB-R17 directly probes headless `companion --headless-tunnel` over local WS (companion protocol only; server relay not exercised; keep `companion` headless without `tauri-app`) |
 | Standalone MCP probe (L2) | `python3 tools/test_mcp_client.py --no-build` | live (#94) |
