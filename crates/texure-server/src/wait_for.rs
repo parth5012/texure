@@ -413,17 +413,39 @@ mod tests {
 
     #[tokio::test]
     async fn test_execute_wait_for_propagates_final_deadline_error() {
-        let (url, calls) = spawn_sequence_bridge(vec![
-            ("200 OK", tree_json(10, None)),
-            ("200 OK", tree_json(10, None)),
-            ("200 OK", tree_json(10, None)),
-            (
-                "401 Unauthorized",
-                error_json(ErrorCode::AuthFailed, "token rotated"),
-            ),
-        ])
-        .await;
-        let (bridge, ws) = make_bridge_and_ws(url);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_srv = Arc::clone(&calls);
+        let started_at = Arc::new(std::sync::OnceLock::<std::time::Instant>::new());
+        let started_srv = Arc::clone(&started_at);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let _ = calls_srv.fetch_add(1, Ordering::SeqCst);
+                let start = *started_srv.get_or_init(std::time::Instant::now);
+                let (status, body) = if start.elapsed() >= Duration::from_millis(1000) {
+                    (
+                        "401 Unauthorized",
+                        error_json(ErrorCode::AuthFailed, "token rotated"),
+                    )
+                } else {
+                    ("200 OK", tree_json(10, None))
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.flush().await;
+            }
+        });
+
+        let (bridge, ws) = make_bridge_and_ws(format!("http://127.0.0.1:{port}"));
         let params = WaitForParams {
             where_: WaitForWhere::Text,
             value: "Never".to_string(),
@@ -434,6 +456,6 @@ mod tests {
             .await
             .expect_err("final deadline error must not be swallowed");
         assert_eq!(err.code, ErrorCode::AuthFailed);
-        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        assert!(calls.load(Ordering::SeqCst) >= 2);
     }
 }

@@ -1084,12 +1084,15 @@ mod tests {
     async fn wait_for_via_tunnel_propagates_final_deadline_error() {
         let calls = Arc::new(AtomicU64::new(0));
         let calls_srv = Arc::clone(&calls);
+        let started_at = Arc::new(std::sync::OnceLock::<std::time::Instant>::new());
+        let started_srv = Arc::clone(&started_at);
         let companion = FakeCompanion::spawn(Arc::new(move |_| {
-            let n = calls_srv.fetch_add(1, Ordering::SeqCst) + 1;
-            if n <= 3 {
-                Some(json!({"payload": {"rev": 10, "window": "Main", "nodes": []}}))
-            } else {
+            let _ = calls_srv.fetch_add(1, Ordering::SeqCst);
+            let start = *started_srv.get_or_init(std::time::Instant::now);
+            if start.elapsed() >= Duration::from_millis(1000) {
                 Some(json!({"error": {"code": "AUTH_FAILED", "message": "token rotated"}}))
+            } else {
+                Some(json!({"payload": {"rev": 10, "window": "Main", "nodes": []}}))
             }
         }))
         .await;
@@ -1103,5 +1106,6 @@ mod tests {
         .await;
         assert_eq!(res.is_error, Some(true));
         assert!(text_of(&res).starts_with("AUTH_FAILED:"));
+        assert!(calls.load(Ordering::SeqCst) >= 2);
     }
 }

@@ -48,7 +48,7 @@ pub struct FakeBridgeState {
     pub config_stress: tokio::sync::Mutex<FakeConfigStressState>,
     pub ui_tree_calls: AtomicU64,
     pub fail_deadline_check: AtomicBool,
-    pub deadline_wait_calls: AtomicU64,
+    pub deadline_wait_started_at: tokio::sync::Mutex<Option<std::time::Instant>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -243,7 +243,7 @@ impl FakeBridgeServer {
             config_stress: tokio::sync::Mutex::new(FakeConfigStressState::default()),
             ui_tree_calls: AtomicU64::new(0),
             fail_deadline_check: AtomicBool::new(false),
-            deadline_wait_calls: AtomicU64::new(0),
+            deadline_wait_started_at: tokio::sync::Mutex::new(None),
         });
 
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
@@ -938,8 +938,9 @@ async fn route_request(
             }
             if state.scenario_name == "wait_for_ws_fallback_tree" {
                 if state.fail_deadline_check.load(Ordering::SeqCst) {
-                    let step2_n = state.deadline_wait_calls.fetch_add(1, Ordering::SeqCst) + 1;
-                    if step2_n >= 4 {
+                    let mut started = state.deadline_wait_started_at.lock().await;
+                    let start = *started.get_or_insert_with(std::time::Instant::now);
+                    if start.elapsed() >= std::time::Duration::from_millis(1000) {
                         return contract_error_response(
                             "401 Unauthorized",
                             ErrorCode::AuthFailed,
@@ -1049,7 +1050,7 @@ async fn route_request(
 
             if state.scenario_name == "wait_for_ws_fallback_tree" {
                 state.fail_deadline_check.store(true, Ordering::SeqCst);
-                state.deadline_wait_calls.store(0, Ordering::SeqCst);
+                *state.deadline_wait_started_at.lock().await = None;
             }
 
             let body_json: Value = serde_json::from_slice(body).unwrap_or(json!({}));
