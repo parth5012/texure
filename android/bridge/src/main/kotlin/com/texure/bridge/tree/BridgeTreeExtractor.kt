@@ -51,10 +51,11 @@ class BridgeTreeExtractor {
 
         // Preserve full ancestry so subtree hashes resolve against full-tree verify (#29 B2).
         val ancestorPath = if (rootTarget === decorView) {
-            emptyList()
+            ArrayList()
         } else {
             ancestorPathTo(decorView, rootTarget)
         }
+        val locationScratch = IntArray(2)
 
         traverseView(
             view = rootTarget,
@@ -63,7 +64,8 @@ class BridgeTreeExtractor {
             density = density,
             collectedNodes = collectedNodes,
             collectedViews = collectedViews,
-            ancestorPath = ancestorPath
+            ancestorPath = ancestorPath,
+            locationScratch = locationScratch
         )
 
         return ExtractedTree(
@@ -81,18 +83,24 @@ class BridgeTreeExtractor {
         density: Float,
         collectedNodes: MutableList<TreeNode>,
         collectedViews: MutableList<View>,
-        ancestorPath: List<String>
+        ancestorPath: ArrayList<String>,
+        locationScratch: IntArray
     ) {
         if (view.visibility != View.VISIBLE || currentDepth > maxDepth) {
             return
         }
 
         val isInteresting = isNodeInteresting(view)
+        val viewGroup = view as? ViewGroup
+        val childCount = if (viewGroup != null && currentDepth < maxDepth) viewGroup.childCount else 0
+        val needsId = isInteresting || childCount > 0
+        val resolvedId = if (needsId) resolveNodeId(view) else null
+        val className = if (needsId) view.javaClass.name else ""
+
         if (isInteresting) {
-            val location = IntArray(2)
-            view.getLocationOnScreen(location)
-            val xDp = (location[0] / density).toInt()
-            val yDp = (location[1] / density).toInt()
+            view.getLocationOnScreen(locationScratch)
+            val xDp = (locationScratch[0] / density).toInt()
+            val yDp = (locationScratch[1] / density).toInt()
             val wDp = (view.width / density).toInt()
             val hDp = (view.height / density).toInt()
 
@@ -102,7 +110,6 @@ class BridgeTreeExtractor {
             }
 
             val cd = view.contentDescription?.toString()?.takeIf { it.isNotBlank() }
-            val id = resolveNodeId(view)
             val isClickable = view.isClickable
             val isEditable = view is EditText || (view.isFocusable && view.isFocusableInTouchMode)
             val isClipped = if (view is TextView && !text.isNullOrEmpty()) {
@@ -112,32 +119,37 @@ class BridgeTreeExtractor {
             }
 
             val treeNode = TreeNode(
-                id = id,
+                id = resolvedId,
                 text = text,
                 cd = cd,
-                cls = view.javaClass.name,
+                cls = className,
                 bounds = listOf(xDp, yDp, wDp, hDp),
                 clickable = isClickable,
                 editable = isEditable,
-                hash = computeSemanticHash(ancestorPath, id, text, view.javaClass.name),
+                hash = computeSemanticHash(ancestorPath, resolvedId, text, className),
                 clipped = isClipped
             )
             collectedNodes.add(treeNode)
             collectedViews.add(view)
         }
 
-        if (view is ViewGroup) {
-            val childPath = ancestorPath + (resolveNodeId(view) ?: view.javaClass.name)
-            for (i in 0 until view.childCount) {
-                traverseView(
-                    view = view.getChildAt(i),
-                    currentDepth = currentDepth + 1,
-                    maxDepth = maxDepth,
-                    density = density,
-                    collectedNodes = collectedNodes,
-                    collectedViews = collectedViews,
-                    ancestorPath = childPath
-                )
+        if (viewGroup != null && childCount > 0) {
+            ancestorPath.add(resolvedId ?: className)
+            try {
+                for (i in 0 until childCount) {
+                    traverseView(
+                        view = viewGroup.getChildAt(i),
+                        currentDepth = currentDepth + 1,
+                        maxDepth = maxDepth,
+                        density = density,
+                        collectedNodes = collectedNodes,
+                        collectedViews = collectedViews,
+                        ancestorPath = ancestorPath,
+                        locationScratch = locationScratch
+                    )
+                }
+            } finally {
+                ancestorPath.removeAt(ancestorPath.size - 1)
             }
         }
     }
@@ -234,8 +246,8 @@ class BridgeTreeExtractor {
      * from [target] up to [decorView]; each segment is tag/resource id or
      * class name, matching `traverseView` childPath construction.
      */
-    private fun ancestorPathTo(decorView: View, target: View): List<String> {
-        val segments = mutableListOf<String>()
+    private fun ancestorPathTo(decorView: View, target: View): ArrayList<String> {
+        val segments = ArrayList<String>()
         var current: View? = target.parent as? View
         while (current != null && current !== decorView) {
             segments.add(resolveNodeId(current) ?: current.javaClass.name)
@@ -245,8 +257,9 @@ class BridgeTreeExtractor {
         // strictly above target, root-first. The chain stops at decorView
         // (exclusive), so the decor segment is always included (direct
         // children of decorView have prefix [seg(decor)]).
+        segments.add(resolveNodeId(decorView) ?: decorView.javaClass.name)
         segments.reverse()
-        return listOf(resolveNodeId(decorView) ?: decorView.javaClass.name) + segments
+        return segments
     }
 
     companion object {
@@ -267,7 +280,10 @@ class BridgeTreeExtractor {
             cls: String
         ): String {
             val input = buildString {
-                append(ancestorPath.joinToString("/"))
+                for (i in ancestorPath.indices) {
+                    if (i > 0) append('/')
+                    append(ancestorPath[i])
+                }
                 append('\n')
                 append(id ?: "")
                 append('\n')
