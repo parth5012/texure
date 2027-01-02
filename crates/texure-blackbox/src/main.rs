@@ -1219,6 +1219,15 @@ async fn run_record(
         }
     };
 
+    let out_is_yaml = out
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("yaml") || e.eq_ignore_ascii_case("yml"));
+    if out_is_yaml && yaml_out.is_some() {
+        eprintln!("record: --yaml-out cannot be combined with a .yaml/.yml --out path");
+        return 2;
+    }
+
     let client = client_http::HttpBridgeClient::new(url.to_string(), Some(token))
         .with_client_id("texure-blackbox-record");
 
@@ -1267,17 +1276,9 @@ async fn run_record(
     if let Some(parent) = out.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let out_is_yaml = out
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("yaml") || e.eq_ignore_ascii_case("yml"));
     let yaml_text = recording::export_scenario_to_yaml(&scenario);
 
     if out_is_yaml {
-        if yaml_out.is_some() {
-            eprintln!("record: --yaml-out cannot be combined with a .yaml/.yml --out path");
-            return 2;
-        }
         if let Err(e) = fs::write(&out, &yaml_text) {
             eprintln!("record: failed to write {}: {e}", out.display());
             return 1;
@@ -1501,10 +1502,14 @@ fn strip_toml_string(val: &str) -> String {
 
 fn parse_profile_section(rest: &str) -> Option<String> {
     let r = rest.trim();
-    if (r.starts_with('"') && r.ends_with('"') && r.len() >= 2)
-        || (r.starts_with('\'') && r.ends_with('\'') && r.len() >= 2)
-    {
-        return Some(strip_toml_string(r));
+    if r.starts_with('"') && r.ends_with('"') && r.len() >= 2 {
+        return serde_json::from_str::<String>(r).ok();
+    }
+    if let Some(inner) = r.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        if inner.contains('\'') {
+            return None;
+        }
+        return Some(inner.to_string());
     }
     // Reject nested sub-tables such as `[profiles.phone.extra]`.
     if r.is_empty() || r.contains('.') {
@@ -1553,12 +1558,11 @@ pub(crate) fn parse_config_token_with_profile(
         }
     }
 
-    let selected = profile_override
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .map(str::to_string)
-        .or(active_profile);
-    if let Some(prof) = selected {
+    let explicit_profile = profile_override.map(str::trim).filter(|p| !p.is_empty());
+    if let Some(prof) = explicit_profile {
+        return profile_tokens.remove(prof);
+    }
+    if let Some(prof) = active_profile {
         if let Some(tok) = profile_tokens.remove(&prof) {
             return Some(tok);
         }
@@ -1957,6 +1961,16 @@ token = "tablet-tok"
         assert_eq!(
             parse_config_token_with_profile(nested_and_override, Some("tablet")).as_deref(),
             Some("tablet-tok")
+        );
+        // Quoted nested sub-table rejected; explicit missing TEXURE_PROFILE does not fall back.
+        assert_eq!(parse_profile_section("\"phone\".\"extra\""), None);
+        assert_eq!(parse_profile_section("'phone'.'extra'"), None);
+        assert_eq!(
+            parse_config_token_with_profile(
+                "token = \"top\"\n[profiles.phone]\ntoken = \"p\"\n",
+                Some("phnoe"),
+            ),
+            None
         );
     }
 }
