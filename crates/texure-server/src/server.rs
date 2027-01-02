@@ -1458,4 +1458,27 @@ mod tests {
             task.abort();
         });
     }
+
+    #[test]
+    fn test_parse_tool_args_wait_for_empty_value_returns_exact_invalid_params() {
+        for where_ in ["text", "tag", "visible", "hidden"] {
+            for bad in ["", "   ", "\t\n"] {
+                let err = match parse_tool_args(
+                    "wait_for",
+                    serde_json::json!({"where": where_, "value": bad, "timeout": 1}),
+                ) {
+                    Ok(_) => panic!("expected invalid_params for {where_}={bad:?}"),
+                    Err(e) => e,
+                };
+                assert_eq!(err.code, -32602);
+                assert_eq!(
+                    err.message,
+                    format!(
+                        "Invalid params: {}",
+                        texure_contract::tools::WAIT_FOR_EMPTY_VALUE_ERROR
+                    )
+                );
+            }
+        }
+    }
 }

@@ -48,7 +48,10 @@ enum TunnelFetchError {
 impl TunnelFetchError {
     fn is_transient(&self) -> bool {
         match self {
-            Self::Transport(_) => true,
+            Self::Transport(
+                TunnelError::NotConnected | TunnelError::Disconnected | TunnelError::Timeout,
+            ) => true,
+            Self::Transport(_) => false,
             Self::Bridge(err) => is_transient_fetch_error(err.code),
         }
     }
@@ -280,6 +283,7 @@ impl TunnelRouter {
         params: &texure_contract::tools::WaitForParams,
         verbose: bool,
     ) -> Result<CallToolResult, RouteError> {
+        // Internal-only guard; MCP wire callers receive JSON-RPC -32602 via `parse_tool_args`.
         if let Err(msg) = params.validate() {
             return Err(RouteError::Tool(
                 BridgeCallError::new(ErrorCode::InjectFailed, msg).to_mcp_result(
@@ -1084,12 +1088,14 @@ mod tests {
     async fn wait_for_via_tunnel_propagates_final_deadline_error() {
         let calls = Arc::new(AtomicU64::new(0));
         let calls_srv = Arc::clone(&calls);
-        let started_at = Arc::new(std::sync::OnceLock::<std::time::Instant>::new());
-        let started_srv = Arc::clone(&started_at);
+        // Start clock before `route_args` so initial round-trip latency cannot
+        // push the check past the 1s deadline; 850ms sits past the ~500ms first
+        // poll and verifies deadline-window error propagation without a fixed
+        // request-count assumption.
+        let started_at = std::time::Instant::now();
         let companion = FakeCompanion::spawn(Arc::new(move |_| {
             let _ = calls_srv.fetch_add(1, Ordering::SeqCst);
-            let start = *started_srv.get_or_init(std::time::Instant::now);
-            if start.elapsed() >= Duration::from_millis(1000) {
+            if started_at.elapsed() >= Duration::from_millis(850) {
                 Some(json!({"error": {"code": "AUTH_FAILED", "message": "token rotated"}}))
             } else {
                 Some(json!({"payload": {"rev": 10, "window": "Main", "nodes": []}}))
@@ -1107,5 +1113,124 @@ mod tests {
         assert_eq!(res.is_error, Some(true));
         assert!(text_of(&res).starts_with("AUTH_FAILED:"));
         assert!(calls.load(Ordering::SeqCst) >= 2);
+    }
+
+    #[tokio::test]
+    async fn wait_for_via_tunnel_resets_transient_counter_on_success() {
+        let calls = Arc::new(AtomicU64::new(0));
+        let calls_srv = Arc::clone(&calls);
+        let companion = FakeCompanion::spawn(Arc::new(move |_| {
+            let n = calls_srv.fetch_add(1, Ordering::SeqCst) + 1;
+            match n {
+                1 | 5 => Some(json!({"payload": {"rev": n, "window": "Main", "nodes": []}})),
+                2..=4 | 6..=8 => {
+                    Some(json!({"error": {"code": "BUSY", "message": "temporary lock"}}))
+                }
+                _ => Some(json!({
+                    "payload": {
+                        "rev": 9,
+                        "window": "Main",
+                        "nodes": [{"id": "btn", "text": "ReadyNow", "bounds": [0, 0, 10, 10]}]
+                    }
+                })),
+            }
+        }))
+        .await;
+        let router = TunnelRouter::new(companion.handle());
+        let res = route_args(
+            &router,
+            "wait_for",
+            json!({"where": "text", "value": "ReadyNow", "timeout": 10}),
+            false,
+        )
+        .await;
+        assert_eq!(res.is_error, None);
+        let body: Value = serde_json::from_str(&text_of(&res)).expect("json");
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["rev"], 9);
+        assert_eq!(calls.load(Ordering::SeqCst), 9);
+    }
+
+    #[tokio::test]
+    async fn wait_for_via_tunnel_aborts_on_initial_error() {
+        let calls = Arc::new(AtomicU64::new(0));
+        let calls_srv = Arc::clone(&calls);
+        let companion = FakeCompanion::spawn(Arc::new(move |_| {
+            calls_srv.fetch_add(1, Ordering::SeqCst);
+            Some(json!({"error": {"code": "BUSY", "message": "initial busy"}}))
+        }))
+        .await;
+        let router = TunnelRouter::new(companion.handle());
+        let res = route_args(
+            &router,
+            "wait_for",
+            json!({"where": "text", "value": "ReadyNow", "timeout": 5}),
+            false,
+        )
+        .await;
+        assert_eq!(res.is_error, Some(true));
+        assert!(text_of(&res).starts_with("BUSY:"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn wait_for_via_tunnel_retries_transport_timeout_then_succeeds() {
+        let calls = Arc::new(AtomicU64::new(0));
+        let calls_srv = Arc::clone(&calls);
+        let companion = FakeCompanion::spawn(Arc::new(move |_| {
+            let n = calls_srv.fetch_add(1, Ordering::SeqCst) + 1;
+            match n {
+                1 => Some(json!({"payload": {"rev": 10, "window": "Main", "nodes": []}})),
+                2 => None, // triggers TunnelError::Timeout
+                _ => Some(json!({
+                    "payload": {
+                        "rev": 11,
+                        "window": "Main",
+                        "nodes": [{"id": "btn", "text": "ReadyNow", "bounds": [0, 0, 10, 10]}]
+                    }
+                })),
+            }
+        }))
+        .await;
+        let router = TunnelRouter::new(companion.handle());
+        let res = route_args(
+            &router,
+            "wait_for",
+            json!({"where": "text", "value": "ReadyNow", "timeout": 10}),
+            false,
+        )
+        .await;
+        assert_eq!(res.is_error, None);
+        let body: Value = serde_json::from_str(&text_of(&res)).expect("json");
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["rev"], 11);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn wait_for_via_tunnel_aborts_after_fourth_consecutive_transport_error() {
+        let calls = Arc::new(AtomicU64::new(0));
+        let calls_srv = Arc::clone(&calls);
+        let companion = FakeCompanion::spawn(Arc::new(move |_| {
+            let n = calls_srv.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 {
+                Some(json!({"payload": {"rev": 10, "window": "Main", "nodes": []}}))
+            } else {
+                None // triggers TunnelError::Timeout
+            }
+        }))
+        .await;
+        let router = TunnelRouter::new(companion.handle());
+        let parsed = parse_tool_args(
+            "wait_for",
+            json!({"where": "text", "value": "ReadyNow", "timeout": 30}),
+        )
+        .expect("valid args");
+        let outcome = router.route_transport("wait_for", &parsed, false).await;
+        assert!(matches!(
+            outcome,
+            Err(RouteError::Transport(TunnelError::Timeout))
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
     }
 }

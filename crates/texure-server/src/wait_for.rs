@@ -63,6 +63,7 @@ pub async fn execute_wait_for(
     bridge: &BridgeClient,
     ws: &WsSupervisor,
 ) -> Result<CallToolResult, BridgeCallError> {
+    // Internal-only guard; MCP wire callers receive JSON-RPC -32602 via `parse_tool_args`.
     params
         .validate()
         .map_err(|msg| BridgeCallError::new(ErrorCode::InjectFailed, msg))?;
@@ -103,8 +104,7 @@ pub async fn execute_wait_for(
                     match msg {
                         Ok(_event) => true,
                         Err(_) => {
-                            // Flap / lagging; fall through to small sleep and retry
-                            tokio::time::sleep(Duration::from_millis(100).min(remaining)).await;
+                            // Flap / lagging: retry through the standard 500ms backoff branch.
                             retry_pending = true;
                             false
                         }
@@ -417,8 +417,11 @@ mod tests {
         let port = listener.local_addr().expect("addr").port();
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_srv = Arc::clone(&calls);
-        let started_at = Arc::new(std::sync::OnceLock::<std::time::Instant>::new());
-        let started_srv = Arc::clone(&started_at);
+        // Start clock before `execute_wait_for` so request latency cannot push
+        // the deadline check past the 1s timeout; 850ms sits past the ~500ms
+        // first poll and catches deadline-window error propagation without a
+        // fixed request-count assumption.
+        let started_at = std::time::Instant::now();
         tokio::spawn(async move {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else {
@@ -427,8 +430,7 @@ mod tests {
                 let mut buf = [0u8; 2048];
                 let _ = stream.read(&mut buf).await;
                 let _ = calls_srv.fetch_add(1, Ordering::SeqCst);
-                let start = *started_srv.get_or_init(std::time::Instant::now);
-                let (status, body) = if start.elapsed() >= Duration::from_millis(1000) {
+                let (status, body) = if started_at.elapsed() >= Duration::from_millis(850) {
                     (
                         "401 Unauthorized",
                         error_json(ErrorCode::AuthFailed, "token rotated"),
@@ -454,8 +456,68 @@ mod tests {
         };
         let err = execute_wait_for(&params, &bridge, &ws)
             .await
-            .expect_err("final deadline error must not be swallowed");
+            .expect_err("deadline-window error must not be swallowed");
         assert_eq!(err.code, ErrorCode::AuthFailed);
         assert!(calls.load(Ordering::SeqCst) >= 2);
+    }
+
+    #[tokio::test]
+    async fn test_execute_wait_for_resets_transient_counter_on_success() {
+        let (url, calls) = spawn_sequence_bridge(vec![
+            ("200 OK", tree_json(1, None)),
+            ("409 Conflict", error_json(ErrorCode::Busy, "busy 1")),
+            ("409 Conflict", error_json(ErrorCode::Busy, "busy 2")),
+            ("409 Conflict", error_json(ErrorCode::Busy, "busy 3")),
+            ("200 OK", tree_json(2, None)),
+            ("409 Conflict", error_json(ErrorCode::Busy, "busy 4")),
+            ("409 Conflict", error_json(ErrorCode::Busy, "busy 5")),
+            ("409 Conflict", error_json(ErrorCode::Busy, "busy 6")),
+            ("200 OK", tree_json(3, Some("ReadyNow"))),
+        ])
+        .await;
+        let (bridge, ws) = make_bridge_and_ws(url);
+        let params = WaitForParams {
+            where_: WaitForWhere::Text,
+            value: "ReadyNow".to_string(),
+            timeout: Some(10),
+            verbose: None,
+        };
+        let res = execute_wait_for(&params, &bridge, &ws)
+            .await
+            .expect("counter must reset after non-matching Ok fetch");
+        assert_eq!(res.structured_content.unwrap()["ok"], true);
+        assert_eq!(calls.load(Ordering::SeqCst), 9);
+    }
+
+    #[tokio::test]
+    async fn test_execute_wait_for_ws_retries_after_transient_error_without_second_event() {
+        let (url, calls) = spawn_sequence_bridge(vec![
+            ("200 OK", tree_json(1, None)),
+            ("409 Conflict", error_json(ErrorCode::Busy, "busy once")),
+            ("200 OK", tree_json(2, Some("ReadyNow"))),
+        ])
+        .await;
+        let (bridge, ws) = make_bridge_and_ws(url);
+        ws.set_connected_for_test(true);
+
+        let ws_sender = ws.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = ws_sender.notify(texure_contract::bridge::TreeChangedEvent::new(2));
+        });
+
+        let params = WaitForParams {
+            where_: WaitForWhere::Text,
+            value: "ReadyNow".to_string(),
+            timeout: Some(5),
+            verbose: None,
+        };
+        let res = execute_wait_for(&params, &bridge, &ws)
+            .await
+            .expect("WS transient error must retry via HTTP even without another WS event");
+        let body = res.structured_content.expect("structured content");
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["rev"], 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 }

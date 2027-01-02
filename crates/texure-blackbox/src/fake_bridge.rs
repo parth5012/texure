@@ -938,9 +938,9 @@ async fn route_request(
             }
             if state.scenario_name == "wait_for_ws_fallback_tree" {
                 if state.fail_deadline_check.load(Ordering::SeqCst) {
-                    let mut started = state.deadline_wait_started_at.lock().await;
-                    let start = *started.get_or_insert_with(std::time::Instant::now);
-                    if start.elapsed() >= std::time::Duration::from_millis(1000) {
+                    let started = *state.deadline_wait_started_at.lock().await;
+                    if started.is_some_and(|t| t.elapsed() >= std::time::Duration::from_millis(850))
+                    {
                         return contract_error_response(
                             "401 Unauthorized",
                             ErrorCode::AuthFailed,
@@ -1050,7 +1050,7 @@ async fn route_request(
 
             if state.scenario_name == "wait_for_ws_fallback_tree" {
                 state.fail_deadline_check.store(true, Ordering::SeqCst);
-                *state.deadline_wait_started_at.lock().await = None;
+                *state.deadline_wait_started_at.lock().await = Some(std::time::Instant::now());
             }
 
             let body_json: Value = serde_json::from_slice(body).unwrap_or(json!({}));
