@@ -282,108 +282,135 @@ pub fn check_nf1_doc_drift(root_dir: &Path) -> Vec<Finding> {
     };
 
     let runbook_path = root_dir.join("docs/runbook-device.md");
-    if let Ok(content) = fs::read_to_string(&runbook_path) {
-        static PROBE_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
-            Regex::new(r"curl[^\n]*?https?://[^/\s]+(/[a-zA-Z0-9_/-]+)").unwrap()
-        });
-        for (idx, line) in content.lines().enumerate() {
-            if let Some(caps) = PROBE_RE.captures(line) {
-                let route = &caps[1];
-                if let Some(ref c) = contract_content {
-                    if !c.contains(route) {
+    match fs::read_to_string(&runbook_path) {
+        Ok(content) => {
+            static PROBE_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+                Regex::new(r"curl[^\n]*?https?://[^/\s]+(/[a-zA-Z0-9_/-]+)").unwrap()
+            });
+            for (idx, line) in content.lines().enumerate() {
+                if let Some(caps) = PROBE_RE.captures(line) {
+                    let route = &caps[1];
+                    if let Some(ref c) = contract_content {
+                        if !c.contains(route) {
+                            findings.push(Finding {
+                                severity: "FAIL".to_string(),
+                                rule: "docs-gate/runbook-unimplemented-route".to_string(),
+                                file: "docs/runbook-device.md".to_string(),
+                                line: idx + 1,
+                                message: format!(
+                                    "Runbook probe references route '{route}' missing from docs/bridge-contract.md — add '{route}' to the contract or switch probe to a contracted route"
+                                ),
+                            });
+                        }
+                    }
+                    if !line.contains("Authorization: Bearer") {
                         findings.push(Finding {
                             severity: "FAIL".to_string(),
-                            rule: "docs-gate/runbook-unimplemented-route".to_string(),
+                            rule: "docs-gate/runbook-probe-missing-auth".to_string(),
                             file: "docs/runbook-device.md".to_string(),
                             line: idx + 1,
                             message: format!(
-                                "Runbook probe references route '{route}' missing from docs/bridge-contract.md — add '{route}' to the contract or switch probe to a contracted route"
+                                "Runbook probe '{route}' omits 'Authorization: Bearer <token>' header required by docs/bridge-contract.md"
                             ),
                         });
                     }
                 }
-                if !line.contains("Authorization: Bearer") {
+            }
+        }
+        Err(e) => findings.push(Finding {
+            severity: "FAIL".to_string(),
+            rule: "docs-gate/doc-read-error".to_string(),
+            file: "docs/runbook-device.md".to_string(),
+            line: 1,
+            message: format!("Failed to read docs/runbook-device.md: {e}"),
+        }),
+    }
+
+    let repo_map_path = root_dir.join("docs/repo-map.md");
+    match fs::read_to_string(&repo_map_path) {
+        Ok(content) => {
+            for (idx, line) in content.lines().enumerate() {
+                if line.contains("(docs phase)") {
                     findings.push(Finding {
                         severity: "FAIL".to_string(),
-                        rule: "docs-gate/runbook-probe-missing-auth".to_string(),
-                        file: "docs/runbook-device.md".to_string(),
+                        rule: "docs-gate/repo-map-stale-heading".to_string(),
+                        file: "docs/repo-map.md".to_string(),
                         line: idx + 1,
-                        message: format!(
-                            "Runbook probe '{route}' omits 'Authorization: Bearer <token>' header required by docs/bridge-contract.md"
-                        ),
+                        message: "Stale '(docs phase)' heading in docs/repo-map.md — update to current repo layout".to_string(),
+                    });
+                }
+                if line.contains("builds land via issues #1–#3") {
+                    findings.push(Finding {
+                        severity: "FAIL".to_string(),
+                        rule: "docs-gate/repo-map-stale-heading".to_string(),
+                        file: "docs/repo-map.md".to_string(),
+                        line: idx + 1,
+                        message: "Stale '(builds land via issues #1–#3)' heading in docs/repo-map.md — update to current repo layout".to_string(),
+                    });
+                }
+                if line.contains("texure-fakebridge") {
+                    findings.push(Finding {
+                        severity: "FAIL".to_string(),
+                        rule: "docs-gate/nonexistent-crate".to_string(),
+                        file: "docs/repo-map.md".to_string(),
+                        line: idx + 1,
+                        message: "References nonexistent crate 'texure-fakebridge' — point at crates/texure-blackbox/src/fake_bridge.rs".to_string(),
+                    });
+                }
+                if line.contains("--target http") && line.contains("planned") {
+                    findings.push(Finding {
+                        severity: "FAIL".to_string(),
+                        rule: "docs-gate/repo-map-stale-status".to_string(),
+                        file: "docs/repo-map.md".to_string(),
+                        line: idx + 1,
+                        message: "Command '--target http' is marked 'planned' in docs/repo-map.md — label it FakeBridge-only to match runner.rs".to_string(),
+                    });
+                }
+                if line.contains("--target http")
+                    && line.contains("vs device")
+                    && !line.contains("FakeBridge-only")
+                {
+                    findings.push(Finding {
+                        severity: "FAIL".to_string(),
+                        rule: "docs-gate/repo-map-misleading-target-http".to_string(),
+                        file: "docs/repo-map.md".to_string(),
+                        line: idx + 1,
+                        message: "Command '--target http' runs FakeBridge in runner.rs — label it FakeBridge-only instead of 'vs device'".to_string(),
                     });
                 }
             }
         }
-    }
-
-    let repo_map_path = root_dir.join("docs/repo-map.md");
-    if let Ok(content) = fs::read_to_string(&repo_map_path) {
-        for (idx, line) in content.lines().enumerate() {
-            if line.contains("(docs phase)") {
-                findings.push(Finding {
-                    severity: "FAIL".to_string(),
-                    rule: "docs-gate/repo-map-stale-heading".to_string(),
-                    file: "docs/repo-map.md".to_string(),
-                    line: idx + 1,
-                    message: "Stale '(docs phase)' heading in docs/repo-map.md — update to current repo layout".to_string(),
-                });
-            }
-            if line.contains("builds land via issues #1–#3") {
-                findings.push(Finding {
-                    severity: "FAIL".to_string(),
-                    rule: "docs-gate/repo-map-stale-heading".to_string(),
-                    file: "docs/repo-map.md".to_string(),
-                    line: idx + 1,
-                    message: "Stale '(builds land via issues #1–#3)' heading in docs/repo-map.md — update to current repo layout".to_string(),
-                });
-            }
-            if line.contains("texure-fakebridge") {
-                findings.push(Finding {
-                    severity: "FAIL".to_string(),
-                    rule: "docs-gate/nonexistent-crate".to_string(),
-                    file: "docs/repo-map.md".to_string(),
-                    line: idx + 1,
-                    message: "References nonexistent crate 'texure-fakebridge' — point at crates/texure-blackbox/src/fake_bridge.rs".to_string(),
-                });
-            }
-            if line.contains("--target http") && line.contains("planned") {
-                findings.push(Finding {
-                    severity: "FAIL".to_string(),
-                    rule: "docs-gate/repo-map-stale-status".to_string(),
-                    file: "docs/repo-map.md".to_string(),
-                    line: idx + 1,
-                    message: "Command '--target http' is marked 'planned' in docs/repo-map.md — label it FakeBridge-only to match runner.rs".to_string(),
-                });
-            }
-            if line.contains("--target http")
-                && line.contains("vs device")
-                && !line.contains("FakeBridge-only")
-            {
-                findings.push(Finding {
-                    severity: "FAIL".to_string(),
-                    rule: "docs-gate/repo-map-misleading-target-http".to_string(),
-                    file: "docs/repo-map.md".to_string(),
-                    line: idx + 1,
-                    message: "Command '--target http' runs FakeBridge in runner.rs — label it FakeBridge-only instead of 'vs device'".to_string(),
-                });
-            }
-        }
+        Err(e) => findings.push(Finding {
+            severity: "FAIL".to_string(),
+            rule: "docs-gate/doc-read-error".to_string(),
+            file: "docs/repo-map.md".to_string(),
+            line: 1,
+            message: format!("Failed to read docs/repo-map.md: {e}"),
+        }),
     }
 
     let testing_arch_path = root_dir.join("docs/testing-architecture.md");
-    if let Ok(content) = fs::read_to_string(&testing_arch_path) {
-        for (idx, line) in content.lines().enumerate() {
-            if line.contains("texure-fakebridge") {
-                findings.push(Finding {
-                    severity: "FAIL".to_string(),
-                    rule: "docs-gate/nonexistent-crate".to_string(),
-                    file: "docs/testing-architecture.md".to_string(),
-                    line: idx + 1,
-                    message: "References nonexistent crate 'texure-fakebridge' — point at crates/texure-blackbox/src/fake_bridge.rs".to_string(),
-                });
+    match fs::read_to_string(&testing_arch_path) {
+        Ok(content) => {
+            for (idx, line) in content.lines().enumerate() {
+                if line.contains("texure-fakebridge") {
+                    findings.push(Finding {
+                        severity: "FAIL".to_string(),
+                        rule: "docs-gate/nonexistent-crate".to_string(),
+                        file: "docs/testing-architecture.md".to_string(),
+                        line: idx + 1,
+                        message: "References nonexistent crate 'texure-fakebridge' — point at crates/texure-blackbox/src/fake_bridge.rs".to_string(),
+                    });
+                }
             }
         }
+        Err(e) => findings.push(Finding {
+            severity: "FAIL".to_string(),
+            rule: "docs-gate/doc-read-error".to_string(),
+            file: "docs/testing-architecture.md".to_string(),
+            line: 1,
+            message: format!("Failed to read docs/testing-architecture.md: {e}"),
+        }),
     }
 
     findings
@@ -418,10 +445,13 @@ pub fn check_nf4_g11_blast_radius(root_dir: &Path) -> Vec<Finding> {
             }
         };
 
-        let missing: Vec<&str> = ["/state/db/exec", "/network/execute", "wss://"]
+        let mut missing: Vec<&str> = ["/state/db/exec", "/network/execute", "wss://"]
             .into_iter()
             .filter(|needle| !content.contains(needle))
             .collect();
+        if !content.to_ascii_lowercase().contains("no tls") {
+            missing.push("no TLS");
+        }
 
         if !missing.is_empty() {
             findings.push(Finding {
@@ -459,5 +489,58 @@ mod tests {
             "Expected 0 FAIL findings, found: {:?}",
             fails
         );
+    }
+
+    #[test]
+    fn test_nf1_missing_files_fail_and_drift_caught() {
+        let base = std::env::temp_dir().join(format!("texure_nf1_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("docs")).unwrap();
+        let findings = check_nf1_doc_drift(&base);
+        let rules: Vec<&str> = findings.iter().map(|f| f.rule.as_str()).collect();
+        assert!(rules.contains(&"docs-gate/contract-read-error"));
+        assert!(rules.contains(&"docs-gate/doc-read-error"));
+
+        fs::write(base.join("docs/bridge-contract.md"), "### GET /ui-tree\n").unwrap();
+        fs::write(
+            base.join("docs/runbook-device.md"),
+            "curl http://192.168.1.5:8765/nope\n",
+        )
+        .unwrap();
+        fs::write(
+            base.join("docs/repo-map.md"),
+            "## Current (docs phase)\n| Blackbox vs device | `--target http` | live |\n",
+        )
+        .unwrap();
+        fs::write(
+            base.join("docs/testing-architecture.md"),
+            "texure-fakebridge\n",
+        )
+        .unwrap();
+        let drift_rules: Vec<String> = check_nf1_doc_drift(&base)
+            .into_iter()
+            .map(|f| f.rule)
+            .collect();
+        assert!(drift_rules.contains(&"docs-gate/runbook-unimplemented-route".to_string()));
+        assert!(drift_rules.contains(&"docs-gate/runbook-probe-missing-auth".to_string()));
+        assert!(drift_rules.contains(&"docs-gate/repo-map-stale-heading".to_string()));
+        assert!(drift_rules.contains(&"docs-gate/repo-map-misleading-target-http".to_string()));
+        assert!(drift_rules.contains(&"docs-gate/nonexistent-crate".to_string()));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_nf4_requires_no_tls_note() {
+        let base = std::env::temp_dir().join(format!("texure_nf4_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("docs")).unwrap();
+        let incomplete = "/state/db/exec /network/execute wss://\n";
+        fs::write(base.join("docs/guardrails.md"), incomplete).unwrap();
+        fs::write(base.join("DECISIONS.md"), incomplete).unwrap();
+        fs::write(base.join("README.md"), incomplete).unwrap();
+        let findings = check_nf4_g11_blast_radius(&base);
+        assert_eq!(findings.len(), 3);
+        assert!(findings.iter().all(|f| f.message.contains("no TLS")));
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -69,7 +69,7 @@ texure/
 | Blackbox real server (L2) | `cargo build -p texure-server` then `cargo run -p texure-blackbox -- --target mcp-real` | live (#19) |
 | Blackbox full tunnel round-trip (L2) | `cargo build -p texure-server -p companion` then `cargo run -p texure-blackbox -- --target mcp-tunnel` | live (#63, #159) — BB-R1..R16 via real server + fake companion over reverse tunnel; BB-R17 directly probes headless `companion --headless-tunnel` over local WS (companion protocol only; server relay not exercised; keep `companion` headless without `tauri-app`) |
 | Standalone MCP probe (L2) | `python3 tools/test_mcp_client.py --no-build` | live (#94) |
-| Blackbox HTTP fake runner (L2) | `cargo run -p texure-blackbox -- --target http` | FakeBridge-only (#1, #216) — ignores `--url`/`--token`; use `texure-blackbox replay --target http --url <phone-ip>:<port> --token <token>` for live device HTTP replay |
+| Blackbox HTTP fake runner (L2) | `cargo run -p texure-blackbox -- --target http` | FakeBridge-only (#1, #216) — ignores `--url`/`--token`; use `texure-blackbox replay --target http --url http://<phone-ip>:<port> --token <token>` for live device HTTP replay |
 | Server unit tests | `cargo test -p texure-server` | live (#19) |
 | Pairing QR command | `cargo run -p texure-server -- pair [--tunnel-url <wss://host[:port]/path\|domain>]` | live (#59) |
 | Reverse tunnel listener | `cargo run -p texure-server -- --enable-tunnel [--tunnel-port <port>] [--lifecycle-probe]` | live (#60/#61) — opt-in, default port 8766; companion `device_state` RPC shipped in #159 (#121 tracks flipping default) |

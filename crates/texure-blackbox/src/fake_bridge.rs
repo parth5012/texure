@@ -521,7 +521,8 @@ async fn handle_connection(
     let identified = headers
         .get("x-texure-client-id")
         .is_some_and(|v| !v.trim().is_empty());
-    if !identified && !is_observer {
+    let is_health_req = method == "GET" && path == "/health";
+    if !identified && !is_observer && !is_health_req {
         let mut owner = state.active_owner.lock().await;
         if owner.as_deref() == Some(client_ip.as_str()) {
             *owner = None;
@@ -812,8 +813,9 @@ async fn route_request(
         return contract_error_response("403 Forbidden", ErrorCode::LanPermissionDenied, None);
     }
 
-    // 2. Single-flight lock check
-    if state.scenario_name == "busy_second_client" {
+    // 2. Single-flight lock check (GET /health is control-plane and exempt)
+    let is_health = method == "GET" && path == "/health";
+    if state.scenario_name == "busy_second_client" && !is_health {
         let err = json!({
             "error": {
                 "code": "BUSY",
@@ -829,7 +831,6 @@ async fn route_request(
         );
     }
 
-    let is_health = method == "GET" && path == "/health";
     if !is_observer && !is_health {
         let mut owner_guard = state.active_owner.lock().await;
         if let Some(ref owner) = *owner_guard {
@@ -3461,5 +3462,77 @@ mod tests {
         assert!(unauth_resp.contains("AUTH_FAILED"), "resp: {unauth_resp}");
 
         server.stop();
+    }
+
+    #[tokio::test]
+    async fn test_fake_bridge_health_bypasses_busy_and_lock_release() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+        let mut busy = FakeBridgeServer::start(FakeBridgeConfig {
+            scenario_name: "busy_second_client".to_string(),
+            root_dir: root.to_string(),
+            port: 0,
+            token: "test-token".to_string(),
+        })
+        .await
+        .expect("start busy fake bridge");
+        let http = reqwest::Client::new();
+        let resp = http
+            .get(format!("http://127.0.0.1:{}/health", busy.addr.port()))
+            .header("Authorization", "Bearer test-token")
+            .send()
+            .await
+            .expect("GET /health on busy scenario");
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: Value = resp.json().await.expect("health json");
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["rev"], 42);
+        busy.stop();
+
+        let mut locked = FakeBridgeServer::start(FakeBridgeConfig {
+            scenario_name: "static_screen".to_string(),
+            root_dir: root.to_string(),
+            port: 0,
+            token: "test-token".to_string(),
+        })
+        .await
+        .expect("start static fake bridge");
+        let base = format!("http://127.0.0.1:{}", locked.addr.port());
+        let lock_resp = http
+            .get(format!("{base}/ui-tree"))
+            .header("Authorization", "Bearer test-token")
+            .header("X-Texure-Client-Id", "owner-a")
+            .send()
+            .await
+            .expect("owner-a acquire lock");
+        assert_eq!(lock_resp.status().as_u16(), 200);
+
+        let health_resp = http
+            .get(format!("{base}/health"))
+            .header("Authorization", "Bearer test-token")
+            .header("X-Texure-Client-Id", "health-b")
+            .send()
+            .await
+            .expect("health-b probe while locked");
+        assert_eq!(health_resp.status().as_u16(), 200);
+
+        // Headerless GET /health with matching Remote-Addr must not release owner-a's lock.
+        let headerless_health = http
+            .get(format!("{base}/health"))
+            .header("Authorization", "Bearer test-token")
+            .header("Remote-Addr", "owner-a")
+            .send()
+            .await
+            .expect("headerless health");
+        assert_eq!(headerless_health.status().as_u16(), 200);
+
+        let contender = http
+            .get(format!("{base}/ui-tree"))
+            .header("Authorization", "Bearer test-token")
+            .header("X-Texure-Client-Id", "contender-c")
+            .send()
+            .await
+            .expect("contender should still see 409");
+        assert_eq!(contender.status().as_u16(), 409);
+        locked.stop();
     }
 }

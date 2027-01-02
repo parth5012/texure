@@ -60,7 +60,7 @@ enum Commands {
 
     /// Deterministically replay a recorded scenario and report pass-rate.
     Replay {
-        /// Scenario JSON path (native blackbox DSL)
+        /// Scenario JSON or YAML path
         #[arg(long)]
         scenario: PathBuf,
 
@@ -1274,6 +1274,10 @@ async fn run_record(
     let yaml_text = recording::export_scenario_to_yaml(&scenario);
 
     if out_is_yaml {
+        if yaml_out.is_some() {
+            eprintln!("record: --yaml-out cannot be combined with a .yaml/.yml --out path");
+            return 2;
+        }
         if let Err(e) = fs::write(&out, &yaml_text) {
             eprintln!("record: failed to write {}: {e}", out.display());
             return 1;
@@ -1452,10 +1456,42 @@ pub(crate) fn validate_bind_ip(raw: &str) -> Result<std::net::IpAddr, String> {
     Ok(ip)
 }
 
+fn strip_toml_comment(raw: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in raw.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '#' => return &raw[..idx],
+                _ => {}
+            }
+        }
+    }
+    raw
+}
+
 fn strip_toml_string(val: &str) -> String {
     let t = val.trim();
-    if let Some(inner) = t.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-        return inner.to_string();
+    if t.starts_with('"') && t.ends_with('"') && t.len() >= 2 {
+        if let Ok(unescaped) = serde_json::from_str::<String>(t) {
+            return unescaped;
+        }
+        return t[1..t.len() - 1].to_string();
     }
     if let Some(inner) = t.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
         return inner.to_string();
@@ -1463,14 +1499,31 @@ fn strip_toml_string(val: &str) -> String {
     t.to_string()
 }
 
-pub(crate) fn parse_config_token(content: &str) -> Option<String> {
+fn parse_profile_section(rest: &str) -> Option<String> {
+    let r = rest.trim();
+    if (r.starts_with('"') && r.ends_with('"') && r.len() >= 2)
+        || (r.starts_with('\'') && r.ends_with('\'') && r.len() >= 2)
+    {
+        return Some(strip_toml_string(r));
+    }
+    // Reject nested sub-tables such as `[profiles.phone.extra]`.
+    if r.is_empty() || r.contains('.') {
+        return None;
+    }
+    Some(r.to_string())
+}
+
+pub(crate) fn parse_config_token_with_profile(
+    content: &str,
+    profile_override: Option<&str>,
+) -> Option<String> {
     let mut section = String::new();
     let mut active_profile: Option<String> = None;
     let mut top_level_token: Option<String> = None;
     let mut profile_tokens = std::collections::HashMap::<String, String>::new();
 
     for raw in content.lines() {
-        let line = raw.split('#').next().unwrap_or("").trim();
+        let line = strip_toml_comment(raw).trim();
         if line.is_empty() {
             continue;
         }
@@ -1480,7 +1533,7 @@ pub(crate) fn parse_config_token(content: &str) -> Option<String> {
         }
         if let Some((k, v)) = line.split_once('=') {
             let key = k.trim();
-            let val = strip_toml_string(v);
+            let val = strip_toml_string(v).trim().to_string();
             if val.is_empty() {
                 continue;
             }
@@ -1490,20 +1543,32 @@ pub(crate) fn parse_config_token(content: &str) -> Option<String> {
                 } else if key == "active_profile" {
                     active_profile = Some(val);
                 }
-            } else if let Some(prof) = section.strip_prefix("profiles.") {
+            } else if let Some(prof_rest) = section.strip_prefix("profiles.") {
                 if key == "token" {
-                    profile_tokens.insert(strip_toml_string(prof), val);
+                    if let Some(prof_name) = parse_profile_section(prof_rest) {
+                        profile_tokens.insert(prof_name, val);
+                    }
                 }
             }
         }
     }
 
-    if let Some(prof) = active_profile {
+    let selected = profile_override
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .or(active_profile);
+    if let Some(prof) = selected {
         if let Some(tok) = profile_tokens.remove(&prof) {
             return Some(tok);
         }
     }
     top_level_token
+}
+
+#[cfg(test)]
+pub(crate) fn parse_config_token(content: &str) -> Option<String> {
+    parse_config_token_with_profile(content, None)
 }
 
 fn default_config_path() -> Option<PathBuf> {
@@ -1555,19 +1620,25 @@ fn default_config_path() -> Option<PathBuf> {
 
 fn resolve_serve_token(cli_token: Option<String>) -> Result<String, String> {
     if let Some(t) = cli_token {
-        if !t.trim().is_empty() {
-            return Ok(t);
+        let trimmed = t.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
         }
     }
     if let Ok(t) = std::env::var("TEXURE_TOKEN") {
-        if !t.trim().is_empty() {
-            return Ok(t);
+        let trimmed = t.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
         }
     }
+    let env_profile = std::env::var("TEXURE_PROFILE").ok();
     if let Some(path) = default_config_path() {
         if let Ok(content) = fs::read_to_string(&path) {
-            if let Some(t) = parse_config_token(&content) {
-                return Ok(t);
+            if let Some(t) = parse_config_token_with_profile(&content, env_profile.as_deref()) {
+                let trimmed = t.trim();
+                if !trimmed.is_empty() {
+                    return Ok(trimmed.to_string());
+                }
             }
         }
     }
@@ -1851,6 +1922,41 @@ token = "quoted-prof-tok"
         assert_eq!(
             parse_config_token(quoted_with_top).as_deref(),
             Some("quoted-prof-tok")
+        );
+
+        assert_eq!(
+            parse_config_token("token = \"abc#def\" # trailing\n").as_deref(),
+            Some("abc#def")
+        );
+        assert_eq!(
+            parse_config_token("token = \"a\\\"b\\\\c\"\n").as_deref(),
+            Some("a\"b\\c")
+        );
+        assert_eq!(parse_config_token("token = \"   \"\n"), None);
+        assert_eq!(
+            parse_config_token("token = \"  padded  \"\n").as_deref(),
+            Some("padded")
+        );
+
+        let nested_and_override = r#"
+active_profile = "phone"
+
+[profiles.phone]
+token = "phone-tok"
+
+[profiles.phone.extra]
+token = "wrong-nested-tok"
+
+[profiles.tablet]
+token = "tablet-tok"
+"#;
+        assert_eq!(
+            parse_config_token(nested_and_override).as_deref(),
+            Some("phone-tok")
+        );
+        assert_eq!(
+            parse_config_token_with_profile(nested_and_override, Some("tablet")).as_deref(),
+            Some("tablet-tok")
         );
     }
 }
