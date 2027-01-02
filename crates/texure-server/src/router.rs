@@ -1236,4 +1236,44 @@ mod tests {
         ));
         assert_eq!(calls.load(Ordering::SeqCst), 5);
     }
+
+    #[test]
+    fn tunnel_fetch_error_is_transient_matches_locked_set() {
+        for err in [
+            TunnelError::NotConnected,
+            TunnelError::Disconnected,
+            TunnelError::Timeout,
+        ] {
+            assert!(
+                TunnelFetchError::Transport(err).is_transient(),
+                "expected transient transport error"
+            );
+        }
+        for err in [
+            TunnelError::InvalidMessage("bad frame".into()),
+            TunnelError::Busy {
+                owner: "other".into(),
+            },
+            TunnelError::Bind("in use".into()),
+            TunnelError::Handshake("rejected".into()),
+            TunnelError::AuthFailed,
+        ] {
+            assert!(
+                !TunnelFetchError::Transport(err).is_transient(),
+                "expected non-transient transport error"
+            );
+        }
+        assert!(
+            TunnelFetchError::Bridge(BridgeCallError::new(ErrorCode::Offline, "down"))
+                .is_transient()
+        );
+        assert!(
+            TunnelFetchError::Bridge(BridgeCallError::new(ErrorCode::Busy, "busy")).is_transient()
+        );
+        assert!(!TunnelFetchError::Bridge(BridgeCallError::new(
+            ErrorCode::BridgeStopped,
+            "stopped"
+        ))
+        .is_transient());
+    }
 }
