@@ -768,9 +768,11 @@ pub(crate) fn parse_tool_args(name: &str, args: Value) -> Result<ToolArgs, JsonR
             }
             Ok(ToolArgs::Screenshot(p))
         }
-        "wait_for" => Ok(ToolArgs::WaitFor(
-            serde_json::from_value(args).map_err(invalid)?,
-        )),
+        "wait_for" => {
+            let p: WaitForParams = serde_json::from_value(args).map_err(invalid)?;
+            p.validate().map_err(JsonRpcError::invalid_params)?;
+            Ok(ToolArgs::WaitFor(p))
+        }
         _ => Err(JsonRpcError::invalid_params(&format!(
             "Unknown tool: {name}"
         ))),

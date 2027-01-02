@@ -8,7 +8,10 @@
 use crate::bridge_client::BridgeCallError;
 use crate::server::ToolArgs;
 use crate::tunnel_server::{TunnelError, TunnelHandle};
-use crate::wait_for::evaluate_condition;
+use crate::wait_for::{
+    build_ok_payload, build_timeout_payload, evaluate_condition, is_transient_fetch_error,
+    WAIT_FOR_MAX_CONSECUTIVE_TRANSIENT_ERRORS, WAIT_FOR_POLL_INTERVAL,
+};
 use base64::Engine;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -35,6 +38,29 @@ const TUNNEL_WS_CONNECTED: bool = true;
 pub(crate) enum RouteError {
     Transport(TunnelError),
     Tool(CallToolResult),
+}
+
+enum TunnelFetchError {
+    Transport(TunnelError),
+    Bridge(BridgeCallError),
+}
+
+impl TunnelFetchError {
+    fn is_transient(&self) -> bool {
+        match self {
+            Self::Transport(_) => true,
+            Self::Bridge(err) => is_transient_fetch_error(err.code),
+        }
+    }
+
+    fn into_route_error(self, verbose: bool) -> RouteError {
+        match self {
+            Self::Transport(err) => RouteError::Transport(err),
+            Self::Bridge(err) => {
+                RouteError::Tool(err.to_mcp_result(verbose, TUNNEL_BRIDGE_URL, TUNNEL_WS_CONNECTED))
+            }
+        }
+    }
 }
 
 /// Routes frozen tool calls through a connected companion tunnel.
@@ -245,68 +271,82 @@ impl TunnelRouter {
     }
 
     /// Poll `device_tree` over the tunnel, matching the direct `wait_for`
-    /// fallback: immediate evaluation, 500ms polls, 30s cap, non-error
-    /// `{ok:false, last_rev, hint, tree}` payload on timeout.
+    /// fallback: immediate fail-fast evaluation, 500ms polls, `[1, 30]`s clamp,
+    /// up to 3 consecutive transient retries (`OFFLINE`/`BUSY`/transport), and
+    /// non-error `{ok:false, last_rev, hint, tree}` payload on timeout (any
+    /// final snapshot error propagates).
     async fn wait_for_via_tunnel(
         &self,
         params: &texure_contract::tools::WaitForParams,
         verbose: bool,
     ) -> Result<CallToolResult, RouteError> {
-        let deadline = Instant::now() + Duration::from_secs(params.effective_timeout_secs());
-
-        // Immediate evaluation before the first sleep, matching the direct path.
-        let initial = self.fetch_tree(verbose).await?;
-        if evaluate_condition(&initial, params.where_, &params.value) {
-            let ok = json!({"ok": true, "rev": initial.rev});
-            return Ok(CallToolResult::success_text(ok.to_string()));
+        if let Err(msg) = params.validate() {
+            return Err(RouteError::Tool(
+                BridgeCallError::new(ErrorCode::InjectFailed, msg).to_mcp_result(
+                    verbose,
+                    TUNNEL_BRIDGE_URL,
+                    TUNNEL_WS_CONNECTED,
+                ),
+            ));
         }
 
-        let mut last_rev = initial.rev;
-        let mut final_tree = Some(initial);
+        let deadline = Instant::now() + Duration::from_secs(params.effective_timeout_secs());
+
+        // Immediate fail-fast evaluation before the first sleep, matching direct path.
+        let initial = self
+            .fetch_tree_raw()
+            .await
+            .map_err(|e| e.into_route_error(verbose))?;
+        if evaluate_condition(&initial, params.where_, &params.value) {
+            return Ok(build_ok_payload(initial.rev));
+        }
+
+        let mut consecutive_transient_errors: u32 = 0;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(500).min(remaining)).await;
+            tokio::time::sleep(WAIT_FOR_POLL_INTERVAL.min(remaining)).await;
 
-            let tree = self.fetch_tree(verbose).await?;
-            last_rev = tree.rev;
-            if evaluate_condition(&tree, params.where_, &params.value) {
-                let ok = json!({"ok": true, "rev": tree.rev});
-                return Ok(CallToolResult::success_text(ok.to_string()));
+            match self.fetch_tree_raw().await {
+                Ok(tree) => {
+                    consecutive_transient_errors = 0;
+                    if evaluate_condition(&tree, params.where_, &params.value) {
+                        return Ok(build_ok_payload(tree.rev));
+                    }
+                }
+                Err(err) => {
+                    if err.is_transient() {
+                        consecutive_transient_errors += 1;
+                        if consecutive_transient_errors > WAIT_FOR_MAX_CONSECUTIVE_TRANSIENT_ERRORS
+                        {
+                            return Err(err.into_route_error(verbose));
+                        }
+                        continue;
+                    }
+                    return Err(err.into_route_error(verbose));
+                }
             }
-            final_tree = Some(tree);
         }
 
         // Match the direct path: one final fresh snapshot so the agent can
-        // re-plan from the state at the deadline, not a stale poll result.
-        // A transport failure must still propagate so fallback can fire.
-        let final_tree = match self.fetch_tree(verbose).await {
-            Ok(tree) => {
-                last_rev = tree.rev;
-                Some(tree)
-            }
-            Err(RouteError::Transport(error)) => return Err(RouteError::Transport(error)),
-            Err(RouteError::Tool(_)) => final_tree,
-        };
-
-        let mut timeout = json!({
-            "ok": false,
-            "last_rev": last_rev,
-            "hint": "re-fetch device_tree and re-plan",
-        });
-        if let Some(tree) = final_tree {
-            timeout["tree"] = serde_json::to_value(tree).unwrap_or(serde_json::Value::Null);
-        }
-        Ok(CallToolResult::success_text(timeout.to_string()))
+        // re-plan from the state at the deadline. Any error propagates rather
+        // than being swallowed into `ok: false`.
+        let final_tree = self
+            .fetch_tree_raw()
+            .await
+            .map_err(|e| e.into_route_error(verbose))?;
+        Ok(build_timeout_payload(final_tree.rev, &final_tree))
     }
 
-    /// Fetch one tree snapshot over the tunnel for `wait_for` polling.
+    /// Fetch one tree snapshot over the tunnel for `wait_for` polling,
+    /// preserving structured `BridgeCallError` codes so the caller can
+    /// classify transient vs. terminal failures.
     /// The observer label travels in the envelope so the companion can
     /// forward it as `X-Texure-Observer`; the bridge then keeps the
     /// HUMAN_STEERING latch (Map 43) on this background poll.
-    async fn fetch_tree(&self, verbose: bool) -> Result<UiTree, RouteError> {
+    async fn fetch_tree_raw(&self) -> Result<UiTree, TunnelFetchError> {
         let mut envelope_val: Value =
             serde_json::from_str(&self.envelope("device_tree", json!({}), false))
                 .unwrap_or_else(|_| json!({}));
@@ -315,17 +355,12 @@ impl TunnelRouter {
         let reply = self
             .request(&envelope)
             .await
-            .map_err(RouteError::Transport)?;
+            .map_err(TunnelFetchError::Transport)?;
         match decode_reply(&reply) {
             Ok(Reply::Success(payload)) => serde_json::from_value(payload).map_err(|e| {
-                let error = BridgeCallError::new(
+                TunnelFetchError::Bridge(BridgeCallError::new(
                     ErrorCode::CaptureFailed,
                     format!("Invalid UI tree payload: {e}"),
-                );
-                RouteError::Tool(error.to_mcp_result(
-                    verbose,
-                    TUNNEL_BRIDGE_URL,
-                    TUNNEL_WS_CONNECTED,
                 ))
             }),
             Ok(Reply::Error(relayed)) => {
@@ -334,23 +369,14 @@ impl TunnelRouter {
                     .as_str()
                     .unwrap_or_else(|| code.default_message())
                     .to_string();
-                let error = BridgeCallError {
+                Err(TunnelFetchError::Bridge(BridgeCallError {
                     code,
                     message,
                     raw_json: Some(json!({ "error": relayed })),
                     http_status: None,
-                };
-                Err(RouteError::Tool(error.to_mcp_result(
-                    verbose,
-                    TUNNEL_BRIDGE_URL,
-                    TUNNEL_WS_CONNECTED,
-                )))
+                }))
             }
-            Err(error) => Err(RouteError::Tool(error.to_mcp_result(
-                verbose,
-                TUNNEL_BRIDGE_URL,
-                TUNNEL_WS_CONNECTED,
-            ))),
+            Err(error) => Err(TunnelFetchError::Bridge(error)),
         }
     }
 
@@ -963,5 +989,119 @@ mod tests {
             }
             other => panic!("expected image content, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn wait_for_via_tunnel_retries_transient_busy_and_succeeds() {
+        let calls = Arc::new(AtomicU64::new(0));
+        let calls_srv = Arc::clone(&calls);
+        let companion = FakeCompanion::spawn(Arc::new(move |_| {
+            let n = calls_srv.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 {
+                Some(json!({"payload": {"rev": 10, "window": "Main", "nodes": []}}))
+            } else if n == 2 {
+                Some(json!({"error": {"code": "BUSY", "message": "temporary lock"}}))
+            } else {
+                Some(json!({
+                    "payload": {
+                        "rev": 11,
+                        "window": "Main",
+                        "nodes": [{"id": "btn", "text": "ReadyNow", "bounds": [0, 0, 10, 10]}]
+                    }
+                }))
+            }
+        }))
+        .await;
+        let router = TunnelRouter::new(companion.handle());
+        let res = route_args(
+            &router,
+            "wait_for",
+            json!({"where": "text", "value": "ReadyNow", "timeout": 5}),
+            false,
+        )
+        .await;
+        assert_eq!(res.is_error, None);
+        let body: Value = serde_json::from_str(&text_of(&res)).expect("json");
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["rev"], 11);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn wait_for_via_tunnel_aborts_immediately_on_bridge_stopped() {
+        let calls = Arc::new(AtomicU64::new(0));
+        let calls_srv = Arc::clone(&calls);
+        let companion = FakeCompanion::spawn(Arc::new(move |_| {
+            let n = calls_srv.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 {
+                Some(json!({"payload": {"rev": 10, "window": "Main", "nodes": []}}))
+            } else {
+                Some(json!({"error": {"code": "BRIDGE_STOPPED", "message": "stopped"}}))
+            }
+        }))
+        .await;
+        let router = TunnelRouter::new(companion.handle());
+        let res = route_args(
+            &router,
+            "wait_for",
+            json!({"where": "text", "value": "ReadyNow", "timeout": 5}),
+            false,
+        )
+        .await;
+        assert_eq!(res.is_error, Some(true));
+        assert!(text_of(&res).starts_with("BRIDGE_STOPPED:"));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn wait_for_via_tunnel_aborts_after_fourth_consecutive_transient_error() {
+        let calls = Arc::new(AtomicU64::new(0));
+        let calls_srv = Arc::clone(&calls);
+        let companion = FakeCompanion::spawn(Arc::new(move |_| {
+            let n = calls_srv.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 {
+                Some(json!({"payload": {"rev": 10, "window": "Main", "nodes": []}}))
+            } else {
+                Some(json!({"error": {"code": "OFFLINE", "message": "blip"}}))
+            }
+        }))
+        .await;
+        let router = TunnelRouter::new(companion.handle());
+        let res = route_args(
+            &router,
+            "wait_for",
+            json!({"where": "text", "value": "ReadyNow", "timeout": 10}),
+            false,
+        )
+        .await;
+        assert_eq!(res.is_error, Some(true));
+        assert!(text_of(&res).starts_with("OFFLINE:"));
+        // 1 initial + 4 consecutive transient errors = 5 calls
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
+    }
+
+    #[tokio::test]
+    async fn wait_for_via_tunnel_propagates_final_deadline_error() {
+        let calls = Arc::new(AtomicU64::new(0));
+        let calls_srv = Arc::clone(&calls);
+        let companion = FakeCompanion::spawn(Arc::new(move |_| {
+            let n = calls_srv.fetch_add(1, Ordering::SeqCst) + 1;
+            if n <= 3 {
+                Some(json!({"payload": {"rev": 10, "window": "Main", "nodes": []}}))
+            } else {
+                Some(json!({"error": {"code": "AUTH_FAILED", "message": "token rotated"}}))
+            }
+        }))
+        .await;
+        let router = TunnelRouter::new(companion.handle());
+        let res = route_args(
+            &router,
+            "wait_for",
+            json!({"where": "text", "value": "ReadyNow", "timeout": 1}),
+            false,
+        )
+        .await;
+        assert_eq!(res.is_error, Some(true));
+        assert!(text_of(&res).starts_with("AUTH_FAILED:"));
     }
 }

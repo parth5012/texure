@@ -244,10 +244,21 @@ pub struct WaitForParams {
     pub verbose: Option<bool>,
 }
 
+pub const WAIT_FOR_EMPTY_VALUE_ERROR: &str =
+    "wait_for value must not be empty or whitespace; pass a non-empty substring or tag id";
+
 impl WaitForParams {
-    /// Return effective timeout clamped to 30s max (default 10s).
+    /// Validate predicate arguments before dialing the bridge.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.value.trim().is_empty() {
+            return Err(WAIT_FOR_EMPTY_VALUE_ERROR);
+        }
+        Ok(())
+    }
+
+    /// Return effective timeout clamped to `[1, 30]` seconds (default 10s).
     pub fn effective_timeout_secs(&self) -> u64 {
-        self.timeout.unwrap_or(10).min(30)
+        self.timeout.unwrap_or(10).clamp(1, 30)
     }
 }
 
@@ -440,6 +451,22 @@ mod tests {
         };
         assert_eq!(params.effective_timeout_secs(), 30);
 
+        let zero_params = WaitForParams {
+            where_: WaitForWhere::Text,
+            value: "Send".to_string(),
+            timeout: Some(0),
+            verbose: None,
+        };
+        assert_eq!(zero_params.effective_timeout_secs(), 1);
+
+        let normal_params = WaitForParams {
+            where_: WaitForWhere::Visible,
+            value: "Send".to_string(),
+            timeout: Some(5),
+            verbose: None,
+        };
+        assert_eq!(normal_params.effective_timeout_secs(), 5);
+
         let default_params = WaitForParams {
             where_: WaitForWhere::Tag,
             value: "btn_send".to_string(),
@@ -447,6 +474,34 @@ mod tests {
             verbose: None,
         };
         assert_eq!(default_params.effective_timeout_secs(), 10);
+    }
+
+    #[test]
+    fn test_wait_for_validate_rejects_empty_and_whitespace() {
+        for where_ in [
+            WaitForWhere::Text,
+            WaitForWhere::Tag,
+            WaitForWhere::Visible,
+            WaitForWhere::Hidden,
+        ] {
+            for bad in ["", "   ", "\t\n"] {
+                let params = WaitForParams {
+                    where_,
+                    value: bad.to_string(),
+                    timeout: Some(1),
+                    verbose: None,
+                };
+                assert_eq!(params.validate(), Err(WAIT_FOR_EMPTY_VALUE_ERROR));
+            }
+
+            let ok = WaitForParams {
+                where_,
+                value: "Send".to_string(),
+                timeout: Some(1),
+                verbose: None,
+            };
+            assert!(ok.validate().is_ok());
+        }
     }
 
     #[test]
