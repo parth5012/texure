@@ -9,7 +9,16 @@ use std::collections::HashMap;
 use std::env;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+/// Monotonic per-process counter so parallel blackbox scenarios never share
+/// temp config file names even when two TestDefs reuse the same scenario file
+/// (e.g. BB-B13 and BB-B14 both reference `record_replay.json`).
+fn next_run_nonce() -> u64 {
+    static RUN_NONCE: AtomicU64 = AtomicU64::new(0);
+    RUN_NONCE.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Per-step execution trace captured while walking a scenario, persisted
 /// into the history DB's step_records table (issue #27). Contains only
@@ -800,7 +809,12 @@ async fn run_mcp_real_test(_test: &TestDef, scenario: &Scenario, root_dir: &Path
 
     // NO_CONFIG scenarios get a config path that never exists so resolution
     // fails deterministically regardless of any host ~/.config/texure/config.toml.
-    let run_tag = format!("texure-bb-{}-{}", std::process::id(), scenario.name);
+    let run_tag = format!(
+        "texure-bb-{}-{}-{}",
+        std::process::id(),
+        next_run_nonce(),
+        scenario.name
+    );
     let config_path = env::temp_dir().join(format!("{run_tag}.toml"));
     let server_args: Vec<String> = if needs_bridge {
         let addr = bridge.as_ref().expect("bridge started").addr.port();
@@ -1255,8 +1269,9 @@ async fn run_url_token_probe(
     };
 
     let cfg_path = env::temp_dir().join(format!(
-        "texure-bb-url-probe-{}-{}.toml",
+        "texure-bb-url-probe-{}-{}-{}.toml",
         std::process::id(),
+        next_run_nonce(),
         step_idx
     ));
     let cfg_body = format!(
@@ -1456,7 +1471,12 @@ async fn run_mcp_tunnel_test(scenario: &Scenario, root_dir: &Path) -> WalkOutcom
         Err(e) => return Err((steps, e)),
     };
 
-    let run_tag = format!("texure-bb-tunnel-{}-{}", std::process::id(), scenario.name);
+    let run_tag = format!(
+        "texure-bb-tunnel-{}-{}-{}",
+        std::process::id(),
+        next_run_nonce(),
+        scenario.name
+    );
     let config_path = env::temp_dir().join(format!("{run_tag}.toml"));
     // Gateway scenarios must prove the tunnel actually proxied the RPC. With
     // lan_direct in the order, a silent tunnel would time out and the LAN
@@ -1857,8 +1877,9 @@ async fn run_transport_resolve_probe(
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let cfg_path = env::temp_dir().join(format!(
-        "texure-bb-lnp-probe-{}-{}.toml",
+        "texure-bb-lnp-probe-{}-{}-{}.toml",
         std::process::id(),
+        next_run_nonce(),
         step_idx
     ));
     let cfg_str = cfg_path.to_string_lossy().to_string();

@@ -128,6 +128,10 @@ struct Args {
     #[arg(long)]
     junit: Option<PathBuf>,
 
+    /// Maximum number of scenarios to run in parallel (0 is clamped to 1)
+    #[arg(long, default_value_t = 1)]
+    jobs: usize,
+
     /// Bridge HTTP URL for device/live testing
     #[arg(long, default_value = "http://127.0.0.1:8765")]
     url: String,
@@ -1048,12 +1052,15 @@ async fn main() {
         _ => {}
     }
 
+    let jobs = effective_jobs(args.jobs);
+
     println!("================================================================================");
     println!("Texure Blackbox Test Suite");
     println!(
-        "Target filter: {} | Selected tests: {}",
+        "Target filter: {} | Selected tests: {} | Jobs: {}",
         args.target,
-        selected_tests.len()
+        selected_tests.len(),
+        jobs
     );
     println!("================================================================================");
     println!(
@@ -1062,35 +1069,55 @@ async fn main() {
     );
     println!("--------------------------------------------------------------------------------");
 
-    let mut results = Vec::new();
-    let mut step_traces: Vec<(String, Vec<runner::StepTrace>)> = Vec::new();
+    let scenarios_dir = args.scenarios_dir.clone();
+    let root_dir = args.root.clone();
+    let bridge_url = args.url.clone();
+    let bridge_token = args.token.clone();
 
-    for test in selected_tests {
-        let (mut result, steps) = runner::run_test(
-            &test,
-            &args.scenarios_dir,
-            &args.root,
-            &args.url,
-            args.token.as_deref(),
-        )
-        .await;
+    let outcomes = execute_tests(
+        selected_tests,
+        jobs,
+        move |test| {
+            let scenarios_dir = scenarios_dir.clone();
+            let root_dir = root_dir.clone();
+            let bridge_url = bridge_url.clone();
+            let bridge_token = bridge_token.clone();
+            async move {
+                let (mut result, steps) = runner::run_test(
+                    &test,
+                    &scenarios_dir,
+                    &root_dir,
+                    &bridge_url,
+                    bridge_token.as_deref(),
+                )
+                .await;
 
-        if test.write_first
-            && result.status == "fail"
-            && is_feature_absent(result.reason.as_deref())
-        {
-            result.status = "xfail".to_string();
-        }
+                if test.write_first
+                    && result.status == "fail"
+                    && is_feature_absent(result.reason.as_deref())
+                {
+                    result.status = "xfail".to_string();
+                }
 
-        println!(
-            "{:<8} {:<10} {:<12} {:>6}ms   {}",
-            result.id,
-            result.target,
-            result.status.to_uppercase(),
-            result.duration_ms,
-            result.reason.as_deref().unwrap_or("")
-        );
+                (result, steps)
+            }
+        },
+        |result| {
+            println!(
+                "{:<8} {:<10} {:<12} {:>6}ms   {}",
+                result.id,
+                result.target,
+                result.status.to_uppercase(),
+                result.duration_ms,
+                result.reason.as_deref().unwrap_or("")
+            );
+        },
+    )
+    .await;
 
+    let mut results = Vec::with_capacity(outcomes.len());
+    let mut step_traces: Vec<(String, Vec<runner::StepTrace>)> = Vec::with_capacity(outcomes.len());
+    for (result, steps) in outcomes {
         step_traces.push((result.id.clone(), steps));
         results.push(result);
     }
@@ -1113,6 +1140,16 @@ async fn main() {
         device_skipped,
         total_duration_ms
     );
+    let slowest = top_slowest(&results, 5);
+    if !slowest.is_empty() {
+        println!("Slowest scenarios (top {}):", slowest.len());
+        for r in slowest {
+            println!(
+                "  {:<8} {:<10} {:>6}ms   {}",
+                r.id, r.target, r.duration_ms, r.name
+            );
+        }
+    }
     println!("================================================================================");
 
     let report = Report {
@@ -1868,6 +1905,93 @@ fn write_html_output(html: String, out: Option<&Path>, default_name: &str) -> Re
     Ok(())
 }
 
+fn effective_jobs(jobs: usize) -> usize {
+    jobs.max(1)
+}
+
+/// Run tests with bounded parallelism (`effective_jobs(jobs)` in flight) while
+/// emitting callbacks and returning outcomes in exact input order.
+async fn execute_tests<F, Fut, Emit>(
+    tests: Vec<TestDef>,
+    jobs: usize,
+    run_one: F,
+    mut on_result: Emit,
+) -> Vec<(TestResult, Vec<runner::StepTrace>)>
+where
+    F: Fn(TestDef) -> Fut,
+    Fut: std::future::Future<Output = (TestResult, Vec<runner::StepTrace>)> + Send + 'static,
+    Emit: FnMut(&TestResult),
+{
+    let concurrency = effective_jobs(jobs);
+    let total = tests.len();
+    let mut slots: Vec<Option<(TestResult, Vec<runner::StepTrace>)>> =
+        (0..total).map(|_| None).collect();
+    let mut next_to_emit = 0usize;
+
+    let flush = |slots: &[Option<(TestResult, Vec<runner::StepTrace>)>],
+                 next: &mut usize,
+                 emit: &mut Emit| {
+        while *next < total {
+            let Some(ref entry) = slots[*next] else {
+                break;
+            };
+            emit(&entry.0);
+            *next += 1;
+        }
+    };
+
+    if concurrency == 1 {
+        for (idx, test) in tests.into_iter().enumerate() {
+            let outcome = run_one(test).await;
+            slots[idx] = Some(outcome);
+            flush(&slots, &mut next_to_emit, &mut on_result);
+        }
+    } else {
+        let mut iter = tests.into_iter().enumerate();
+        let mut join_set = tokio::task::JoinSet::new();
+
+        for _ in 0..concurrency {
+            if let Some((idx, test)) = iter.next() {
+                let fut = run_one(test);
+                join_set.spawn(async move { (idx, fut.await) });
+            }
+        }
+
+        while let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok((idx, outcome)) => {
+                    slots[idx] = Some(outcome);
+                    flush(&slots, &mut next_to_emit, &mut on_result);
+                }
+                Err(join_err) => {
+                    panic!("blackbox test task failed to join: {join_err}");
+                }
+            }
+            if let Some((idx, test)) = iter.next() {
+                let fut = run_one(test);
+                join_set.spawn(async move { (idx, fut.await) });
+            }
+        }
+    }
+
+    slots
+        .into_iter()
+        .map(|s| s.expect("every scheduled test slot must be populated"))
+        .collect()
+}
+
+fn top_slowest(results: &[TestResult], limit: usize) -> Vec<&TestResult> {
+    let mut sorted: Vec<&TestResult> = results.iter().collect();
+    sorted.sort_by(|a, b| {
+        b.duration_ms
+            .cmp(&a.duration_ms)
+            .then_with(|| a.id.cmp(&b.id))
+            .then_with(|| a.target.cmp(&b.target))
+    });
+    sorted.truncate(limit);
+    sorted
+}
+
 pub(crate) fn is_feature_absent(reason: Option<&str>) -> bool {
     reason.is_some_and(|r| {
         r.starts_with("Unsupported action in")
@@ -2019,6 +2143,102 @@ token = "tablet-tok"
                 Some("phnoe"),
             ),
             None
+        );
+    }
+
+    fn dummy_test(id: &str) -> TestDef {
+        TestDef {
+            id: id.to_string(),
+            name: format!("test {id}"),
+            scenario_file: "static_screen.json".to_string(),
+            target: "mcp-fake".to_string(),
+            is_device: false,
+            write_first: false,
+        }
+    }
+
+    fn dummy_result(id: &str, target: &str, duration_ms: u64) -> TestResult {
+        TestResult {
+            id: id.to_string(),
+            name: format!("name {id}"),
+            target: target.to_string(),
+            status: "pass".to_string(),
+            duration_ms,
+            reason: None,
+            evidence_bundle: None,
+        }
+    }
+
+    #[test]
+    fn test_effective_jobs_clamps_zero_to_one() {
+        assert_eq!(effective_jobs(0), 1);
+        assert_eq!(effective_jobs(1), 1);
+        assert_eq!(effective_jobs(4), 4);
+    }
+
+    #[tokio::test]
+    async fn test_execute_tests_preserves_order_and_bounds_concurrency() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let tests: Vec<TestDef> = (0..6).map(|i| dummy_test(&format!("BB-T{i}"))).collect();
+        let expected_ids: Vec<String> = tests.iter().map(|t| t.id.clone()).collect();
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let mut emitted = Vec::new();
+
+        let outcomes = execute_tests(
+            tests,
+            2,
+            |test| {
+                let active = Arc::clone(&active);
+                let max_active = Arc::clone(&max_active);
+                async move {
+                    let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_active.fetch_max(cur, Ordering::SeqCst);
+                    // Earlier tests finish slower to force out-of-order completion.
+                    let idx: u64 = test.id["BB-T".len()..].parse().unwrap();
+                    tokio::time::sleep(Duration::from_millis((6 - idx) * 10)).await;
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    (dummy_result(&test.id, &test.target, (6 - idx) * 10), vec![])
+                }
+            },
+            |r| emitted.push(r.id.clone()),
+        )
+        .await;
+
+        let returned_ids: Vec<String> = outcomes.into_iter().map(|(r, _)| r.id).collect();
+        assert_eq!(returned_ids, expected_ids);
+        assert_eq!(emitted, expected_ids);
+        assert!(max_active.load(Ordering::SeqCst) <= 2);
+        assert!(max_active.load(Ordering::SeqCst) >= 2);
+    }
+
+    #[test]
+    fn test_top_slowest_sorts_desc_with_deterministic_tie_break() {
+        let results = vec![
+            dummy_result("BB-A1", "mcp-fake", 10),
+            dummy_result("BB-A2", "mcp-fake", 500),
+            dummy_result("BB-A3", "mcp-fake", 200),
+            dummy_result("BB-A4", "mcp-real", 200),
+            dummy_result("BB-A4", "mcp-fake", 200),
+            dummy_result("BB-A5", "mcp-fake", 50),
+            dummy_result("BB-A6", "mcp-fake", 900),
+        ];
+        let top: Vec<(&str, &str, u64)> = top_slowest(&results, 5)
+            .into_iter()
+            .map(|r| (r.id.as_str(), r.target.as_str(), r.duration_ms))
+            .collect();
+        assert_eq!(
+            top,
+            vec![
+                ("BB-A6", "mcp-fake", 900),
+                ("BB-A2", "mcp-fake", 500),
+                ("BB-A3", "mcp-fake", 200),
+                ("BB-A4", "mcp-fake", 200),
+                ("BB-A4", "mcp-real", 200),
+            ]
         );
     }
 }
