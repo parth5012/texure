@@ -158,4 +158,177 @@ class SemanticHashTest {
         val hashAfter = hashOf(after, "hello")
         assertNotEquals(hashBefore, hashAfter)
     }
+
+    @Test
+    fun hashAndJsonIdenticalAcrossNestedSiblingsAndSubtrees() {
+        val root = LinearLayout(activity).apply { tag = "root_shell" }
+
+        val branchA = LinearLayout(activity).apply {
+            tag = "branch_a"
+            isClickable = true
+        }
+        val nestedA = LinearLayout(activity).apply { tag = "nested_a" }
+        val deepA = LinearLayout(activity).apply {
+            tag = "deep_a"
+            isClickable = true
+        }
+        val sharedTextA = Button(activity).apply {
+            tag = "action_btn"
+            text = "Shared Label"
+        }
+        val emptyGroup = LinearLayout(activity).apply { tag = "empty_group" }
+        deepA.addView(sharedTextA)
+        nestedA.addView(deepA)
+        nestedA.addView(emptyGroup)
+        branchA.addView(nestedA)
+
+        val branchB = LinearLayout(activity).apply { tag = "branch_b" }
+        val sharedTextB = Button(activity).apply {
+            tag = "action_btn"
+            text = "Shared Label"
+        }
+        branchB.addView(sharedTextB)
+
+        val trailingLeaf = Button(activity).apply {
+            tag = "trailing_leaf"
+            text = "After Branches"
+        }
+
+        root.addView(branchA)
+        root.addView(branchB)
+        root.addView(trailingLeaf)
+        activity.setContentView(root)
+        root.measure(
+            android.view.View.MeasureSpec.makeMeasureSpec(1080, android.view.View.MeasureSpec.EXACTLY),
+            android.view.View.MeasureSpec.makeMeasureSpec(1920, android.view.View.MeasureSpec.EXACTLY)
+        )
+        root.layout(0, 0, 1080, 1920)
+        org.robolectric.shadows.ShadowLooper.idleMainLooper()
+
+        val extractor = BridgeTreeExtractor()
+        val full = extractor.extractTree(activity)
+
+        // Two identically tagged/labeled buttons in sibling branches must differ
+        // strictly because their pushed/popped ancestor paths differ.
+        val sharedNodes = full.nodes.filter { it.text == "Shared Label" }
+        assertEquals(2, sharedNodes.size)
+        assertNotEquals(sharedNodes[0].hash, sharedNodes[1].hash)
+
+        // Verify trailing leaf hash against independent joinToString("/") reference
+        // to prove push/pop left no leaked segments from branchA or branchB.
+        val decor = activity.window.decorView
+        val rootPath = buildList {
+            var cur: android.view.View? = root.parent as? android.view.View
+            val middle = mutableListOf<String>()
+            while (cur != null && cur !== decor) {
+                middle.add(extractor.resolveNodeId(cur) ?: cur.javaClass.name)
+                cur = cur.parent as? android.view.View
+            }
+            middle.reverse()
+            add(extractor.resolveNodeId(decor) ?: decor.javaClass.name)
+            addAll(middle)
+            add("root_shell")
+        }
+        val expectedTrailingHash = referenceHash(
+            ancestorPath = rootPath,
+            id = "trailing_leaf",
+            text = "After Branches",
+            cls = Button::class.java.name
+        )
+        assertEquals(expectedTrailingHash, hashOf(full, "After Branches"))
+
+        val expectedDeepHash = referenceHash(
+            ancestorPath = rootPath + listOf("branch_a", "nested_a", "deep_a"),
+            id = "action_btn",
+            text = "Shared Label",
+            cls = Button::class.java.name
+        )
+        assertEquals(expectedDeepHash, sharedNodes[0].hash)
+
+        // Subtree extraction from deep_a and nested_a must preserve exact JSON
+        // (id, text, cd, cls, bounds, clickable, editable, hash, clipped).
+        val nestedSubtree = extractor.extractTree(activity, subtreeId = "nested_a")
+        val fullByIdAndHash = full.nodes.associateBy { it.hash }
+        // nested_a, deep_a, action_btn, and tagged empty_group are all interesting.
+        assertEquals(4, nestedSubtree.nodes.size)
+        for (node in nestedSubtree.nodes) {
+            val match = fullByIdAndHash[node.hash]
+            assertTrue("subtree node missing from full tree: $node", match != null)
+            assertEquals(match!!.toJson().toString(), node.toJson().toString())
+        }
+
+        val deepSubtree = extractor.extractTree(activity, subtreeId = "deep_a")
+        assertEquals(2, deepSubtree.nodes.size)
+        assertEquals(expectedDeepHash, deepSubtree.nodes[1].hash)
+        assertEquals(sharedNodes[0].toJson().toString(), deepSubtree.nodes[1].toJson().toString())
+
+        // Subtree root at depth 0 with maxDepth = 0 includes only the root itself.
+        val depthZero = extractor.extractTree(activity, subtreeId = "deep_a", maxDepth = 0)
+        assertEquals(1, depthZero.nodes.size)
+        assertEquals("deep_a", depthZero.nodes[0].id)
+        assertEquals(fullByIdAndHash[depthZero.nodes[0].hash]!!.toJson().toString(), depthZero.nodes[0].toJson().toString())
+    }
+
+    @Test
+    fun resolveNodeIdCalledOncePerInterestingViewGroup() {
+        var tagReads = 0
+        val clickableCard = object : LinearLayout(activity) {
+            override fun getTag(): Any? {
+                tagReads++
+                return super.getTag()
+            }
+        }.apply {
+            isClickable = true
+            tag = "clickable_card"
+        }
+        clickableCard.addView(Button(activity).apply { text = "Inside" })
+        layout.addView(clickableCard)
+        layout.measure(
+            android.view.View.MeasureSpec.makeMeasureSpec(1080, android.view.View.MeasureSpec.EXACTLY),
+            android.view.View.MeasureSpec.makeMeasureSpec(1920, android.view.View.MeasureSpec.EXACTLY)
+        )
+        layout.layout(0, 0, 1080, 1920)
+        org.robolectric.shadows.ShadowLooper.idleMainLooper()
+
+        tagReads = 0
+        val tree = BridgeTreeExtractor().extractTree(activity)
+        assertTrue(tree.nodes.any { it.id == "clickable_card" })
+        assertEquals("resolveNodeId should read tag once for an interesting ViewGroup", 1, tagReads)
+    }
+
+    @Test
+    fun computeSemanticHashMatchesReferenceAcrossEdgeInputs() {
+        val longUnicode = "🚀 café ".repeat(250)
+        val cases = listOf(
+            Triple(emptyList<String>(), null, null),
+            Triple(listOf("decor"), "btn_ok", "  OK  "),
+            Triple(listOf("decor", "root", "card"), null, longUnicode),
+            Triple(listOf("a", "b", "c", "d"), "id_1", "")
+        )
+        for ((path, id, text) in cases) {
+            assertEquals(
+                referenceHash(path, id, text, Button::class.java.name),
+                BridgeTreeExtractor.computeSemanticHash(path, id, text, Button::class.java.name)
+            )
+        }
+    }
+
+    private fun referenceHash(
+        ancestorPath: List<String>,
+        id: String?,
+        text: String?,
+        cls: String
+    ): String {
+        val input = ancestorPath.joinToString("/") + "\n" +
+            (id ?: "") + "\n" +
+            (text ?: "").trim().take(1024) + "\n" +
+            cls
+        var h: Long = -3750763034362895579L
+        val prime = 1099511628211L
+        for (b in input.encodeToByteArray()) {
+            h = h xor (b.toLong() and 0xFFL)
+            h *= prime
+        }
+        return java.lang.Long.toUnsignedString(h, 16).padStart(16, '0')
+    }
 }
