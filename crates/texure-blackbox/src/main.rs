@@ -482,7 +482,7 @@ pub fn get_all_tests() -> Vec<TestDef> {
             scenario_file: "wait_for_empty_value.json".to_string(),
             target: "mcp-real".to_string(),
             is_device: false,
-            write_first: true,
+            write_first: false,
         },
         TestDef {
             id: "BB-C6".to_string(),
@@ -490,7 +490,7 @@ pub fn get_all_tests() -> Vec<TestDef> {
             scenario_file: "wait_for_timeout_clamp.json".to_string(),
             target: "mcp-real".to_string(),
             is_device: false,
-            write_first: true,
+            write_first: false,
         },
         TestDef {
             id: "BB-C7".to_string(),
@@ -498,7 +498,7 @@ pub fn get_all_tests() -> Vec<TestDef> {
             scenario_file: "wait_for_transient_retry.json".to_string(),
             target: "mcp-real".to_string(),
             is_device: false,
-            write_first: true,
+            write_first: false,
         },
         TestDef {
             id: "BB-C8".to_string(),
@@ -506,7 +506,7 @@ pub fn get_all_tests() -> Vec<TestDef> {
             scenario_file: "wait_for_ws_fallback_tree.json".to_string(),
             target: "mcp-real".to_string(),
             is_device: false,
-            write_first: true,
+            write_first: false,
         },
         // Group R: remote tunnel & gateway (write-first suite, map 9 #41).
         // Flipped green by ticket #63 via the `--target mcp-tunnel` full
