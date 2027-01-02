@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "name": "wait_for_timeout_clamp",
+  "kind": "scenario",
+  "description": "wait_for with timeout < 1 clamps to 1s, polls until deadline, and returns ok: false with last_rev and fresh tree",
+  "steps": [
+    {
+      "action": "mcp_handshake",
+      "expect": { "tools_count": 6 }
+    },
+    {
+      "action": "wait_for",
+      "args": {
+        "where": "text",
+        "value": "NeverAppears",
+        "timeout": 0
+      },
+      "expect": {
+        "ok": false,
+        "last_rev": 43,
+        "hint": "re-fetch device_tree and re-plan",
+        "tree.rev": 43
+      }
+    }
+  ],
+  "assertions": [
+    { "pred": "exists", "target": "tree" }
+  ]
+}

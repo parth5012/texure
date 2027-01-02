@@ -46,6 +46,9 @@ pub struct FakeBridgeState {
     pub simulated_notifications: tokio::sync::Mutex<std::collections::HashSet<u64>>,
     pub next_notification_id: AtomicU64,
     pub config_stress: tokio::sync::Mutex<FakeConfigStressState>,
+    pub ui_tree_calls: AtomicU64,
+    pub fail_deadline_check: AtomicBool,
+    pub deadline_wait_calls: AtomicU64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -238,6 +241,9 @@ impl FakeBridgeServer {
             simulated_notifications: tokio::sync::Mutex::new(std::collections::HashSet::new()),
             next_notification_id: AtomicU64::new(1),
             config_stress: tokio::sync::Mutex::new(FakeConfigStressState::default()),
+            ui_tree_calls: AtomicU64::new(0),
+            fail_deadline_check: AtomicBool::new(false),
+            deadline_wait_calls: AtomicU64::new(0),
         });
 
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
@@ -351,6 +357,20 @@ async fn handle_connection(
                 false
             }
         });
+
+        if matches!(
+            state.scenario_name.as_str(),
+            "wait_for_timeout_clamp" | "wait_for_transient_retry" | "wait_for_ws_fallback_tree"
+        ) {
+            let err = json!({
+                "error": {
+                    "code": "BRIDGE_STOPPED",
+                    "message": "WebSocket intentionally unavailable for HTTP polling fallback test"
+                }
+            });
+            write_ws_upgrade_error(&mut stream, n, "503 Service Unavailable", &err).await;
+            return;
+        }
 
         if !has_valid_auth || state.scenario_name == "auth_reject" {
             let err = json!({
@@ -870,6 +890,67 @@ async fn route_request(
             if state.device_locked.load(Ordering::SeqCst) {
                 return contract_error_response("400 Bad Request", ErrorCode::DeviceLocked, None);
             }
+            let call_n = state.ui_tree_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if state.scenario_name == "wait_for_transient_retry" {
+                if call_n == 2 {
+                    return contract_error_response("409 Conflict", ErrorCode::Busy, None);
+                }
+                let (rev, nodes) = if call_n == 1 {
+                    (
+                        42,
+                        json!([{
+                            "id": "spinner",
+                            "text": "Loading...",
+                            "cls": "android.widget.ProgressBar",
+                            "bounds": [0, 0, 100, 40],
+                            "clickable": false,
+                            "editable": false
+                        }]),
+                    )
+                } else {
+                    (
+                        43,
+                        json!([{
+                            "id": "txt_ready",
+                            "text": "ReadyNow",
+                            "cls": "android.widget.TextView",
+                            "bounds": [0, 0, 100, 40],
+                            "clickable": false,
+                            "editable": false
+                        }]),
+                    )
+                };
+                state.rev.store(rev, Ordering::SeqCst);
+                let body = json!({
+                    "rev": rev,
+                    "window": "com.velavoice/.MainActivity",
+                    "nodes": nodes
+                });
+                return (
+                    "200 OK",
+                    vec![("Content-Type", "application/json".to_string())],
+                    serde_json::to_vec(&body).unwrap(),
+                );
+            }
+            if state.scenario_name == "wait_for_timeout_clamp" {
+                let rev = if call_n >= 3 { 43 } else { 42 };
+                state.rev.store(rev, Ordering::SeqCst);
+            }
+            if state.scenario_name == "wait_for_ws_fallback_tree" {
+                if state.fail_deadline_check.load(Ordering::SeqCst) {
+                    let step2_n = state.deadline_wait_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    if step2_n >= 4 {
+                        return contract_error_response(
+                            "401 Unauthorized",
+                            ErrorCode::AuthFailed,
+                            None,
+                        );
+                    }
+                } else {
+                    let rev = if call_n >= 3 { 45 } else { 42 };
+                    state.rev.store(rev, Ordering::SeqCst);
+                }
+            }
             let subtree_id = query_str
                 .split('&')
                 .find_map(|p| p.strip_prefix("subtree="))
@@ -964,6 +1045,11 @@ async fn route_request(
                     ErrorCode::AppNotForeground,
                     None,
                 );
+            }
+
+            if state.scenario_name == "wait_for_ws_fallback_tree" {
+                state.fail_deadline_check.store(true, Ordering::SeqCst);
+                state.deadline_wait_calls.store(0, Ordering::SeqCst);
             }
 
             let body_json: Value = serde_json::from_slice(body).unwrap_or(json!({}));

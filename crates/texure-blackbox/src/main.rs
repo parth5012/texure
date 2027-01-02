@@ -476,6 +476,38 @@ pub fn get_all_tests() -> Vec<TestDef> {
             is_device: false,
             write_first: false,
         },
+        TestDef {
+            id: "BB-C5".to_string(),
+            name: "wait_for rejects empty or whitespace-only value with -32602 across all where variants".to_string(),
+            scenario_file: "wait_for_empty_value.json".to_string(),
+            target: "mcp-real".to_string(),
+            is_device: false,
+            write_first: true,
+        },
+        TestDef {
+            id: "BB-C6".to_string(),
+            name: "wait_for clamps timeout < 1 to 1s and returns ok: false with last_rev and tree".to_string(),
+            scenario_file: "wait_for_timeout_clamp.json".to_string(),
+            target: "mcp-real".to_string(),
+            is_device: false,
+            write_first: true,
+        },
+        TestDef {
+            id: "BB-C7".to_string(),
+            name: "wait_for retries transient mid-poll BUSY error and returns ok: true before deadline".to_string(),
+            scenario_file: "wait_for_transient_retry.json".to_string(),
+            target: "mcp-real".to_string(),
+            is_device: false,
+            write_first: true,
+        },
+        TestDef {
+            id: "BB-C8".to_string(),
+            name: "wait_for WS-down HTTP fallback returns fresh tree with last_rev and propagates deadline errors".to_string(),
+            scenario_file: "wait_for_ws_fallback_tree.json".to_string(),
+            target: "mcp-real".to_string(),
+            is_device: false,
+            write_first: true,
+        },
         // Group R: remote tunnel & gateway (write-first suite, map 9 #41).
         // Flipped green by ticket #63 via the `--target mcp-tunnel` full
         // round-trip (real server binary + in-process fake companion).

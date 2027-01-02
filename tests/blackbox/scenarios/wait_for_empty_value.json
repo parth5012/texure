@@ -1,0 +1,96 @@
+{
+  "schema_version": 1,
+  "name": "wait_for_empty_value",
+  "kind": "scenario",
+  "description": "Empty or whitespace-only wait_for value is rejected with JSON-RPC -32602 across all where variants",
+  "steps": [
+    {
+      "action": "raw_mcp",
+      "args": {
+        "method": "initialize",
+        "params": {
+          "protocolVersion": "2025-06-18",
+          "capabilities": {},
+          "clientInfo": {
+            "name": "texure-blackbox",
+            "version": "0.1.0"
+          }
+        }
+      },
+      "expect": {
+        "protocolVersion": "2025-06-18"
+      }
+    },
+    {
+      "action": "raw_mcp",
+      "args": {
+        "method": "tools/call",
+        "params": {
+          "name": "wait_for",
+          "arguments": {
+            "where": "text",
+            "value": "",
+            "timeout": 1
+          }
+        }
+      },
+      "expect": {
+        "error.code": -32602
+      }
+    },
+    {
+      "action": "raw_mcp",
+      "args": {
+        "method": "tools/call",
+        "params": {
+          "name": "wait_for",
+          "arguments": {
+            "where": "visible",
+            "value": "   ",
+            "timeout": 1
+          }
+        }
+      },
+      "expect": {
+        "error.code": -32602
+      }
+    },
+    {
+      "action": "raw_mcp",
+      "args": {
+        "method": "tools/call",
+        "params": {
+          "name": "wait_for",
+          "arguments": {
+            "where": "hidden",
+            "value": "",
+            "timeout": 1
+          }
+        }
+      },
+      "expect": {
+        "error.code": -32602
+      }
+    },
+    {
+      "action": "raw_mcp",
+      "args": {
+        "method": "tools/call",
+        "params": {
+          "name": "wait_for",
+          "arguments": {
+            "where": "tag",
+            "value": "\t\n",
+            "timeout": 1
+          }
+        }
+      },
+      "expect": {
+        "error.code": -32602
+      }
+    }
+  ],
+  "assertions": [
+    { "pred": "exists", "target": "error.code" }
+  ]
+}
