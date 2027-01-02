@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "name": "wait_for_ws_fallback_tree",
+  "kind": "scenario",
+  "description": "WS-down HTTP fallback returns fresh tree with last_rev on timeout and propagates final deadline snapshot errors",
+  "steps": [
+    {
+      "action": "mcp_handshake",
+      "expect": { "tools_count": 6 }
+    },
+    {
+      "action": "wait_for",
+      "args": {
+        "where": "text",
+        "value": "StillLoading",
+        "timeout": 1
+      },
+      "expect": {
+        "ok": false,
+        "last_rev": 45,
+        "hint": "re-fetch device_tree and re-plan",
+        "tree.rev": 45
+      }
+    },
+    {
+      "action": "tap",
+      "args": {
+        "node": 0,
+        "rev": 45
+      },
+      "expect": {
+        "ok": true
+      }
+    },
+    {
+      "action": "wait_for",
+      "args": {
+        "where": "text",
+        "value": "StillLoading",
+        "timeout": 1
+      },
+      "expect": {
+        "error.code": "AUTH_FAILED"
+      }
+    }
+  ],
+  "assertions": [
+    { "pred": "exists", "target": "error.code" }
+  ]
+}

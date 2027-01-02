@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "name": "wait_for_transient_retry",
+  "kind": "scenario",
+  "description": "wait_for retries a transient mid-poll BUSY error and returns ok: true when the next poll matches before the deadline",
+  "steps": [
+    {
+      "action": "mcp_handshake",
+      "expect": { "tools_count": 6 }
+    },
+    {
+      "action": "wait_for",
+      "args": {
+        "where": "text",
+        "value": "ReadyNow",
+        "timeout": 5
+      },
+      "expect": {
+        "ok": true,
+        "rev": 43
+      }
+    }
+  ],
+  "assertions": []
+}
