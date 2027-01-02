@@ -1143,10 +1143,7 @@ async fn main() {
         match junit::write_junit_xml(junit_path, &report) {
             Ok(()) => println!("JUnit XML written to: {}", junit_path.display()),
             Err(e) => {
-                eprintln!(
-                    "Error writing JUnit XML to {}: {e}",
-                    junit_path.display()
-                );
+                eprintln!("Error writing JUnit XML to {}: {e}", junit_path.display());
                 junit_write_failed = true;
             }
         }
