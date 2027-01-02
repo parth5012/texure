@@ -26,8 +26,18 @@ class TestE2EUnit(unittest.TestCase):
 
     def test_select_cases_tiers(self) -> None:
         fast = run_e2e.select_cases(tier="fast")
-        self.assertTrue(any(c.case_id == "fast.l0_l2_rust_gate" for c in fast))
-        self.assertTrue(any(c.case_id == "fast.companion_vitest" for c in fast))
+        fast_ids = {c.case_id for c in fast}
+        for expected_id in (
+            "fast.l0_l2_rust_gate",
+            "fast.companion_vitest",
+            "mcp.wait_for_empty_value_rejected",
+            "mcp.wait_for_timeout_clamp",
+            "mcp.wait_for_transient_retry",
+            "mcp.wait_for_deadline_error",
+            "server.fake_bridge_serve_health_and_g11",
+            "server.yaml_flow_export_replay",
+        ):
+            self.assertIn(expected_id, fast_ids)
         self.assertFalse(any(c.requires_device for c in fast))
         self.assertFalse(any(c.requires_browser for c in fast))
 
@@ -126,6 +136,25 @@ class TestE2EUnit(unittest.TestCase):
             idx, node = find_node(tree, node_id="btn_test")
             self.assertEqual(idx, 0)
             self.assertIsNotNone(node)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_fake_bridge_on_ui_tree_hook_and_counter(self) -> None:
+        srv, state, url = start_fake_bridge(
+            token="hook-tok",
+            on_ui_tree=lambda n, _s: (409, {"error": {"code": "BUSY"}}) if n == 2 else None,
+        )
+        try:
+            st1, _, tree1 = http_json("GET", "/ui-tree", base_url=url, token="hook-tok")
+            self.assertEqual(st1, 200)
+            self.assertIn("nodes", tree1)
+            st2, _, body2 = http_json("GET", "/ui-tree", base_url=url, token="hook-tok")
+            self.assertEqual(st2, 409)
+            self.assertEqual(body2["error"]["code"], "BUSY")
+            st3, _, _ = http_json("GET", "/ui-tree", base_url=url, token="hook-tok")
+            self.assertEqual(st3, 200)
+            self.assertEqual(state.ui_tree_calls, 3)
         finally:
             srv.shutdown()
             srv.server_close()
