@@ -38,6 +38,11 @@ impl WsSupervisor {
         self.connected.load(Ordering::SeqCst)
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_connected_for_test(&self, connected: bool) {
+        self.connected.store(connected, Ordering::SeqCst);
+    }
+
     /// Consume a "the live socket dropped" signal. The MCP server uses it to
     /// check `GET /last-crash` after an app crash (map #223, #231).
     pub fn take_disconnected(&self) -> bool {
