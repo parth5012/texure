@@ -674,3 +674,22 @@ Full LLD for Gradle plugin: [docs/lld-plugin.md](docs/lld-plugin.md).
 4. **NF-3 `texure-blackbox serve`.** Add `Commands::Serve` wrapping `FakeBridgeServer` with `--port` (default `8765`), `--scenario` (default `static_screen`), `--bind` (default `127.0.0.1`), `--token`, and `--root` (default `.`). Token precedence: `--token` -> `TEXURE_TOKEN` -> `~/.config/texure/config.toml` (fail fast if missing). Accept loopback and RFC1918 private LAN IPs only; refuse `0.0.0.0`, `::`, and public IPs (preserving G11).
 5. **Phase 2 PR mode.** Single-PR mode on `wf/220-unmapped-followups` (atomic commits per ticket, self-review loop per code/test ticket, one PR to `main`, never merge from babysit).
 6. **G11 accepted blast radius (NF-4, #219).** Explicitly accepted threat model: the LAN-only in-app debug bridge has **no TLS retrofit**. Compromise of the bearer token grants **arbitrary SQL execution** via `POST /state/db/exec` and **arbitrary outbound HTTP requests** via `POST /network/execute`. Remote unattended testing uses the outbound TLS-encrypted `wss://` companion tunnel; never expose port `8765` off-LAN or to untrusted networks.
+
+---
+
+## 2027-01-02 (Wayfinder Map 39 / #213, grilling #210: Truthful waits — `wait_for` validation & transient retry)
+
+**What:** Freeze validation, timeout clamping, transient retry budget, and deadline error propagation for `wait_for` before tests (#211) and implementation (#212). All 5 decisions confirmed by the user (`1A`, `2A`, `3B`, `4A`, `5A`).
+
+1. **Empty / whitespace `value` rejected (decision 1A).** Reject `value.trim().is_empty()` across all 4 `where` variants (`text`, `tag`, `visible`, `hidden`) in a shared `WaitForParams::validate()` helper called by `parse_tool_args` (and defensively before polling), returning JSON-RPC `-32602` (`invalid_params`): `"wait_for value must not be empty or whitespace; pass a non-empty substring or tag id"`. Keeps the 28 frozen `ErrorCode` values unchanged.
+   - *Alternatives rejected:* allowing whitespace-only strings (`" "` matches multi-word labels); adding a new `ErrorCode` (breaks the 28-code freeze).
+2. **`timeout` clamped to `[1, 30]` (decision 2A).** `self.timeout.unwrap_or(10).clamp(1, 30)` — `0` becomes `1s`, `> 30` stays `30s`, omitted stays `10s`. Guarantees a real wait and returns `{ ok: false, last_rev, hint, tree }` with `last_rev` present on expiry.
+   - *Alternatives rejected:* rejecting `timeout < 1` with `-32602` (no `last_rev` on validation error); rejecting `timeout > 30` (breaks existing `test_wait_for_timeout_clamping`).
+3. **Mid-poll transient error set (decision 3B).** Initial snapshot stays fail-fast so a dead or misconfigured bridge fails immediately. Mid-poll retries only `Offline` and `Busy` (plus tunnel `RouteError::Transport`). `BridgeStopped` and all other `ErrorCode`s (`AuthFailed`, `NoConfig`, `LanPermissionDenied`, `NotificationsDisabled`, `ScreenOff`, `DeviceLocked`, `AppNotForeground`, `HumanSteering`, `CaptureFailed`, `AppCrashed`, etc.) abort immediately.
+   - *Alternatives rejected:* retrying `BridgeStopped` (delays surfacing an explicit Stop); retrying `CaptureFailed` or initial snapshot (hides serialization bugs and delays offline reporting).
+4. **Retry cadence & budget (decision 4A).** Fixed `500ms` delay between retries (capped by `remaining`), max `3` consecutive transient errors (reset to `0` on any successful fetch); the 4th consecutive transient error aborts immediately returning that error. Same rule across direct (WS + HTTP fallback) and tunnel paths.
+   - *Alternatives rejected:* unbounded retries until deadline (stalls full 30s on real disconnects); exponential backoff (extra state beyond existing `500ms` poll cadence).
+5. **Final deadline snapshot failure propagated (decision 5A).** At deadline expiry, propagate **any** error from the final tree fetch on both direct and tunnel paths rather than swallowing it into `ok: false`. On success, return the non-error `WAIT_TIMEOUT` payload `{ ok: false, last_rev, hint: "re-fetch device_tree and re-plan", tree }`.
+   - *Alternatives rejected:* swallowing transient errors into last-known tree (returns stale `tree` at deadline); swallowing all errors (current direct bug, hides `AUTH_FAILED` / `BRIDGE_STOPPED`).
+
+**Constraints kept:** `schema_version` stays `1`; 6 frozen MCP tools; 28 frozen `ErrorCode`s. New blackbox IDs: `BB-C5`..`BB-C8`. Phase 2 mode: single-PR on `wf/213-truthful-waits` (2 code-changing AFK tickets: #211, #212).
