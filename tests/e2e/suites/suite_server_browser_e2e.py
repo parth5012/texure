@@ -5,10 +5,13 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
+import tempfile
 import time
+from pathlib import Path
 from typing import Iterator
 
 from harness.adb import run_cmd
@@ -295,7 +298,193 @@ def case_browser_companion_vite_playwright(ctx: E2EContext) -> None:
             proc.kill()
 
 
+@contextlib.contextmanager
+def _running_blackbox_serve(
+    ctx: E2EContext,
+    *,
+    token: str = "e2e-serve-token",
+    scenario: str = "static_screen",
+    bind: str = "127.0.0.1",
+) -> Iterator[str]:
+    """Start `texure-blackbox serve --port 0` on loopback and yield its base URL."""
+    proc = subprocess.Popen(
+        [
+            str(ctx.texure_blackbox),
+            "serve",
+            "--port",
+            "0",
+            "--scenario",
+            scenario,
+            "--bind",
+            bind,
+            "--token",
+            token,
+            "--root",
+            str(ctx.repo_root),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc.stdout is not None
+        ready_line = proc.stdout.readline().strip()
+        match = re.search(r"http://127\.0\.0\.1:(\d+)", ready_line)
+        if not match:
+            err_out = proc.stderr.read().strip() if proc.stderr else ""
+            raise AssertionError(f"texure-blackbox serve failed to report loopback URL: {ready_line!r} stderr={err_out!r}")
+        yield f"http://127.0.0.1:{match.group(1)}"
+    finally:
+        if ctx.is_windows:
+            run_cmd(["taskkill", "/PID", str(proc.pid), "/T", "/F"], timeout=10)
+        else:
+            proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            proc.kill()
+
+
+def case_fake_bridge_serve_health_and_g11(ctx: E2EContext) -> None:
+    """Verify `texure-blackbox serve` G11 bind refusal, bearer auth, and GET /health ok+rev."""
+    tok = "e2e-serve-auth-token"
+
+    # G11: refuse wildcard bind 0.0.0.0.
+    refused = run_cmd(
+        [str(ctx.texure_blackbox), "serve", "--port", "0", "--bind", "0.0.0.0", "--token", tok],
+        timeout=15,
+    )
+    assert refused.returncode != 0, f"Expected non-zero exit for --bind 0.0.0.0, got 0 ({refused.stdout!r})"
+    assert "G11" in refused.stderr, f"Expected G11 bind refusal message, got: {refused.stderr!r}"
+
+    with _running_blackbox_serve(ctx, token=tok) as base_url:
+        st_missing, _, _ = http_json("GET", "/health", base_url=base_url)
+        assert st_missing == 401, f"Expected 401 without token on GET /health, got {st_missing}"
+
+        st_wrong, _, _ = http_json("GET", "/health", base_url=base_url, token="wrong-token")
+        assert st_wrong == 401, f"Expected 401 with wrong token on GET /health, got {st_wrong}"
+
+        st_ok, _, health = http_json("GET", "/health", base_url=base_url, token=tok)
+        assert st_ok == 200 and health.get("ok") is True and isinstance(health.get("rev"), int), (st_ok, health)
+
+        st_tree, _, tree = http_json("GET", "/ui-tree", base_url=base_url, token=tok)
+        assert st_tree == 200 and tree["rev"] == health["rev"], (st_tree, health, tree)
+
+        # GET /health stays lock-free while another client holds single-flight ownership.
+        st_hold, _, _ = http_json(
+            "GET",
+            "/ui-tree",
+            base_url=base_url,
+            token=tok,
+            headers={"X-Texure-Client-Id": "holder-a"},
+        )
+        assert st_hold == 200, st_hold
+        st_health_locked, _, health_locked = http_json(
+            "GET",
+            "/health",
+            base_url=base_url,
+            token=tok,
+            headers={"X-Texure-Client-Id": "probe-b"},
+        )
+        assert st_health_locked == 200 and health_locked.get("ok") is True, (st_health_locked, health_locked)
+
+
+def case_yaml_flow_export_replay(ctx: E2EContext) -> None:
+    """Smoke-test `texure-blackbox record` YAML export and `replay --target mcp-fake` round-trip."""
+    tok = "e2e-yaml-flow-token"
+    client_id = "texure-blackbox-record"
+    with _running_blackbox_serve(ctx, token=tok, scenario="static_screen") as base_url:
+        with tempfile.TemporaryDirectory() as tmp:
+            yaml_path = Path(tmp) / "smoke.yaml"
+            codemode_path = Path(tmp) / "smoke.codemode.ts"
+            report_path = Path(tmp) / "replay_report.json"
+
+            rec_proc = subprocess.Popen(
+                [
+                    str(ctx.texure_blackbox),
+                    "record",
+                    "--url",
+                    base_url,
+                    "--token",
+                    tok,
+                    "--out",
+                    str(yaml_path),
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                assert rec_proc.stdout is not None and rec_proc.stdin is not None
+                ready = False
+                lines: list[str] = []
+                for _ in range(10):
+                    line = rec_proc.stdout.readline()
+                    if not line:
+                        break
+                    lines.append(line.strip())
+                    if "press Enter to stop recording" in line:
+                        ready = True
+                        break
+                assert ready, f"record did not reach prompt: {lines!r} stderr={rec_proc.stderr.read() if rec_proc.stderr else ''!r}"
+
+                st_tree, _, tree = http_json(
+                    "GET",
+                    "/ui-tree",
+                    base_url=base_url,
+                    token=tok,
+                    headers={"X-Texure-Client-Id": client_id},
+                )
+                assert st_tree == 200, (st_tree, tree)
+
+                st_tap, _, tap_body = http_json(
+                    "POST",
+                    "/tap",
+                    base_url=base_url,
+                    token=tok,
+                    body={"node": 0, "rev": tree["rev"]},
+                    headers={"X-Texure-Client-Id": client_id},
+                )
+                assert st_tap == 200, (st_tap, tap_body)
+
+                rec_proc.stdin.write("\n")
+                rec_proc.stdin.flush()
+                rec_rc = rec_proc.wait(timeout=10)
+                if rec_rc != 0:
+                    err = rec_proc.stderr.read() if rec_proc.stderr else ""
+                    raise AssertionError(f"texure-blackbox record exited {rec_rc}: {err}")
+            finally:
+                if rec_proc.poll() is None:
+                    rec_proc.kill()
+                    rec_proc.wait(timeout=5)
+
+            assert yaml_path.is_file(), f"Missing exported YAML at {yaml_path}"
+            yaml_text = yaml_path.read_text(encoding="utf-8")
+            assert "schema_version: 1" in yaml_text and "steps:" in yaml_text and '"tap"' in yaml_text, yaml_text
+            assert codemode_path.is_file(), f"Missing codemode script at {codemode_path}"
+
+            replay = run_cmd(
+                [
+                    str(ctx.texure_blackbox),
+                    "replay",
+                    "--scenario",
+                    str(yaml_path),
+                    "--target",
+                    "mcp-fake",
+                    "--report",
+                    str(report_path),
+                ],
+                timeout=30,
+            )
+            assert replay.returncode == 0, f"replay exited {replay.returncode}: {replay.stdout}\n{replay.stderr}"
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            assert report.get("pass_rate") == 1.0 and report.get("passed", 0) >= 2, report
+
+
 CASES: list[CaseSpec] = [
+    CaseSpec("server.fake_bridge_serve_health_and_g11", "server_browser_e2e", Tier.FAST, "texure-blackbox serve loopback auth, GET /health ok+rev, and G11 bind refusal", ("fake-bridge-serve", "health-route", "g11-bind-guard"), fn=case_fake_bridge_serve_health_and_g11),
+    CaseSpec("server.yaml_flow_export_replay", "server_browser_e2e", Tier.FAST, "texure-blackbox record YAML export and replay --target mcp-fake round-trip smoke", ("yaml-flow-export", "yaml-flow-replay"), fn=case_yaml_flow_export_replay),
     CaseSpec("server.pair_qr_cli", "server_browser_e2e", Tier.FAST, "texure-server pair renders QR + wss:// payload", ("pair-cli",), fn=case_pair_qr_cli),
     CaseSpec("server.mdns_auto_offline", "server_browser_e2e", Tier.FAST, "TEXURE_URL=auto cleanly reports OFFLINE on timeout", ("mdns-auto-offline",), fn=case_mdns_auto_offline),
     CaseSpec("server.reverse_tunnel_routing", "server_browser_e2e", Tier.FAST, "texure-server --enable-tunnel routes real MCP RPCs over /tunnel WS", ("reverse-ws-tunnel",), fn=case_reverse_tunnel_routing),

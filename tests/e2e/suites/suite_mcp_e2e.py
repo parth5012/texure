@@ -1,13 +1,18 @@
-"""Live `texure-server` MCP stdio E2E tests against the connected Android device."""
+"""`texure-server` MCP stdio E2E tests (phone-free FakeBridge fast checks + live device cases)."""
 
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import tempfile
+import threading
+import time
 from pathlib import Path
+from typing import Any, Callable, Iterator, Optional
 
 from harness.bridge_client import find_node
+from harness.fake_bridge import FakeBridgeState, start_fake_bridge
 from harness.mcp_client import McpClient
 from harness.models import CaseSpec, E2EContext, Tier
 from suites import reset_bridge_baseline
@@ -15,6 +20,126 @@ from suites import reset_bridge_baseline
 
 def _extract_error_text(result: dict) -> str:
     return json.dumps(result)
+
+
+@contextlib.contextmanager
+def _ephemeral_fake_bridge(
+    on_ui_tree: Optional[Callable[[int, FakeBridgeState], Optional[tuple[int, Any]]]] = None,
+    token: str = "e2e-mcp-fast-token",
+) -> Iterator[tuple[FakeBridgeState, str, str]]:
+    server, state, url = start_fake_bridge(token=token, on_ui_tree=on_ui_tree)
+    try:
+        yield state, url, token
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def _scripted_tree(rev: int, node_id: str, text: str) -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "rev": rev,
+        "window": "com.texure.sample/MainActivity",
+        "screen": {"w": 1080, "h": 2400},
+        "nodes": [
+            {
+                "index": 0,
+                "cls": "android.widget.TextView",
+                "id": node_id,
+                "text": text,
+                "bounds": [40, 200, 440, 320],
+                "clickable": False,
+                "editable": False,
+                "hash": f"h_{node_id}_{rev}",
+            }
+        ],
+    }
+
+
+def case_mcp_wait_for_empty_value_rejected(ctx: E2EContext) -> None:
+    """Reject empty/whitespace wait_for values with JSON-RPC -32602 before dialing the bridge."""
+    with _ephemeral_fake_bridge() as (state, url, tok):
+        with McpClient(ctx.texure_server, url, tok) as mcp:
+            mcp.initialize("e2e-wait-for-empty")
+            for where, value in (("text", ""), ("visible", "   "), ("hidden", ""), ("tag", "\t\n")):
+                resp = mcp.call_tool("wait_for", {"where": where, "value": value, "timeout": 1})
+                assert "error" in resp and resp["error"].get("code") == -32602, (
+                    f"Expected -32602 for where={where!r} value={value!r}: {resp}"
+                )
+            assert state.ui_tree_calls == 0, (
+                f"Expected bridge never dialed on invalid wait_for args, got {state.ui_tree_calls} calls"
+            )
+
+
+def case_mcp_wait_for_timeout_clamp(ctx: E2EContext) -> None:
+    """Verify wait_for clamps timeout < 1 to 1s (returning ok: false + fresh tree) and accepts timeout > 30."""
+    with _ephemeral_fake_bridge() as (state, url, tok):
+        with McpClient(ctx.texure_server, url, tok) as mcp:
+            mcp.initialize("e2e-wait-for-clamp")
+
+            t0 = time.monotonic()
+            res = mcp.call_tool("wait_for", {"where": "text", "value": "NEVER_PRESENT_E2E", "timeout": 0})["result"]
+            elapsed = time.monotonic() - t0
+            assert 0.9 <= elapsed < 5.0, f"Expected timeout=0 clamped to ~1s, got {elapsed:.2f}s"
+            assert not res.get("isError", False), res
+            sc = res["structuredContent"]
+            assert sc["ok"] is False, sc
+            assert sc["last_rev"] == state.rev, sc
+            assert sc["hint"] == "re-fetch device_tree and re-plan", sc
+            assert sc["tree"]["rev"] == state.rev, sc
+
+            # Upper bound (> 30) is accepted and clamped to 30s without -32602; matches immediately.
+            hi_res = mcp.call_tool("wait_for", {"where": "text", "value": "Clicks: 0", "timeout": 999})
+            assert "error" not in hi_res, hi_res
+            hi_result = hi_res["result"]
+            assert not hi_result.get("isError", False) and hi_result["structuredContent"]["ok"] is True, hi_result
+
+
+def case_mcp_wait_for_transient_retry(ctx: E2EContext) -> None:
+    """Verify wait_for retries a transient mid-poll 409 BUSY and succeeds on the next poll."""
+
+    def on_ui_tree(call_n: int, _state: FakeBridgeState) -> tuple[int, Any]:
+        if call_n == 1:
+            return 200, _scripted_tree(42, "spinner", "Loading...")
+        if call_n == 2:
+            return 409, {"error": {"code": "BUSY", "message": "temporary single-flight conflict"}}
+        return 200, _scripted_tree(43, "txt_ready", "ReadyNow")
+
+    with _ephemeral_fake_bridge(on_ui_tree=on_ui_tree) as (state, url, tok):
+        with McpClient(ctx.texure_server, url, tok) as mcp:
+            mcp.initialize("e2e-wait-for-retry")
+            res = mcp.call_tool("wait_for", {"where": "text", "value": "ReadyNow", "timeout": 5})["result"]
+            assert not res.get("isError", False), res
+            sc = res["structuredContent"]
+            assert sc["ok"] is True and sc["rev"] == 43, sc
+            assert state.ui_tree_calls >= 3, f"Expected >=3 /ui-tree calls (initial + BUSY + recovery), got {state.ui_tree_calls}"
+
+
+def case_mcp_wait_for_deadline_error(ctx: E2EContext) -> None:
+    """Verify wait_for propagates a non-transient error on the final deadline snapshot fetch."""
+    clock_lock = threading.Lock()
+    started_at: list[float] = []
+
+    def on_ui_tree(_call_n: int, _state: FakeBridgeState) -> tuple[int, Any]:
+        now = time.monotonic()
+        with clock_lock:
+            if not started_at:
+                started_at.append(now)
+            elapsed = now - started_at[0]
+        if elapsed >= 0.95:
+            return 401, {"error": {"code": "AUTH_FAILED", "message": "token revoked at deadline"}}
+        return 200, _scripted_tree(45, "spinner", "StillLoading")
+
+    with _ephemeral_fake_bridge(on_ui_tree=on_ui_tree) as (state, url, tok):
+        with McpClient(ctx.texure_server, url, tok) as mcp:
+            mcp.initialize("e2e-wait-for-deadline-err")
+            t0 = time.monotonic()
+            res = mcp.call_tool("wait_for", {"where": "text", "value": "ReadyEventually", "timeout": 1})["result"]
+            elapsed = time.monotonic() - t0
+            assert elapsed >= 0.9, f"Expected error at deadline (~1s), returned early at {elapsed:.2f}s"
+            assert res.get("isError") is True, f"Expected deadline AUTH_FAILED error, got: {res}"
+            assert "AUTH_FAILED" in _extract_error_text(res), res
+            assert state.ui_tree_calls >= 2, f"Expected at least 2 /ui-tree calls, got {state.ui_tree_calls}"
 
 
 def case_mcp_protocol_and_tools(ctx: E2EContext) -> None:
@@ -175,6 +300,42 @@ def case_mcp_screenshot_scales(ctx: E2EContext) -> None:
 
 
 CASES: list[CaseSpec] = [
+    CaseSpec(
+        case_id="mcp.wait_for_empty_value_rejected",
+        suite="mcp_e2e",
+        tier=Tier.FAST,
+        description="wait_for rejects empty/whitespace values with -32602 across all where variants",
+        features=("mcp-wait-for", "wait-for-validation"),
+        requires_device=False,
+        fn=case_mcp_wait_for_empty_value_rejected,
+    ),
+    CaseSpec(
+        case_id="mcp.wait_for_timeout_clamp",
+        suite="mcp_e2e",
+        tier=Tier.FAST,
+        description="wait_for clamps timeout < 1 to 1s with fresh tree and accepts timeout > 30",
+        features=("mcp-wait-for", "wait-for-timeout-clamp"),
+        requires_device=False,
+        fn=case_mcp_wait_for_timeout_clamp,
+    ),
+    CaseSpec(
+        case_id="mcp.wait_for_transient_retry",
+        suite="mcp_e2e",
+        tier=Tier.FAST,
+        description="wait_for retries transient mid-poll 409 BUSY and recovers to ok: true",
+        features=("mcp-wait-for", "wait-for-transient-retry"),
+        requires_device=False,
+        fn=case_mcp_wait_for_transient_retry,
+    ),
+    CaseSpec(
+        case_id="mcp.wait_for_deadline_error",
+        suite="mcp_e2e",
+        tier=Tier.FAST,
+        description="wait_for propagates AUTH_FAILED from final deadline snapshot fetch",
+        features=("mcp-wait-for", "wait-for-deadline-error"),
+        requires_device=False,
+        fn=case_mcp_wait_for_deadline_error,
+    ),
     CaseSpec(
         case_id="mcp.protocol_and_tools",
         suite="mcp_e2e",

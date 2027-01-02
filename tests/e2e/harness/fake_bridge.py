@@ -7,7 +7,7 @@ import json
 import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from .bridge_client import http_json
 from .ws_client import WsClient
@@ -21,11 +21,17 @@ TINY_PNG = base64.b64decode(
 class FakeBridgeState:
     """Mutable screen/tree state backing `FakeBridgeServer`."""
 
-    def __init__(self, token: str = "e2e-fake-token") -> None:
+    def __init__(
+        self,
+        token: str = "e2e-fake-token",
+        on_ui_tree: Optional[Callable[[int, "FakeBridgeState"], Optional[tuple[int, Any]]]] = None,
+    ) -> None:
         self.token = token
         self.rev = 1
         self.clicks = 0
         self.typed = ""
+        self.ui_tree_calls = 0
+        self.on_ui_tree = on_ui_tree
         self.actions: list[dict[str, Any]] = []
         self.lock = threading.Lock()
 
@@ -61,9 +67,12 @@ class FakeBridgeState:
             }
 
 
-def start_fake_bridge(token: str = "e2e-fake-token") -> tuple[ThreadingHTTPServer, FakeBridgeState, str]:
+def start_fake_bridge(
+    token: str = "e2e-fake-token",
+    on_ui_tree: Optional[Callable[[int, FakeBridgeState], Optional[tuple[int, Any]]]] = None,
+) -> tuple[ThreadingHTTPServer, FakeBridgeState, str]:
     """Start an ephemeral in-process FakeBridge HTTP server for server/browser E2E."""
-    state = FakeBridgeState(token=token)
+    state = FakeBridgeState(token=token, on_ui_tree=on_ui_tree)
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, _fmt: str, *_args: object) -> None:
@@ -89,6 +98,16 @@ def start_fake_bridge(token: str = "e2e-fake-token") -> tuple[ThreadingHTTPServe
                 return
             parsed = urllib.parse.urlparse(self.path)
             if parsed.path == "/ui-tree":
+                with state.lock:
+                    state.ui_tree_calls += 1
+                    call_n = state.ui_tree_calls
+                    hook = state.on_ui_tree
+                if hook is not None:
+                    override = hook(call_n, state)
+                    if override is not None:
+                        code, payload = override
+                        self._send_json(code, payload)
+                        return
                 self._send_json(200, state.tree())
             elif parsed.path == "/screenshot":
                 self.send_response(200)
