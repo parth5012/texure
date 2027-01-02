@@ -15,6 +15,8 @@
         "missing_token_status": 401,
         "wrong_token_status": 401,
         "health_ok": true,
+        "health_rev_matches": true,
+        "health_under_lock_ok": true,
         "ws_rev_bumped": true,
         "wildcard_bind_rejected": true
       }

@@ -79,7 +79,8 @@ class BridgeServerTest {
         method: String,
         path: String,
         body: String? = null,
-        token: String? = testToken
+        token: String? = testToken,
+        headers: Map<String, String> = emptyMap()
     ): Pair<Int, String> {
         val executor = java.util.concurrent.Executors.newSingleThreadExecutor()
         val future = executor.submit<Pair<Int, String>> {
@@ -88,6 +89,9 @@ class BridgeServerTest {
             conn.requestMethod = method
             if (token != null) {
                 conn.setRequestProperty("Authorization", "Bearer $token")
+            }
+            for ((k, v) in headers) {
+                conn.setRequestProperty(k, v)
             }
             if (body != null) {
                 conn.doOutput = true
@@ -140,6 +144,31 @@ class BridgeServerTest {
         val json = JSONObject(body)
         assertTrue(json.getBoolean("ok"))
         assertTrue(json.has("rev"))
+    }
+
+    @Test
+    fun testGetHealthSucceedsWhileAnotherClientHoldsLock() {
+        val (lockCode, _) = sendRequest(
+            "GET",
+            "/ui-tree",
+            headers = mapOf("X-Texure-Client-Id" to "owner-a")
+        )
+        assertEquals(200, lockCode)
+
+        val (healthCode, healthBody) = sendRequest(
+            "GET",
+            "/health",
+            headers = mapOf("X-Texure-Client-Id" to "probe-b")
+        )
+        assertEquals(200, healthCode)
+        assertTrue(JSONObject(healthBody).getBoolean("ok"))
+
+        val (busyCode, _) = sendRequest(
+            "GET",
+            "/ui-tree",
+            headers = mapOf("X-Texure-Client-Id" to "contender-c")
+        )
+        assertEquals(409, busyCode)
     }
 
     @Test

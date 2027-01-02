@@ -37,6 +37,9 @@ pub fn export_scenario_to_yaml(scenario: &Scenario) -> String {
             "  - action: {}\n",
             serde_json::to_string(&step.action).unwrap_or_else(|_| "\"\"".to_string())
         ));
+        if let Some(ref expect) = step.expect {
+            out.push_str(&format!("    expect: {}\n", format_yaml_scalar(expect)));
+        }
         if let Some(map) = step.args.as_object() {
             let sorted: BTreeMap<&String, &Value> = map.iter().collect();
             for (k, v) in sorted {
@@ -76,6 +79,11 @@ fn parse_yaml_scalar(raw: &str) -> Result<Value, String> {
     if let Some(inner) = t.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
         return Ok(Value::String(inner.replace("''", "'")));
     }
+    if t.starts_with('{') || t.starts_with('[') {
+        if let Ok(v) = serde_json::from_str::<Value>(t) {
+            return Ok(v);
+        }
+    }
     if let Ok(u) = t.parse::<u64>() {
         return Ok(json!(u));
     }
@@ -83,7 +91,9 @@ fn parse_yaml_scalar(raw: &str) -> Result<Value, String> {
         return Ok(json!(i));
     }
     if let Ok(f) = t.parse::<f64>() {
-        return Ok(json!(f));
+        if f.is_finite() {
+            return Ok(json!(f));
+        }
     }
     Ok(Value::String(t.to_string()))
 }
@@ -188,8 +198,11 @@ pub fn import_from_yaml(yaml: &str) -> Result<Scenario, String> {
                 format!("yaml line {line_no}: step argument before any '- action:' item")
             })?;
             let parsed_val = parse_yaml_scalar(v)?;
-            if let Some(map) = current.args.as_object_mut() {
-                map.insert(k.trim().to_string(), parsed_val);
+            let key = k.trim();
+            if key == "expect" {
+                current.expect = Some(parsed_val);
+            } else if let Some(map) = current.args.as_object_mut() {
+                map.insert(key.to_string(), parsed_val);
             }
         }
     }
@@ -721,5 +734,35 @@ mod tests {
 
         let bad = yaml.replace("schema_version: 1", "schema_version: 99");
         assert!(import_from_yaml(&bad).is_err());
+
+        // Preserves device_tree expect metadata instead of dropping to {"ok": true}.
+        assert_eq!(parsed.steps[0].expect, Some(json!({ "rev": "> 0" })));
+
+        // Nested object/array args round-trip without turning into strings.
+        let mut nested = parsed.clone();
+        nested.steps.push(Step {
+            action: "keypress".to_string(),
+            args: json!({ "key": "ENTER", "meta": { "arr": [1, 2] }, "note": "NaN" }),
+            expect: Some(json!({ "ok": true })),
+        });
+        let nested_yaml = export_scenario_to_yaml(&nested);
+        let nested_back = import_from_yaml(&nested_yaml).expect("nested yaml import");
+        let last = nested_back.steps.last().expect("keypress step");
+        assert_eq!(last.args["meta"], json!({ "arr": [1, 2] }));
+        assert_eq!(last.args["note"], json!("NaN"));
+
+        // Non-finite bare float stays a string rather than becoming null.
+        assert_eq!(parse_yaml_scalar("NaN").unwrap(), json!("NaN"));
+        assert_eq!(parse_yaml_scalar("inf").unwrap(), json!("inf"));
+
+        // Extension-based loader handles .yaml, .yml, and .YAML.
+        let dir = tempfile::tempdir().expect("tempdir");
+        for ext in ["yaml", "yml", "YAML"] {
+            let path = dir.path().join(format!("flow.{ext}"));
+            std::fs::write(&path, &nested_yaml).expect("write yaml");
+            let loaded = load_scenario_from_path(&path).expect("load yaml");
+            assert_eq!(loaded.name, "demo_yaml");
+            assert_eq!(loaded.steps.len(), nested.steps.len());
+        }
     }
 }
