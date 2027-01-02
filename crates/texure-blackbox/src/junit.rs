@@ -68,7 +68,9 @@ fn render_testcase(result: &TestResult) -> String {
     let time = format_duration_secs(result.duration_ms);
 
     match result.status.as_str() {
-        "pass" => format!("    <testcase classname=\"{classname}\" name=\"{name}\" time=\"{time}\" />\n"),
+        "pass" => {
+            format!("    <testcase classname=\"{classname}\" name=\"{name}\" time=\"{time}\" />\n")
+        }
         "fail" => {
             let reason = result.reason.as_deref().unwrap_or("test failed");
             let msg = escape_xml(reason);
@@ -187,7 +189,9 @@ mod tests {
         ));
         assert!(xml.contains("evidence: tmp/evidence/BB-A2"));
         // xfail, skip, device-skip map to <skipped type="..."> with message.
-        assert!(xml.contains("<skipped type=\"xfail\" message=\"Unsupported action in MCP test: tunnel_connect\" />"));
+        assert!(xml.contains(
+            "<skipped type=\"xfail\" message=\"Unsupported action in MCP test: tunnel_connect\" />"
+        ));
         assert!(xml.contains("<skipped type=\"skip\" message=\"HTTP route only &amp; not MCP\" />"));
         assert!(xml.contains(
             "<skipped type=\"device-skip\" message=\"device test skipped (no phone connected)\" />"
