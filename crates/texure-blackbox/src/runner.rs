@@ -4197,7 +4197,8 @@ async fn run_http_fake_test(_test: &TestDef, scenario: &Scenario, root_dir: &Pat
                     .get("rev")
                     .and_then(|v| v.as_u64())
                     .filter(|&r| r > 0);
-                let tree_valid = tree_json.get("nodes").is_some() && initial_rev.is_some();
+                let tree_valid = tree_json.get("nodes").and_then(|n| n.as_array()).is_some()
+                    && initial_rev.is_some();
                 let initial_rev_val = initial_rev.unwrap_or(0);
                 let health_rev_matches = initial_rev.is_some()
                     && health_json.get("rev").and_then(|v| v.as_u64()) == initial_rev;
