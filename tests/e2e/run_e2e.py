@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import time
 from pathlib import Path
 from typing import Iterable
+
+_XML_ILLEGAL_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 
 E2E_DIR = Path(__file__).resolve().parent
 REPO_ROOT = E2E_DIR.parent.parent
@@ -16,7 +19,7 @@ if str(E2E_DIR) not in sys.path:
 
 from harness.adb import DeviceController, list_connected_devices  # noqa: E402
 from harness.bridge_client import http_json  # noqa: E402
-from harness.models import CaseSpec, E2EContext, Status, Tier  # noqa: E402
+from harness.models import CaseSpec, CheckResult, E2EContext, Status, Tier  # noqa: E402
 from suites import execute_case  # noqa: E402
 from suites.suite_bridge_e2e import CASES as BRIDGE_CASES  # noqa: E402
 from suites.suite_device_lifecycle_e2e import CASES as LIFECYCLE_CASES  # noqa: E402
@@ -124,6 +127,80 @@ def build_summary(ctx: E2EContext) -> dict[str, object]:
     }
 
 
+def _escape_xml(raw: str) -> str:
+    """Escape XML special characters and strip XML 1.0 illegal control characters."""
+    cleaned = _XML_ILLEGAL_CTRL_RE.sub("", raw)
+    return (
+        cleaned.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+        .replace("'", "&apos;")
+    )
+
+
+def _format_duration_secs(duration_ms: int) -> str:
+    return f"{duration_ms / 1000.0:.3f}"
+
+
+def render_junit_xml(ctx: E2EContext) -> str:
+    """Render recorded `E2EContext` results as a UTF-8 JUnit XML document."""
+    grouped: dict[str, list[CheckResult]] = {}
+    for res in ctx.results:
+        grouped.setdefault(res.suite, []).append(res)
+
+    total = len(ctx.results)
+    failures = sum(1 for r in ctx.results if r.status.lower() == "fail")
+    skipped = sum(1 for r in ctx.results if r.status.lower() not in ("pass", "fail"))
+    total_ms = sum(r.duration_ms for r in ctx.results)
+
+    lines: list[str] = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        (
+            f'<testsuites tests="{total}" failures="{failures}" errors="0" '
+            f'skipped="{skipped}" time="{_format_duration_secs(total_ms)}">'
+        ),
+    ]
+    for suite_name, suite_results in grouped.items():
+        s_total = len(suite_results)
+        s_failures = sum(1 for r in suite_results if r.status.lower() == "fail")
+        s_skipped = sum(1 for r in suite_results if r.status.lower() not in ("pass", "fail"))
+        s_ms = sum(r.duration_ms for r in suite_results)
+        esc_suite = _escape_xml(suite_name)
+        lines.append(
+            f'  <testsuite name="{esc_suite}" tests="{s_total}" failures="{s_failures}" '
+            f'errors="0" skipped="{s_skipped}" time="{_format_duration_secs(s_ms)}">'
+        )
+        for r in suite_results:
+            esc_name = _escape_xml(r.name)
+            t_str = _format_duration_secs(r.duration_ms)
+            status_lower = r.status.lower()
+            if status_lower == "pass":
+                lines.append(f'    <testcase classname="{esc_suite}" name="{esc_name}" time="{t_str}" />')
+            elif status_lower == "fail":
+                reason = r.detail or "test failed"
+                msg = _escape_xml(reason)
+                body = f"{reason}\nevidence: {r.evidence_dir}" if r.evidence_dir else reason
+                lines.append(f'    <testcase classname="{esc_suite}" name="{esc_name}" time="{t_str}">')
+                lines.append(f'      <failure type="AssertionError" message="{msg}">{_escape_xml(body)}</failure>')
+                lines.append("    </testcase>")
+            else:
+                skip_type = _escape_xml(status_lower)
+                msg = _escape_xml(r.detail or status_lower)
+                lines.append(f'    <testcase classname="{esc_suite}" name="{esc_name}" time="{t_str}">')
+                lines.append(f'      <skipped type="{skip_type}" message="{msg}" />')
+                lines.append("    </testcase>")
+        lines.append("  </testsuite>")
+    lines.append("</testsuites>")
+    return "\n".join(lines) + "\n"
+
+
+def write_junit_xml(path: Path, ctx: E2EContext) -> None:
+    """Write recorded `E2EContext` results as JUnit XML, creating parent directories."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(render_junit_xml(ctx), encoding="utf-8")
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Texure End-to-End Test Runner")
     parser.add_argument("--tier", choices=("fast", "browser", "device", "full"), default="fast")
@@ -137,6 +214,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--out-dir", default=str(REPO_ROOT / ".tmp" / "e2e-out"), help="Output directory")
     parser.add_argument("--evidence-dir", default=str(REPO_ROOT / ".tmp" / "evidence"), help="Evidence bundle root")
     parser.add_argument("--report", default="", help="Explicit JSON report output path")
+    parser.add_argument("--junit", default="", help="Optional JUnit XML report output path")
     parser.add_argument("--dry-run", action="store_true", help="Validate selection without executing checks")
     parser.add_argument("--list", action="store_true", help="Print selected test cases as JSON and exit")
     parser.add_argument("--fail-fast", action="store_true", help="Stop immediately on first FAIL")
@@ -191,6 +269,7 @@ def main(argv: list[str] | None = None) -> int:
     recording_started = False
     dev: DeviceController | None = None
 
+    junit_write_failed = False
     try:
         if needs_device:
             ctx.serial = resolve_serial(args.serial, list_connected_devices())
@@ -216,9 +295,15 @@ def main(argv: list[str] | None = None) -> int:
         report_path = Path(args.report) if args.report else (out_dir / "report.json")
         report_path.parent.mkdir(parents=True, exist_ok=True)
         report_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        if args.junit:
+            try:
+                write_junit_xml(Path(args.junit), ctx)
+            except OSError as exc:
+                print(f"Error writing JUnit XML to {args.junit}: {exc}", file=sys.stderr)
+                junit_write_failed = True
 
     print(json.dumps({k: v for k, v in summary.items() if k != "results"}, indent=2))
-    if int(summary["failed"]) > 0:
+    if int(summary["failed"]) > 0 or junit_write_failed:
         return 1
     if args.strict_blocked and int(summary["blocked"]) > 0:
         return 2
