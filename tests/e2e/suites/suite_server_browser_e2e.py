@@ -11,6 +11,7 @@ import socket
 import subprocess
 import tempfile
 import time
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Iterator
 
@@ -482,9 +483,200 @@ def case_yaml_flow_export_replay(ctx: E2EContext) -> None:
             assert report.get("pass_rate") == 1.0 and report.get("passed", 0) >= 2, report
 
 
+def case_blackbox_jobs_and_junit(ctx: E2EContext) -> None:
+    """Verify `texure-blackbox --target mcp-fake --jobs {1,4} --junit` emits valid, deterministic XML."""
+    scenarios_dir = ctx.repo_root / "tests" / "blackbox" / "scenarios"
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        junit_1 = tmp_dir / "jobs_1.xml"
+        junit_4 = tmp_dir / "jobs_4.xml"
+        history_1 = tmp_dir / "history_1.db"
+        history_4 = tmp_dir / "history_4.db"
+
+        def _run_blackbox(jobs: int, junit_path: Path, history_path: Path) -> ET.Element:
+            res = run_cmd(
+                [
+                    str(ctx.texure_blackbox),
+                    "--target",
+                    "mcp-fake",
+                    "--jobs",
+                    str(jobs),
+                    "--junit",
+                    str(junit_path),
+                    "--scenarios-dir",
+                    str(scenarios_dir),
+                    "--root",
+                    str(ctx.repo_root),
+                    "--history-db",
+                    str(history_path),
+                ],
+                timeout=120,
+                cwd=ctx.repo_root,
+            )
+            assert res.returncode == 0, f"jobs={jobs} exited {res.returncode}:\n{res.stdout}\n{res.stderr}"
+            assert junit_path.is_file(), f"Missing JUnit XML for jobs={jobs} at {junit_path}"
+            root = ET.parse(junit_path).getroot()
+            assert root.tag == "testsuites", f"Expected <testsuites> root for jobs={jobs}, got <{root.tag}>"
+            return root
+
+        root_1 = _run_blackbox(1, junit_1, history_1)
+        root_4 = _run_blackbox(4, junit_4, history_4)
+
+        tests_1 = int(root_1.attrib["tests"])
+        tests_4 = int(root_4.attrib["tests"])
+        assert tests_1 > 0, f"Expected >0 tests in JUnit XML, got {tests_1}"
+        assert tests_1 == tests_4, f"Test count mismatch: jobs=1 has {tests_1}, jobs=4 has {tests_4}"
+        assert int(root_1.attrib["failures"]) == 0 and int(root_4.attrib["failures"]) == 0, (
+            root_1.attrib,
+            root_4.attrib,
+        )
+
+        suite_1 = root_1.find("testsuite")
+        suite_4 = root_4.find("testsuite")
+        assert suite_1 is not None and suite_4 is not None, "Missing <testsuite> element"
+        assert int(suite_1.attrib["tests"]) == tests_1 and int(suite_4.attrib["tests"]) == tests_4
+
+        order_1 = [(tc.attrib.get("classname"), tc.attrib.get("name")) for tc in suite_1.findall("testcase")]
+        order_4 = [(tc.attrib.get("classname"), tc.attrib.get("name")) for tc in suite_4.findall("testcase")]
+        assert len(order_1) == tests_1 and len(order_4) == tests_4, (len(order_1), len(order_4), tests_1)
+        assert order_1 == order_4, f"Non-deterministic testcase ordering between jobs=1 and jobs=4:\n1={order_1}\n4={order_4}"
+
+
+def case_observer_header_and_last_crash(ctx: E2EContext) -> None:
+    """Verify `X-Texure-Observer: inspect` lock-free parity and `GET /last-crash` auth/schema contract.
+
+    FakeBridge (`crates/texure-blackbox/src/fake_bridge.rs`) matches `BridgeServer.isInspectorObserverRead`
+    (GET /ui-tree and GET /screenshot with `X-Texure-Observer: inspect`, case-insensitive) and returns the
+    standard 404 NOT_FOUND envelope on `GET /last-crash` when no crash bundle exists (200 crash bundles are
+    produced only on Android devices via `suite_device_lifecycle_e2e.py`).
+    """
+    tok = "e2e-observer-crash-token"
+    png_magic = b"\x89PNG\r\n\x1a\n"
+    with _running_blackbox_serve(ctx, token=tok) as base_url:
+        # 1. Observer reads do not acquire single-flight ownership.
+        st_obs_tree, _, obs_tree = http_json(
+            "GET",
+            "/ui-tree",
+            base_url=base_url,
+            token=tok,
+            headers={"X-Texure-Client-Id": "observer-a", "X-Texure-Observer": "inspect"},
+        )
+        assert st_obs_tree == 200 and isinstance(obs_tree.get("nodes"), list), (st_obs_tree, obs_tree)
+
+        st_obs_shot, _, obs_shot = http_req(
+            "GET",
+            "/screenshot",
+            base_url=base_url,
+            token=tok,
+            headers={"X-Texure-Client-Id": "observer-a", "X-Texure-Observer": "inspect"},
+        )
+        assert st_obs_shot == 200 and obs_shot.startswith(png_magic), (st_obs_shot, obs_shot[:16])
+
+        # 2. A distinct non-observer client acquires ownership cleanly.
+        st_owner, _, owner_tree = http_json(
+            "GET",
+            "/ui-tree",
+            base_url=base_url,
+            token=tok,
+            headers={"X-Texure-Client-Id": "owner-b"},
+        )
+        assert st_owner == 200 and isinstance(owner_tree.get("nodes"), list), (st_owner, owner_tree)
+
+        # 3. Observer reads still succeed (case-insensitive) without stealing ownership.
+        st_obs_locked, _, obs_locked = http_json(
+            "GET",
+            "/ui-tree",
+            base_url=base_url,
+            token=tok,
+            headers={"X-Texure-Client-Id": "observer-c", "X-Texure-Observer": "inspect"},
+        )
+        assert st_obs_locked == 200 and isinstance(obs_locked.get("nodes"), list), (st_obs_locked, obs_locked)
+
+        st_shot_locked, _, shot_locked = http_req(
+            "GET",
+            "/screenshot",
+            base_url=base_url,
+            token=tok,
+            headers={"X-Texure-Client-Id": "observer-c", "X-Texure-Observer": "INSPECT"},
+        )
+        assert st_shot_locked == 200 and shot_locked.startswith(png_magic), (st_shot_locked, shot_locked[:16])
+
+        # Non-observer and non-inspect values are still blocked by owner-b's lock.
+        st_busy, _, busy_body = http_json(
+            "GET",
+            "/ui-tree",
+            base_url=base_url,
+            token=tok,
+            headers={"X-Texure-Client-Id": "observer-c"},
+        )
+        assert st_busy == 409 and busy_body["error"]["code"] == "BUSY" and busy_body["error"]["owner"] == "owner-b", (
+            st_busy,
+            busy_body,
+        )
+
+        st_non_inspect, _, non_inspect_body = http_json(
+            "GET",
+            "/ui-tree",
+            base_url=base_url,
+            token=tok,
+            headers={"X-Texure-Client-Id": "observer-c", "X-Texure-Observer": "wait_for"},
+        )
+        assert (
+            st_non_inspect == 409
+            and non_inspect_body["error"]["code"] == "BUSY"
+            and non_inspect_body["error"]["owner"] == "owner-b"
+        ), (st_non_inspect, non_inspect_body)
+
+        # owner-b still owns the single-flight lock.
+        st_owner_still, _, _ = http_json(
+            "GET",
+            "/ui-tree",
+            base_url=base_url,
+            token=tok,
+            headers={"X-Texure-Client-Id": "owner-b"},
+        )
+        assert st_owner_still == 200, st_owner_still
+
+        # 4. GET /last-crash enforces bearer auth, single-flight scoping, and standard 404 envelope schema.
+        st_unauth, _, unauth_body = http_json("GET", "/last-crash", base_url=base_url)
+        assert st_unauth == 401 and unauth_body["error"]["code"] == "AUTH_FAILED", (st_unauth, unauth_body)
+        assert isinstance(unauth_body["error"].get("message"), str), unauth_body
+
+        st_bad_tok, _, bad_tok_body = http_json("GET", "/last-crash", base_url=base_url, token="wrong-token")
+        assert st_bad_tok == 401 and bad_tok_body["error"]["code"] == "AUTH_FAILED", (st_bad_tok, bad_tok_body)
+
+        # Observer header does not bypass single-flight on non-observer routes like /last-crash.
+        st_crash_obs_busy, _, crash_obs_body = http_json(
+            "GET",
+            "/last-crash",
+            base_url=base_url,
+            token=tok,
+            headers={"X-Texure-Client-Id": "observer-c", "X-Texure-Observer": "inspect"},
+        )
+        assert st_crash_obs_busy == 409 and crash_obs_body["error"]["code"] == "BUSY", (
+            st_crash_obs_busy,
+            crash_obs_body,
+        )
+
+        # Authorized owner receives the documented 404 error envelope when no crash bundle exists.
+        st_crash, _, crash_body = http_json(
+            "GET",
+            "/last-crash",
+            base_url=base_url,
+            token=tok,
+            headers={"X-Texure-Client-Id": "owner-b"},
+        )
+        assert st_crash == 404, (st_crash, crash_body)
+        err = crash_body.get("error")
+        assert isinstance(err, dict), crash_body
+        assert err.get("code") == "NOT_FOUND" and err.get("message") == "no crash bundle available", crash_body
+
+
 CASES: list[CaseSpec] = [
     CaseSpec("server.fake_bridge_serve_health_and_g11", "server_browser_e2e", Tier.FAST, "texure-blackbox serve loopback auth, GET /health ok+rev, and G11 bind refusal", ("fake-bridge-serve", "health-route", "g11-bind-guard"), fn=case_fake_bridge_serve_health_and_g11),
     CaseSpec("server.yaml_flow_export_replay", "server_browser_e2e", Tier.FAST, "texure-blackbox record YAML export and replay --target mcp-fake round-trip smoke", ("yaml-flow-export", "yaml-flow-replay"), fn=case_yaml_flow_export_replay),
+    CaseSpec("server.blackbox_jobs_and_junit", "server_browser_e2e", Tier.FAST, "texure-blackbox --target mcp-fake --jobs {1,4} --junit emits valid XML with deterministic ordering", ("blackbox-jobs", "blackbox-junit"), fn=case_blackbox_jobs_and_junit),
+    CaseSpec("server.observer_header_and_last_crash", "server_browser_e2e", Tier.FAST, "X-Texure-Observer lock-free bypass parity and GET /last-crash auth/schema contract", ("observer-header", "last-crash-contract"), fn=case_observer_header_and_last_crash),
     CaseSpec("server.pair_qr_cli", "server_browser_e2e", Tier.FAST, "texure-server pair renders QR + wss:// payload", ("pair-cli",), fn=case_pair_qr_cli),
     CaseSpec("server.mdns_auto_offline", "server_browser_e2e", Tier.FAST, "TEXURE_URL=auto cleanly reports OFFLINE on timeout", ("mdns-auto-offline",), fn=case_mdns_auto_offline),
     CaseSpec("server.reverse_tunnel_routing", "server_browser_e2e", Tier.FAST, "texure-server --enable-tunnel routes real MCP RPCs over /tunnel WS", ("reverse-ws-tunnel",), fn=case_reverse_tunnel_routing),

@@ -37,6 +37,8 @@ class TestE2EUnit(unittest.TestCase):
             "mcp.wait_for_deadline_error",
             "server.fake_bridge_serve_health_and_g11",
             "server.yaml_flow_export_replay",
+            "server.blackbox_jobs_and_junit",
+            "server.observer_header_and_last_crash",
         ):
             self.assertIn(expected_id, fast_ids)
         self.assertFalse(any(c.requires_device for c in fast))
